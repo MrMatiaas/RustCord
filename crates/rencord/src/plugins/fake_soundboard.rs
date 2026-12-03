@@ -20,7 +20,7 @@ impl Plugin for FakeSoundboard {
             description: "Use sounds from any server without Nitro: they're played through your microphone.",
             authors: &["RustCord"],
             vencord_equivalent: None,
-            default_enabled: false,
+            default_enabled: true,
         }
     }
 
