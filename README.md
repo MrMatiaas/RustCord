@@ -36,7 +36,7 @@ No Electron, no browser engine: one small program that looks and feels like Disc
 <a id="downloads"></a>
 ## 📦 Downloads
 
-Everything is on the [Releases]([https://github.com/VRonGitHub/RustCord/releases](https://github.com/MrMatiaas/RustCord/releases/) page.
+Everything is on the [Releases][https://github.com/MrMatiaas/RustCord/releases/] page.
 
 **Windows:** run **`RustCordSetup-<version>.exe`**. Windows 10 (1903 or newer) or Windows 11; no
 administrator rights needed.
