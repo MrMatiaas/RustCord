@@ -1,0 +1,37 @@
+# Builds RustCord's Windows installer on GitHub's machines (MSVC). Every push gets
+# RustCordSetup-<version>.exe under the run's "Artifacts".
+name: Windows build
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: NASM (fast OpenH264 assembly)
+        run: choco install nasm -y --no-progress
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build the installer
+        shell: cmd
+        run: |
+          set "PATH=%PATH%;C:\Program Files\NASM"
+          build-installer.cmd
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rustcord-windows-x86_64
+          path: |
+            dist/*.exe
+            dist/*.sha256
