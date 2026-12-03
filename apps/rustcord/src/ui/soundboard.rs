@@ -58,6 +58,8 @@ pub struct Soundboard {
     pub requested: bool,
     /// Downloads to play when they land: URL → volume.
     pub pending: HashMap<String, f32>,
+    /// FakeSoundboard: sounds downloading to be sent through the microphone (URL → gain).
+    pub inject_pending: HashMap<String, f32>,
     /// The last sound we sent, so its echo from the gateway doesn't play twice.
     last_sent: Option<(Id, Instant)>,
     volume_open: bool,
@@ -151,6 +153,14 @@ impl RustCord {
 
     /// A download finished: true if it was a sound waiting to play.
     pub fn soundboard_bytes(&mut self, url: &str, bytes: Option<std::sync::Arc<[u8]>>) -> bool {
+        if let Some(gain) = self.soundboard.inject_pending.remove(url) {
+            if let Some(b) = bytes.clone() {
+                self.inject_sound(b, gain);
+            }
+            if !self.soundboard.pending.contains_key(url) {
+                return true;
+            }
+        }
         let Some(gain) = self.soundboard.pending.remove(url) else { return false };
         if let Some(b) = bytes {
             self.audio.play_effect(b, gain);
@@ -158,6 +168,25 @@ impl RustCord {
             log::warn!("soundboard: couldn't download {}", crate::net_images::log_url(url));
         }
         true
+    }
+
+    /// FakeSoundboard: whether `sound` goes through the microphone instead of Discord's
+    /// soundboard (another server's sound without Nitro, or every sound if set).
+    fn fake_soundboard_for(&self, sound: &Sound) -> bool {
+        let Some(p) = self.rencord.enabled(rencord::plugins::fake_soundboard::ID) else { return false };
+        if p.settings.bool("allSounds") {
+            return true;
+        }
+        let call_guild = self.voice.as_ref().and_then(|v| v.guild);
+        let nitro = self.store.me.as_ref().and_then(|m| m.premium_type).is_some_and(|p| p > 0);
+        sound.guild.is_some() && sound.guild != call_guild && !nitro
+    }
+
+    fn inject_sound(&mut self, bytes: std::sync::Arc<[u8]>, volume: f32) {
+        std::thread::spawn(move || match crate::audio::decode_mono_48k(bytes, volume) {
+            Some(samples) => voice::inject_sound(&samples),
+            None => log::warn!("soundboard: FakeSoundboard couldn't decode the sound"),
+        });
     }
 
     /// Play `sound` for everyone in the call.
@@ -168,6 +197,23 @@ impl RustCord {
         };
         if self.self_deaf {
             self.toast("You can't use the soundboard while deafened.", true);
+            return;
+        }
+        if self.fake_soundboard_for(sound) {
+            let url = Sound::url(sound.id);
+            match self.audio.cache.get(&url).cloned() {
+                Some(bytes) => self.inject_sound(bytes, sound.volume),
+                None => {
+                    if !self.soundboard.pending.contains_key(&url) {
+                        self.backend.send(crate::backend::Command::FetchBytes(url.clone()));
+                    }
+                    self.soundboard.inject_pending.insert(url, sound.volume);
+                }
+            }
+            log::info!("soundboard: FakeSoundboard plays {} through the microphone", sound.id);
+            *self.voice_ui.prefs.sound_uses.entry(sound.id.0).or_default() += 1;
+            self.voice_ui.changed();
+            self.play_sound(sound.id, sound.volume);
             return;
         }
         let mut body = serde_json::json!({ "sound_id": sound.id.to_string() });
@@ -199,7 +245,8 @@ impl RustCord {
             _ => Vec::new(),
         };
         let call_guild = self.voice.as_ref().and_then(|v| v.guild);
-        let nitro = self.store.me.as_ref().and_then(|m| m.premium_type).is_some_and(|p| p > 0);
+        let nitro = self.store.me.as_ref().and_then(|m| m.premium_type).is_some_and(|p| p > 0)
+            || self.rencord.enabled(rencord::plugins::fake_soundboard::ID).is_some();
         // Sections: the call's server first, then the rest by name.
         let mut guilds: Vec<(Id, String, Option<String>)> = self
             .soundboard

@@ -838,10 +838,12 @@ impl Http {
     /// GIF search / trending, as MP4 clips (`src` and `preview`): Discord's own
     /// picker asks for video too (webm). A clip is a fraction of the GIF
     /// file's size, and Windows decodes it on the GPU.
-    pub async fn gifs(&self, query: Option<&str>) -> Result<Vec<Gif>> {
+    /// `provider` is Discord's `provider=` value ("tenor", or "klipy" like Discord's own
+    /// client).
+    pub async fn gifs(&self, query: Option<&str>, provider: &str) -> Result<Vec<Gif>> {
         let path = match query {
-            Some(q) => format!("/gifs/search?q={}&media_format=mp4&provider=tenor&locale=en-US", url_encode(q)),
-            None => "/gifs/trending-gifs?media_format=mp4&provider=tenor&locale=en-US".to_string(),
+            Some(q) => format!("/gifs/search?q={}&media_format=mp4&provider={provider}&locale=en-US", url_encode(q)),
+            None => format!("/gifs/trending-gifs?media_format=mp4&provider={provider}&locale=en-US"),
         };
         let v = self.request(Method::GET, &path, None).await?;
         Ok(v.as_array()

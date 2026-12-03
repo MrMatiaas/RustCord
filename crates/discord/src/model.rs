@@ -120,6 +120,7 @@ pub mod permissions {
     pub const SEND_MESSAGES: u64 = 1 << 11;
     pub const ATTACH_FILES: u64 = 1 << 15;
     pub const USE_EXTERNAL_EMOJIS: u64 = 1 << 18;
+    pub const USE_EXTERNAL_STICKERS: u64 = 1 << 37;
     pub const MUTE_MEMBERS: u64 = 1 << 22;
     pub const DEAFEN_MEMBERS: u64 = 1 << 23;
     pub const MOVE_MEMBERS: u64 = 1 << 24;

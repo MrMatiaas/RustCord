@@ -2922,11 +2922,16 @@ impl RustCord {
             });
             ui.add_space(8.0);
         }
+        let gifs_before = self.gif_provider();
         for (i, on) in toggles {
             self.rencord.set_enabled(i, on);
         }
         for (i, key, value) in changes {
             self.rencord.set_setting(i, key, value);
+        }
+        // GifProviderSwitcher turned on or off, or another provider picked.
+        if self.gif_provider() != gifs_before {
+            self.gif_provider_changed();
         }
     }
 

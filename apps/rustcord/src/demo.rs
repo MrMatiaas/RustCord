@@ -1131,7 +1131,8 @@ pub async fn run(mut rx: UnboundedReceiver<Command>, em: Emitter) {
                 msgs.truncate(25);
                 em.emit(Event::Mentions(Ok(msgs)));
             }
-            Command::FetchGifs(query) => {
+            Command::FetchGifCategories(_) => {}
+            Command::FetchGifs(query, _) => {
                 em.emit(Event::Gifs { query, result: Err("GIFs come from Discord, so they need a real account (this is the demo).".into()) });
             }
             Command::SetStatus { status, .. } => {

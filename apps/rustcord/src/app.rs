@@ -397,6 +397,9 @@ pub struct RustCord {
     pub voice_ui: crate::voice_call::VoiceUi,
     /// The soundboard picker, the servers' sounds and sounds waiting to play.
     pub soundboard: crate::ui::soundboard::Soundboard,
+    /// FakeNitro: animated stickers being downloaded to become GIF uploads, by URL:
+    /// (channel, sticker name).
+    pub fake_stickers: HashMap<String, (Id, String)>,
     /// Games' Rich Presence by connection: (application ID, activity).
     pub rpc_activities: std::collections::BTreeMap<u64, (String, serde_json::Value)>,
     /// What we last put in our presence, so it's only re-sent when it changes.
@@ -433,6 +436,9 @@ pub struct RustCord {
     device_theme_at: Option<Instant>,
     /// The notification-area icon's picks (Open, About, Reset, Restart, Quit).
     tray: Option<std::sync::mpsc::Receiver<crate::tray::TrayAction>>,
+    /// Closing for real (tray Quit / Restart / Reset): otherwise, with a tray icon on Linux,
+    /// closing the window hides it to the tray like Discord.
+    quitting: bool,
     /// Windows 11 corner rounding asked for (once the window exists).
     corners_rounded: bool,
     pub apps_requested: HashSet<Id>,
@@ -689,6 +695,7 @@ impl RustCord {
             dismissed_calls: Default::default(),
             voice_ui: crate::voice_call::VoiceUi::load(),
             soundboard: Default::default(),
+            fake_stickers: HashMap::new(),
             rpc_activities: Default::default(),
             rpc_sent: None,
             spotify_at: None,
@@ -723,6 +730,7 @@ impl RustCord {
             notified: None,
             device_theme_at: None,
             tray: crate::tray::start(cc.egui_ctx.clone()),
+            quitting: false,
             corners_rounded: false,
             apps_requested: HashSet::new(),
             search: None,
@@ -916,7 +924,10 @@ impl RustCord {
                         self.select_channel(Some(channel));
                     }
                 }
-                TrayAction::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                TrayAction::Quit => {
+                    self.quitting = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
                 TrayAction::Restart => self.restart(ctx),
                 TrayAction::Reset => {
                     // Like Vesktop's "Reset": log out, forget every setting and
@@ -957,6 +968,7 @@ impl RustCord {
                 Err(e) => log::warn!("tray: couldn't restart: {e}"),
             }
         }
+        self.quitting = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
@@ -1222,6 +1234,10 @@ impl RustCord {
                             self.backend.send(Command::RequestMembers { guild, users: chunk.to_vec() });
                         }
                     }
+                    let mut msgs = msgs;
+                    for m in &mut msgs {
+                        self.rencord.message_loaded(m);
+                    }
                     self.store.add_history(channel, before, msgs);
                     if let Some((c, msg, attempt)) = self.pending_jump.filter(|(c, _, _)| *c == channel) {
                         self.jump_to_message(c, msg, attempt);
@@ -1282,7 +1298,18 @@ impl RustCord {
                 self.toast(format!("Message failed to send: {error}"), true);
             }
             Event::Error(e) => self.toast(e, true),
-            Event::Bytes { url, result } if self.soundboard.pending.contains_key(&url) => {
+            Event::Bytes { url, result } if self.fake_stickers.contains_key(&url) => {
+                if let Some((channel, name)) = self.fake_stickers.remove(&url) {
+                    match result.and_then(|png| crate::features::apng_to_gif(&png)) {
+                        Ok(gif) => {
+                            self.add_upload_bytes(channel, format!("{name}.gif"), gif);
+                            self.toast("FakeNitro: the sticker is attached as a GIF. Press Enter to send it.", false);
+                        }
+                        Err(e) => self.toast(format!("FakeNitro couldn't convert that sticker: {e}"), true),
+                    }
+                }
+            }
+            Event::Bytes { url, result } if self.soundboard.pending.contains_key(&url) || self.soundboard.inject_pending.contains_key(&url) => {
                 self.soundboard_bytes(&url, result.as_ref().ok().cloned());
                 if let Ok(bytes) = result {
                     self.audio.remember(url, bytes);
@@ -2674,7 +2701,10 @@ impl RustCord {
             // Show the page we saw last time straight away (from disk) while
             // the fresh one loads; the fresh page then replaces it.
             if !cm.loaded && cm.list.is_empty() && !self.demo {
-                if let Some(cached) = self.account.and_then(|a| crate::cache::load_messages(a, channel)) {
+                if let Some(mut cached) = self.account.and_then(|a| crate::cache::load_messages(a, channel)) {
+                    for m in &mut cached {
+                        self.rencord.message_loaded(m);
+                    }
                     cm.list = cached;
                     cm.loaded = true;
                     cm.from_cache = true;
@@ -2748,7 +2778,8 @@ impl RustCord {
         let nonce = Id(Id::from_timestamp_ms(now_ms()).0 | n);
         let guild_id = self.store.channels.get(&channel).and_then(|c| c.guild_id);
         let content = self.expand_shortcodes(&content, channel);
-        let content = self.resolve_mentions(&content, channel);
+        let mut content = self.resolve_mentions(&content, channel);
+        self.fake_nitro_emoji(channel, &mut content);
 
         let reply = self.reply.take().filter(|r| r.channel == channel);
         let mut out = OutgoingMessage {
@@ -2852,6 +2883,7 @@ impl RustCord {
             self.backend.send(Command::Delete { channel: e.channel, id: e.msg });
             return;
         }
+        self.fake_nitro_emoji(e.channel, &mut e.text);
         if !self.rencord.before_edit(e.channel, &mut e.text) {
             self.toast("A Rencord plugin blocked this edit.", false);
             return;
@@ -3693,6 +3725,13 @@ impl eframe::App for RustCord {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         let frame_start = Instant::now();
         crate::emoji::pump_text_emoji(ctx);
+        // Ctrl/Shift with +, - or 0 (egui's zoom keys) change the zoom directly: keep it,
+        // so the UI opens at the same size next time.
+        let zoom = ctx.zoom_factor();
+        if (zoom - self.prefs.zoom).abs() > 0.001 && crate::diagnostics::dev_var("RUSTCORD_DEV_ZOOM").is_err() {
+            self.prefs.zoom = zoom;
+            crate::features::save_prefs(self.config_dir.as_deref(), &self.prefs);
+        }
         if !self.corners_rounded {
             self.corners_rounded = true;
             use wry::raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -3717,6 +3756,12 @@ impl eframe::App for RustCord {
             crate::linux::pump(ctx, web_page_open);
         }
         self.tray_actions(ctx);
+        // Linux with a tray icon: closing the window (its X, Super+W…) hides it to the tray.
+        if cfg!(target_os = "linux") && self.tray.is_some() && !self.quitting && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            log::info!("tray: window hidden to the tray");
+        }
         // Ctrl + R reloads the client, like Discord. (Not AltGr + R, which is
         // Ctrl + Alt on Windows and types a letter on some layouts; holding
         // the keys down reloads once.) The key is taken before anything else

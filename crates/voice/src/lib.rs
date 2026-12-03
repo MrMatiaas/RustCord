@@ -101,6 +101,41 @@ pub const SPEAKING_THRESHOLD_DB: f32 = audio::SEND_THRESHOLD_DB as f32;
 /// One 20 ms mono 48 kHz PCM frame.
 pub(crate) type Frame = [f32; 960];
 
+/// Sounds mixed into what this client sends, 48 kHz mono (RustCord's FakeSoundboard:
+/// soundboard sounds played through the microphone, so everyone hears them without the
+/// Nitro check of Discord's send-soundboard-sound).
+static INJECTED: Mutex<std::collections::VecDeque<f32>> = Mutex::new(std::collections::VecDeque::new());
+/// At most 30 s queued (Discord's sounds are at most 5.2 s).
+const MAX_INJECTED: usize = 48_000 * 30;
+
+/// Send `samples` (48 kHz mono, -1..=1) to the call after what's already queued. Plays
+/// even while muted (like Discord's soundboard), not while deafened or out of a call.
+pub fn inject_sound(samples: &[f32]) {
+    let mut queue = INJECTED.lock().unwrap_or_else(|e| e.into_inner());
+    let room = MAX_INJECTED.saturating_sub(queue.len());
+    queue.extend(samples.iter().take(room).map(|s| if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 }));
+}
+
+/// Drop any queued sound (leaving the call).
+pub fn clear_injected_sound() {
+    INJECTED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+/// The next 20 ms of queued sound, added into `frame`; false if nothing was queued.
+pub(crate) fn take_injected(frame: &mut Frame) -> bool {
+    let mut queue = INJECTED.lock().unwrap_or_else(|e| e.into_inner());
+    if queue.is_empty() {
+        return false;
+    }
+    for sample in frame.iter_mut() {
+        match queue.pop_front() {
+            Some(s) => *sample += s,
+            None => break,
+        }
+    }
+    true
+}
+
 /// Voice credentials for one call, collected from the main gateway.
 #[derive(Clone)]
 pub struct VoiceConfig {
@@ -658,7 +693,9 @@ pub struct ScreenSource {
 }
 
 /// Monitors first, then windows (blocking, a few ms; call it off the UI thread).
-/// Windows only; elsewhere this returns an error.
+/// Windows lists them all; Linux lists "a screen" and "a window", which the desktop
+/// portal's own picker narrows down (see [`prepare_screen_source`]); elsewhere this
+/// returns an error.
 pub fn screen_sources() -> Result<Vec<ScreenSource>, String> {
     let sources = screen::sources().map_err(String::from)?;
     Ok(sources
@@ -669,6 +706,35 @@ pub fn screen_sources() -> Result<Vec<ScreenSource>, String> {
             is_window: matches!(source.id, screen::SourceId::Window(_)),
         })
         .collect())
+}
+
+/// RustCord: confirm `source` with the system before asking Discord for a stream. On Linux
+/// this opens the desktop portal's own picker (blocking until the user chooses, so call it
+/// off the UI thread) and returns the source to pass to [`VoiceHandle::start_stream`];
+/// elsewhere it returns `source` unchanged. Errors are short user-facing reasons
+/// ("Screen sharing was cancelled").
+pub fn prepare_screen_source(source: &ScreenSource, quality: StreamQuality) -> Result<ScreenSource, String> {
+    let id = screen::SourceId::parse(&source.id).ok_or("Unknown screen source")?;
+    // The stream's frame rate, as `screen::Settings` rounds it.
+    let fps = match quality.fps {
+        0..=22 => 15,
+        23..=45 => 30,
+        _ => 60,
+    };
+    let prepared = screen::prepare(id, fps).map_err(String::from)?;
+    Ok(ScreenSource {
+        id: prepared.encode(),
+        name: source.name.clone(),
+        is_window: matches!(prepared, screen::SourceId::Window(_)),
+    })
+}
+
+/// RustCord: end a source from [`prepare_screen_source`] that won't be shared after all
+/// (a no-op once its stream started, and on platforms without such sessions).
+pub fn release_screen_source(source: &ScreenSource) {
+    if let Some(id) = screen::SourceId::parse(&source.id) {
+        screen::release(id);
+    }
 }
 
 /// A small still of a source for the picker, at most `max_width` wide (blocking: it starts

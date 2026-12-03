@@ -261,7 +261,7 @@ fn folder_tile(ui: &mut Ui, t: &Theme, color: Color32, icons: &[(Option<String>,
     let (rect, resp) = ui.allocate_exact_size(vec2(72.0, 48.0), Sense::click_and_drag());
     let tile = Rect::from_min_size(pos2(rect.center().x - 20.0, rect.top()), vec2(40.0, 40.0));
     super::fill_squircle(ui.painter(), tile, color.gamma_multiply(0.4));
-    let mini_px = super::cdn_size(15.0 * ui.ctx().pixels_per_point());
+    let mini_px = super::cdn_size(15.0 * super::fetch_scale(ui.ctx()));
     for (i, (url, label)) in icons.iter().take(4).enumerate() {
         let (cx, cy) = ((i % 2) as f32, (i / 2) as f32);
         let r = Rect::from_min_size(tile.min + vec2(4.0 + cx * 17.0, 4.0 + cy * 17.0), vec2(15.0, 15.0));
@@ -542,7 +542,7 @@ impl RustCord {
                 ui.painter().hline((rect.center().x - 16.0)..=(rect.center().x + 16.0), rect.top() + 0.5, Stroke::new(1.0_f32, t.border_subtle));
 
                 // Icons at the size they're drawn (40 px squircles): sharp, like Discord's.
-                let icon_px = super::cdn_size(40.0 * ui.ctx().pixels_per_point());
+                let icon_px = super::cdn_size(40.0 * super::fetch_scale(ui.ctx()));
                 let icon_for = |store: &Store, g: Id| {
                     store.guilds.get(&g).map(|gs| (gs.guild.icon_url(icon_px), gs.guild.name.clone())).unwrap_or((None, String::new()))
                 };
@@ -740,7 +740,7 @@ impl RustCord {
         // What follows the pointer: the server's icon, or the folder's tile.
         let ghost = match dragged {
             RailDrag::Server(g) => self.store.guilds.get(&g).map(|gs| {
-                let url = gs.guild.icon_url(super::cdn_size(40.0 * ui.ctx().pixels_per_point()));
+                let url = gs.guild.icon_url(super::cdn_size(40.0 * super::fetch_scale(ui.ctx())));
                 (url, acronym(&gs.guild.name), None)
             }),
             RailDrag::Folder(f) => self.store.folders.iter().find(|x| x.id == Some(f)).map(|x| {

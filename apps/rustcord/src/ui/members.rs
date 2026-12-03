@@ -165,6 +165,90 @@ impl RustCord {
         }
     }
 
+    /// A group DM's member list (Discord's "MEMBERS—N" beside the chat): everyone in the
+    /// group, you included, online first then by name; the owner wears a crown.
+    pub fn group_dm_members_ui(&mut self, ui: &mut Ui, ch: Id) {
+        let t = self.theme.clone();
+        let Some(channel) = self.store.channels.get(&ch) else { return };
+        let owner = channel.owner_id;
+        let mut people: Vec<User> = channel.recipients.clone();
+        if let Some(me) = self.store.me.clone() {
+            if !people.iter().any(|u| u.id == me.id) {
+                people.push(me);
+            }
+        }
+        let online = |s: &Store, id: Id| s.status_of(id) != "offline";
+        people.sort_by_cached_key(|u| (!online(&self.store, u.id), self.store.nick_in(None, Some(ch), u.id).unwrap_or_else(|| u.display_name().to_string()).to_lowercase()));
+        let mut open: Option<(User, egui::Pos2)> = None;
+        ScrollArea::vertical().id_salt(("group_members", ch.0)).auto_shrink([false, false]).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            ui.add_space(20.0);
+            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 18.0), Sense::hover());
+            ui.painter().text(pos2(r.left() + 16.0, r.center().y), Align2::LEFT_CENTER, format!("Members — {}", people.len()), crate::style::medium(14.0), t.channel_default);
+            ui.add_space(4.0);
+            for user in &people {
+                let styled = self.user_in(user, None);
+                let user: &User = &styled;
+                let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), super::dense(44.0)), Sense::click());
+                if !ui.is_rect_visible(rect) {
+                    continue;
+                }
+                let inner = rect.shrink2(vec2(8.0, 1.0));
+                if resp.hovered() {
+                    ui.painter().rect_filled(inner, 6.0, t.bg_hover);
+                    self.profiles_wanted.borrow_mut().push((user.id, None));
+                }
+                let offline = !online(&self.store, user.id);
+                let dim = offline && !resp.hovered();
+                let opacity = ui.opacity();
+                if dim {
+                    ui.multiply_opacity(0.3);
+                }
+                let av = Rect::from_center_size(pos2(inner.left() + 24.0, inner.center().y), vec2(32.0, 32.0));
+                let name = self.store.nick_in(None, Some(ch), user.id).unwrap_or_else(|| user.display_name().to_string());
+                paint_avatar(ui, av, Some(super::avatar_uri(user, 64, resp.hovered())), &name);
+                if let Some(deco) = super::decoration_uri(user, resp.hovered()) {
+                    egui::Image::new(deco).paint_at(ui, av.expand(av.width() * 0.1));
+                }
+                if !dim {
+                    paint_status_dot(ui, av.right_bottom() - vec2(3.0, 3.0), 5.0, self.store.dot_status(user.id), if resp.hovered() { t.bg_hover } else { t.bg_primary });
+                }
+                let sub = self.store.presences.get(&user.id).and_then(super::SubLine::of);
+                let painter = ui.painter_at(inner.with_max_x(inner.right() - 4.0));
+                let font = super::name_font(user, crate::style::medium(16.0));
+                let color = super::name_style_colors(user)
+                    .and_then(|c| c.first().copied())
+                    .map(|c| Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8))
+                    .unwrap_or(t.interactive_normal);
+                let y = if sub.is_some() { inner.center().y - 8.0 } else { inner.center().y };
+                let galley = painter.layout_no_wrap(name, font, color);
+                let name_w = galley.size().x;
+                painter.galley(pos2(av.right() + 12.0, y - galley.size().y / 2.0), galley, color);
+                let mut x = av.right() + 12.0 + name_w + 4.0;
+                if let Some(right) = super::paint_bot_badge(&painter, x, y, user, &t) {
+                    x = right + 4.0;
+                }
+                if owner == Some(user.id) {
+                    let crown = paint_crown(&painter, pos2(x + 1.0, y));
+                    if ui.rect_contains_pointer(crown) {
+                        egui::show_tooltip_text(ui.ctx(), ui.layer_id(), egui::Id::new(("group_owner", ch.0)), "Group Owner");
+                    }
+                }
+                if let Some(sub) = &sub {
+                    sub.paint(ui, &painter, pos2(av.right() + 12.0, inner.center().y + 9.0), t.text_muted);
+                }
+                ui.set_opacity(opacity);
+                if resp.clicked() {
+                    open = Some((user.clone(), rect.left_top()));
+                }
+            }
+            ui.add_space(super::USER_PANEL_SPACE / 2.0);
+        });
+        if let Some((user, at)) = open {
+            self.open_profile(user, None, at - vec2(352.0, 0.0));
+        }
+    }
+
     /// The header's Threads popout: the channel's active threads (click one to
     /// open it) and a Create button, like Discord's.
     pub fn threads_popout_ui(&mut self, ctx: &egui::Context) {
@@ -993,4 +1077,22 @@ impl RustCord {
             self.pending_jump = Some((channel, msg, 0));
         }
     }
+}
+
+/// Discord's gold owner crown, 14 x 10, its left edge at `at.x`, centred on `at.y`.
+fn paint_crown(painter: &egui::Painter, at: egui::Pos2) -> Rect {
+    let gold = Color32::from_rgb(0xf0, 0xb2, 0x32);
+    let r = Rect::from_min_size(pos2(at.x, at.y - 5.0), vec2(14.0, 10.0));
+    let points = vec![
+        pos2(r.left(), r.top() + 2.0),
+        pos2(r.left() + 3.5, r.top() + 5.0),
+        pos2(r.center().x, r.top()),
+        pos2(r.right() - 3.5, r.top() + 5.0),
+        pos2(r.right(), r.top() + 2.0),
+        pos2(r.right() - 1.5, r.bottom() - 2.0),
+        pos2(r.left() + 1.5, r.bottom() - 2.0),
+    ];
+    painter.add(egui::Shape::convex_polygon(points, gold, Stroke::NONE));
+    painter.rect_filled(Rect::from_min_max(pos2(r.left() + 1.5, r.bottom() - 1.5), pos2(r.right() - 1.5, r.bottom())), 0.5, gold);
+    r
 }

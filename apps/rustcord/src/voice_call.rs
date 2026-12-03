@@ -714,6 +714,7 @@ impl RustCord {
         self.ring_when_connected = None;
         self.end_streams();
         let Some(v) = self.voice.take() else { return };
+        voice::clear_injected_sound();
         log::info!("voice: leaving channel {}", v.channel);
         self.voice_cue(crate::audio::Cue::Leave);
         self.backend.send(Command::VoiceDisconnect);

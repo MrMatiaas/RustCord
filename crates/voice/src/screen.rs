@@ -22,15 +22,54 @@ use std::sync::{
 #[cfg(target_os = "windows")]
 #[path = "screen/capture_windows.rs"]
 mod capture;
+// RustCord: Linux captures through the desktop portal and PipeWire.
+#[cfg(target_os = "linux")]
+#[path = "screen/capture_linux.rs"]
+mod capture;
 #[cfg(target_os = "windows")]
 #[path = "screen/camera_windows.rs"]
 pub(crate) mod camera;
-#[cfg(any(test, target_os = "windows"))]
+#[cfg(any(test, target_os = "windows", target_os = "linux"))]
 #[path = "screen/convert.rs"]
 mod convert;
 #[cfg(target_os = "windows")]
 #[path = "video_encode_windows.rs"]
 mod hardware;
+/// No hardware H.264 encoder outside Windows yet: OpenH264 encodes everything.
+#[cfg(target_os = "linux")]
+mod hardware {
+    pub(crate) const OVERSIZED: &str = "Encoded screen frame exceeds the sharing limit";
+    #[derive(Clone, Copy)]
+    #[allow(dead_code)]
+    pub(crate) struct Config {
+        pub width: u32,
+        pub height: u32,
+        pub fps: u32,
+        pub bit_rate: u32,
+        pub max_bytes: usize,
+        pub keyframe_interval: u32,
+    }
+    pub(crate) enum Encoder {}
+    impl Encoder {
+        pub(crate) fn new(_config: Config) -> Result<Self, &'static str> {
+            Err("No hardware video encoder on this platform")
+        }
+        pub(crate) fn set_bitrate(&mut self, _bitrate: u32) -> Result<(), &'static str> {
+            match *self {}
+        }
+        pub(crate) fn encode_with(
+            &mut self,
+            _length: usize,
+            _force_keyframe: bool,
+            _fill: impl FnOnce(&mut [u8]) -> Result<(), &'static str>,
+        ) -> Result<(Vec<u8>, bool), &'static str> {
+            match *self {}
+        }
+    }
+}
+
+/// Whether this platform can share its screen.
+const CAPTURE: bool = cfg!(any(target_os = "windows", target_os = "linux"));
 
 pub(crate) const MAX_RAW_BYTES: usize = 3840 * 2160 * 4;
 pub(crate) const MAX_ENCODED_BYTES: usize = 2 * 1024 * 1024;
@@ -76,7 +115,7 @@ impl SourceId {
 }
 
 /// One shareable monitor or window as the platform reports it.
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(dead_code))]
 pub(crate) struct NativeSource {
     pub id: SourceId,
     pub name: String,
@@ -89,6 +128,7 @@ pub(crate) struct Settings {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
+    #[cfg_attr(target_os = "linux", allow(dead_code))] // The portal decides it there.
     pub cursor: bool,
     /// Share system audio with the screen; call microphone settings are independent.
     pub audio: bool,
@@ -226,10 +266,31 @@ pub(crate) struct Video {
 
 /// Monitors first, then windows.
 pub(crate) fn sources() -> Result<Vec<NativeSource>, &'static str> {
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     return capture::sources();
-    #[cfg(not(target_os = "windows"))]
-    Err("Screen sharing is available on Windows only")
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    Err("Screen sharing is available on Windows and Linux only")
+}
+
+/// RustCord: let the user confirm a source with the system before Discord is asked for a
+/// stream. On Linux this opens the desktop portal's picker (blocking until it closes) and
+/// returns the id to share; elsewhere the source is shared as it is.
+pub(crate) fn prepare(id: SourceId, fps: u32) -> Result<SourceId, &'static str> {
+    #[cfg(target_os = "linux")]
+    return capture::prepare(id, fps);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = fps;
+        Ok(id)
+    }
+}
+
+/// RustCord: give up a source from [`prepare`] that will not be shared after all.
+pub(crate) fn release(id: SourceId) {
+    #[cfg(target_os = "linux")]
+    capture::release(id);
+    #[cfg(not(target_os = "linux"))]
+    let _ = id;
 }
 
 /// One still of a source, at most `max_width` wide, as RGBA.
@@ -257,12 +318,12 @@ pub(crate) fn thumbnail(id: SourceId, max_width: usize) -> Option<(usize, usize,
 
 /// The source's current native size.
 pub(crate) fn source_size(id: SourceId) -> Result<(u32, u32), &'static str> {
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     return capture::source_size(id);
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
         let _ = id;
-        Err("Screen sharing is available on Windows only")
+        Err("Screen sharing is available on Windows and Linux only")
     }
 }
 
@@ -280,7 +341,7 @@ impl Worker {
         preview: VideoSink,
         preview_wanted: Arc<AtomicBool>,
     ) -> Result<(Self, Video), &'static str> {
-        if !settings.valid() || !cfg!(target_os = "windows") {
+        if !settings.valid() || !CAPTURE {
             return Err("Screen sharing is unavailable for these settings or this platform");
         }
         let stop = Arc::new(AtomicBool::new(false));
@@ -356,7 +417,7 @@ impl Drop for Worker {
 }
 
 /// The worker thread's view of the share.
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(dead_code))]
 struct Shared {
     settings: Settings,
     stop: Arc<AtomicBool>,
@@ -368,16 +429,16 @@ struct Shared {
     preview_wanted: Arc<AtomicBool>,
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 fn encode_loop(
     _shared: &Shared,
     _send: &tokio::sync::mpsc::Sender<EncodedFrame>,
     _audio: Option<tokio::sync::mpsc::Sender<AudioChunk>>,
 ) -> Result<(), &'static str> {
-    Err("Screen sharing is available on Windows only")
+    Err("Screen sharing is available on Windows and Linux only")
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 fn encode_loop(
     shared: &Shared,
     send: &tokio::sync::mpsc::Sender<EncodedFrame>,
@@ -405,6 +466,24 @@ fn encode_loop(
     let capture_stop = Arc::new(AtomicBool::new(false));
     let raw_pending = Arc::new(AtomicBool::new(false));
     // (Kept alive for the loop: dropping either stops its capture.)
+    #[cfg(target_os = "linux")]
+    let _native = match settings.source {
+        SourceId::Camera(_) => return Err("Cameras aren't supported on Linux yet"),
+        _ => capture::Capture::start(
+            settings,
+            capture::Outputs {
+                frames: raw_send,
+                recycle,
+                audio,
+                stop: capture_stop.clone(),
+                ready: ready.clone(),
+                audio_epoch: audio_epoch.clone(),
+                pending: raw_pending.clone(),
+                cancel: stop.clone(),
+            },
+        )?,
+    };
+    #[cfg(target_os = "windows")]
     let (_camera, _native) = match settings.source {
         SourceId::Camera(id) => (
             Some(camera::Camera::start(
@@ -590,7 +669,7 @@ fn retain_screen_frame(
 
 /// Screen encoder preferring the Media Foundation hardware H.264 encoder and falling back
 /// to OpenH264 when it is unavailable or fails mid-stream.
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 struct ScreenEncoder {
     software: Option<openh264::encoder::Encoder>,
     /// Reused I420 picture for OpenH264.
@@ -602,7 +681,7 @@ struct ScreenEncoder {
     restart: bool,
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 impl ScreenEncoder {
     fn new(settings: Settings, bitrate: u32) -> Result<Self, &'static str> {
         let config = hardware::Config {

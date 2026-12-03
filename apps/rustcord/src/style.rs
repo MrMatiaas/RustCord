@@ -836,6 +836,23 @@ pub fn install_fonts(ctx: &egui::Context) {
             ("noto-cjk", "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", false),
             ("noto-cjk-arch", "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", false),
             ("noto-cjk-fedora", "/usr/share/fonts/google-noto-sans-cjk-fonts/NotoSansCJK-Regular.ttc", false),
+            // Fancy-letter names and statuses (𝓽𝓱𝓮 𝖋𝖗𝖆𝖐 𝘪𝘵𝘢𝘭𝘪𝘤, Mathematical Alphanumeric
+            // Symbols) and the symbol blocks DejaVu Sans lacks; then catch-alls.
+            ("dejavu-math", "/usr/share/fonts/truetype/dejavu/DejaVuMathTeXGyre.ttf", false),
+            ("dejavu-math-arch", "/usr/share/fonts/TTF/DejaVuMathTeXGyre.ttf", false),
+            ("noto-math", "/usr/share/fonts/truetype/noto/NotoSansMath-Regular.ttf", false),
+            ("noto-math-arch", "/usr/share/fonts/noto/NotoSansMath-Regular.ttf", false),
+            ("noto-math-fedora", "/usr/share/fonts/google-noto/NotoSansMath-Regular.ttf", false),
+            ("noto-symbols", "/usr/share/fonts/truetype/noto/NotoSansSymbols-Regular.ttf", false),
+            ("noto-symbols-arch", "/usr/share/fonts/noto/NotoSansSymbols-Regular.ttf", false),
+            ("noto-symbols2", "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf", false),
+            ("noto-symbols2-arch", "/usr/share/fonts/noto/NotoSansSymbols2-Regular.ttf", false),
+            ("noto-sans", "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf", false),
+            ("noto-sans-arch", "/usr/share/fonts/noto/NotoSans-Regular.ttf", false),
+            ("symbola", "/usr/share/fonts/truetype/ancient-scripts/Symbola_hint.ttf", false),
+            ("symbola-plain", "/usr/share/fonts/truetype/ancient-scripts/Symbola.ttf", false),
+            ("symbola-arch", "/usr/share/fonts/TTF/Symbola.ttf", false),
+            ("unifont-upper", "/usr/share/fonts/opentype/unifont/unifont_upper.otf", false),
         ]
     } else if cfg!(target_os = "macos") {
         // Symbols, Chinese and Japanese (Hiragino Sans GB has kana too) and

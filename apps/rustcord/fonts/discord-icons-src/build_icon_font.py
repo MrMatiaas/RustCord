@@ -59,6 +59,27 @@ FALLBACK = {
     0xE8A7: 'window_launch', 0xEA86: 'puzzle_piece', 0xE8BD: 'chat', 0xE8D6: 'music',
     0xE8B7: 'folder', 0xE7FC: 'game_controller', 0xE77B: 'user_circle', 0xE768: 'play',
     0xE769: 'pause', 0xE74F: 'speaker_x',
+    # More Segoe code points RustCord uses that showed as empty boxes on Linux.
+    0xE71D: 'apps', 0xE734: 'star', 0xE7B3: 'eye', 0xED1A: 'eye_slash', 0xE8BB: 'close',
+    0xE76B: ('chevron_down', 90), 0xE823: 'clock', 0xE80F: 'home', 0xE740: 'fullscreen',
+    0xE73F: 'fullscreen_exit', 0xE898: 'upload', 0xE8FD: 'list', 0xE921: 'window_minimize',
+    0xE922: 'window_maximize', 0xE923: 'window_restore', 0xE790: 'palette', 0xE707: 'map_pin',
+}
+
+# Plain 24x24 outlines (RustCord's own, Segoe-like) for the fallback slots that have
+# no Discord icon. Same format as discord_icons.json: fill rule (N/E) + SVG path.
+OWN_ICONS = {
+    'clock': ['EM12 2a10 10 0 1 0 0 20a10 10 0 1 0 0-20ZM12 4a8 8 0 1 1 0 16a8 8 0 1 1 0-16Z', 'NM11 7h2v4.45l3.3 1.95-1 1.72L11 12.6Z'],
+    'home': ['NM12 3 2 11.5l1.3 1.5L5 11.6V20a1 1 0 0 0 1 1h4v-6h4v6h4a1 1 0 0 0 1-1v-8.4l1.7 1.4 1.3-1.5Z'],
+    'fullscreen': ['NM3 3h7v2H5v5H3ZM14 3h7v7h-2V5h-5ZM3 14h2v5h5v2H3ZM19 14h2v7h-7v-2h5Z'],
+    'fullscreen_exit': ['NM8 3h2v7H3V8h5ZM14 3h2v5h5v2h-7ZM3 14h7v7H8v-5H3ZM14 14h7v2h-5v5h-2Z'],
+    'upload': ['NM12 3 7 8l1.4 1.4L11 6.8V16h2V6.8l2.6 2.6L17 8ZM4 17h2v2h12v-2h2v4H4Z'],
+    'list': ['NM4 5h2v2H4ZM8 5h12v2H8ZM4 11h2v2H4ZM8 11h12v2H8ZM4 17h2v2H4ZM8 17h12v2H8Z'],
+    'window_minimize': ['NM5 11.25h14v1.5H5Z'],
+    'window_maximize': ['EM5 5h14v14H5ZM6.5 6.5v11h11v-11Z'],
+    'window_restore': ['NM8 4h12v12h-3v-1.5h1.5v-9h-9V7H8Z', 'EM4 8h12v12H4ZM5.5 9.5v9h9v-9Z'],
+    'palette': ['EM12 2a10 10 0 1 0 0 20c1.1 0 2-.9 2-2 0-.5-.2-1-.5-1.3-.3-.4-.5-.8-.5-1.3 0-1.1.9-2 2-2h2.4A4.6 4.6 0 0 0 22 10.8C22 5.9 17.5 2 12 2ZM6.5 13a1.5 1.5 0 1 1 0-3a1.5 1.5 0 0 1 0 3ZM9.5 9a1.5 1.5 0 1 1 0-3a1.5 1.5 0 0 1 0 3ZM14.5 9a1.5 1.5 0 1 1 0-3a1.5 1.5 0 0 1 0 3ZM17.5 13a1.5 1.5 0 1 1 0-3a1.5 1.5 0 0 1 0 3Z'],
+    'map_pin': ['EM12 2a7 7 0 0 0-7 7c0 5.2 7 13 7 13s7-7.8 7-13a7 7 0 0 0-7-7ZM12 6.5a2.5 2.5 0 1 1 0 5a2.5 2.5 0 0 1 0-5Z'],
 }
 
 
@@ -220,6 +241,7 @@ def build(icons, specs, path, family):
 
 def main():
     icons = json.load(open(sys.argv[1], encoding='utf-8'))
+    icons.update(OWN_ICONS)
     build(icons, {**SEGOE, **EXTRA}, sys.argv[2], 'RustCord Discord Icons')
     if len(sys.argv) > 3:
         build(icons, FALLBACK, sys.argv[3], 'RustCord Discord Icons Fallback')

@@ -1199,9 +1199,23 @@ impl RustCord {
     fn gif_tab(&mut self, ui: &mut Ui, t: &Theme, r: &PanelRects, focus: bool) {
         let Some((channel, page)) = self.compose.expression.as_ref().map(|p| (p.channel, p.gif_page)) else { return };
         self.start_gif_search(channel);
+        let provider = self.gif_provider();
         if !self.demo {
-            self.api_get_once("expr:gifcats", GIF_CATEGORIES_PATH);
+            use rencord::plugins::gif_provider_switcher::GifProvider;
+            match provider {
+                GifProvider::Discord => self.api_get_once("expr:gifcats", GIF_CATEGORIES_PATH),
+                GifProvider::Klipy => self.api_get_once("expr:gifcats", GIF_CATEGORIES_PATH.replace("provider=tenor", "provider=klipy")),
+                GifProvider::Tenor | GifProvider::Giphy => {
+                    if !self.api_results.contains_key("expr:gifcats") && !self.api_pending.contains("expr:gifcats") {
+                        self.api_pending.insert("expr:gifcats".into());
+                        self.backend.send(Command::FetchGifCategories(provider));
+                    }
+                }
+            }
         }
+        // GifProviderSwitcher: the provider picker beside the search box.
+        let switcher = self.rencord.enabled(rencord::plugins::gif_provider_switcher::ID).is_some();
+        let mut switch_to = None;
         let frecency_busy = self.api_busy("expr:frecency");
         let cats: Vec<(String, String)> = match self.api_result("expr:gifcats") {
             Some(Ok(v)) => v["categories"]
@@ -1244,11 +1258,27 @@ impl RustCord {
                     row.min.x = tr.right() + 12.0;
                 }
             }
+            if switcher && page != GifPage::Favourites {
+                let sr = Rect::from_min_max(pos2(row.right() - 84.0, row.top()), row.max);
+                row.max.x = sr.left() - 8.0;
+                let mut cui = ui.new_child(UiBuilder::new().max_rect(sr).layout(egui::Layout::left_to_right(egui::Align::Center)));
+                egui::ComboBox::from_id_salt("gif_provider")
+                    .width(76.0)
+                    .selected_text(provider.label())
+                    .show_ui(&mut cui, |ui| {
+                        for (choice, label) in rencord::plugins::gif_provider_switcher::CHOICES {
+                            if ui.selectable_label(provider == *choice, *label).clicked() && provider != *choice {
+                                switch_to = Some(*choice);
+                            }
+                        }
+                    });
+            }
             let mut sui = ui.new_child(UiBuilder::new().max_rect(row));
             if page == GifPage::Favourites {
                 search_field(&mut sui, t, &mut p.favourites_search, "Search Favourites", "gif_favourites", focus);
             } else {
-                let (_, changed) = search_field(&mut sui, t, &mut g.search, "Search Tenor", "gifs", focus);
+                let hint = format!("Search {}", provider.label());
+                let (_, changed) = search_field(&mut sui, t, &mut g.search, &hint, "gifs", focus);
                 if changed {
                     g.edited = Some(Instant::now());
                 }
@@ -1317,7 +1347,7 @@ impl RustCord {
                     g.query = Some(name.clone());
                     g.results = None;
                     g.edited = None;
-                    self.backend.send(Command::FetchGifs(Some(name)));
+                    self.backend.send(Command::FetchGifs(Some(name), provider));
                 }
             }
             Some(GifAction::Back) => {
@@ -1336,6 +1366,9 @@ impl RustCord {
                 }
             }
             None => {}
+        }
+        if let Some(provider) = switch_to {
+            self.set_gif_provider(provider);
         }
     }
 
@@ -1406,7 +1439,9 @@ impl RustCord {
         let sections = self.sticker_sections(channel, &search);
         let here = self.store.channels.get(&channel).and_then(|c| c.guild_id);
         let nitro = self.store.me.as_ref().and_then(|m| m.premium_type).unwrap_or(0) > 0;
-        let locked = |s: &StickerItem| !nitro && Some(s.guild) != here;
+        // FakeNitro sends stickers you can't use as links (or a GIF upload).
+        let fake = self.fake_nitro().is_some_and(|s| s.bool("enableStickerBypass"));
+        let locked = |s: &StickerItem| !nitro && !fake && Some(s.guild) != here;
         // Discord's "Sticker animation" setting: 2 = never.
         let animate = super::sticker_animation() != 2;
         let (mut send, mut hovered) = (None, None);
@@ -1484,6 +1519,10 @@ impl RustCord {
     }
 
     fn send_sticker(&mut self, channel: Id, id: Id) {
+        if self.fake_nitro_sticker(channel, id) {
+            self.close_expression();
+            return;
+        }
         let mut body = json!({ "content": "", "sticker_ids": [id.to_string()], "nonce": Id::from_timestamp_ms(crate::app::now_ms()).0.to_string() });
         // Replying: the sticker is the reply, like a GIF or text would be.
         if let Some(r) = self.reply.take_if(|r| r.channel == channel) {
@@ -1528,7 +1567,7 @@ impl RustCord {
                 let custom = |id: Id| -> Option<EmojiItem> {
                     self.store.guilds.iter().find_map(|(gid, g)| {
                         let e = g.guild.emojis.iter().find(|e| e.id == Some(id) && e.available != Some(false))?;
-                        let locked = match rules.access(*gid, e.animated, e.managed) {
+                        let locked = match if reacting { rules.access(*gid, e.animated, e.managed) } else { rules.pick_access(*gid, e.animated, e.managed) } {
                             EmojiAccess::Usable => false,
                             EmojiAccess::Locked => true,
                             EmojiAccess::Hidden => return None,
@@ -1586,7 +1625,7 @@ impl RustCord {
                     .filter(|e| e.available != Some(false))
                     .filter_map(|e| {
                         let (id, name) = (e.id?, e.name.as_ref()?);
-                        let locked = match rules.access(gid, e.animated, e.managed) {
+                        let locked = match if reacting { rules.access(gid, e.animated, e.managed) } else { rules.pick_access(gid, e.animated, e.managed) } {
                             EmojiAccess::Usable => false,
                             EmojiAccess::Locked => true,
                             EmojiAccess::Hidden => return None,

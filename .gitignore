@@ -33,3 +33,4 @@ rustcord.exe.keep
 .claude/
 .vscode/
 .idea/
+.backup/

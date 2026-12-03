@@ -446,7 +446,24 @@ impl RustCord {
         let in_guild_text = self.current_guild.is_some()
             && self.current_channel.and_then(|c| self.store.channels.get(&c)).is_some_and(|c| channel_kind::is_text(c.kind));
         let ctx = ui.ctx().clone();
-        if in_guild_text && self.show_members {
+        // Group DMs list their members too (Discord's "MEMBERS—N").
+        let group_dm = (self.current_guild.is_none() && !self.friends_open)
+            .then_some(self.current_channel)
+            .flatten()
+            .filter(|c| self.store.channels.get(c).is_some_and(|c| c.kind == discord::model::channel_kind::GROUP_DM));
+        if let Some(ch) = group_dm.filter(|_| self.show_members) {
+            SidePanel::right("group_dm_members")
+                .exact_width(MEMBERS)
+                .resizable(false)
+                .show_separator_line(false)
+                .frame(Frame::none().fill(t.page(t.bg_primary)))
+                .show_inside(ui, |ui| {
+                    paint_theme_surface(&ctx, ui.painter(), ui.max_rect(), 0.0, surface::CHAT, &t);
+                    let r = ui.max_rect();
+                    ui.painter().vline(r.left() + 0.5, r.y_range(), Stroke::new(1.0_f32, t.border_subtle));
+                    self.group_dm_members_ui(ui, ch)
+                });
+        } else if in_guild_text && self.show_members {
             SidePanel::right("member_list")
                 .exact_width(MEMBERS)
                 .resizable(false)
@@ -1180,6 +1197,14 @@ pub const SMOOTH: egui::TextureOptions = egui::TextureOptions { mipmap_mode: Som
 /// Asking for the drawn size keeps pictures sharp: the CDN resizes them
 /// well (like a browser does), and they're drawn 1:1 instead of blended
 /// from a big image's mipmaps, which looks soft.
+/// Pixels per point to fetch pictures at: at least 2, as Discord's own client does. A
+/// CDN picture fetched exactly at the drawn size (48 px for a 40 pt icon at 1.17x) comes
+/// back soft, and fractional scales (1.17, 1.25) resample it again; twice the size,
+/// shrunk with mipmaps, stays sharp (GitHub #12, "low quality server icons").
+pub fn fetch_scale(ctx: &egui::Context) -> f32 {
+    ctx.pixels_per_point().max(2.0)
+}
+
 pub fn cdn_size(px: f32) -> u32 {
     const SIZES: [u32; 26] = [16, 20, 22, 24, 28, 32, 40, 44, 48, 56, 60, 64, 80, 96, 100, 128, 160, 240, 256, 300, 320, 480, 512, 600, 640, 1024];
     let px = px.round() as u32;

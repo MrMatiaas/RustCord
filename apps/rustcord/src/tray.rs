@@ -7,7 +7,7 @@
 //! (plain Win32: Shell_NotifyIcon, TrackPopupMenu); picks reach the app over a
 //! channel and wake it.
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 use std::sync::mpsc::Receiver;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,11 +25,14 @@ pub enum TrayAction {
 #[cfg(windows)]
 pub use win::{is_foreground, notify, remove, round_corners, set_badge, set_window_icons, start, system_animations, system_high_contrast, system_light_theme, take_keyboard_focus};
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub use linux::{activate_running, remove, start};
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn start(_: eframe::egui::Context) -> Option<Receiver<TrayAction>> {
     None
 }
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn remove() {}
 #[cfg(not(windows))]
 pub fn round_corners(_: isize) {}
@@ -492,5 +495,141 @@ mod win {
             DispatchMessageW(&msg);
         }
         TRAY_HWND.store(0, Ordering::Release);
+    }
+}
+
+/// Linux: a StatusNotifierItem (the tray protocol of KDE, Waybar, Quickshell, AGS…, the one
+/// Steam's and Discord's icons use), served on D-Bus from its own thread.
+#[cfg(target_os = "linux")]
+mod linux {
+    use super::TrayAction;
+    use ksni::blocking::TrayMethods;
+    use std::sync::mpsc::{Receiver, Sender};
+    use std::sync::{Mutex, OnceLock};
+
+    static HANDLE: OnceLock<Mutex<Option<ksni::blocking::Handle<Icon>>>> = OnceLock::new();
+
+    struct Icon {
+        tx: Sender<TrayAction>,
+        ctx: eframe::egui::Context,
+        pixmaps: Vec<ksni::Icon>,
+    }
+
+    impl Icon {
+        fn send(&self, action: TrayAction) {
+            let _ = self.tx.send(action);
+            self.ctx.request_repaint();
+        }
+    }
+
+    impl ksni::Tray for Icon {
+        fn id(&self) -> String {
+            "rustcord".into()
+        }
+        fn title(&self) -> String {
+            "Discord".into()
+        }
+        fn icon_name(&self) -> String {
+            String::new()
+        }
+        fn icon_pixmap(&self) -> Vec<ksni::Icon> {
+            self.pixmaps.clone()
+        }
+        fn tool_tip(&self) -> ksni::ToolTip {
+            ksni::ToolTip { title: "Discord".into(), ..Default::default() }
+        }
+        fn activate(&mut self, _x: i32, _y: i32) {
+            self.send(TrayAction::Open);
+        }
+        fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
+            use ksni::menu::StandardItem;
+            let item = |label: &str, action: TrayAction| -> ksni::MenuItem<Self> {
+                StandardItem { label: label.into(), activate: Box::new(move |this: &mut Self| this.send(action)), ..Default::default() }.into()
+            };
+            vec![
+                item("Open Discord", TrayAction::Open),
+                item("About", TrayAction::About),
+                ksni::MenuItem::Separator,
+                item("Restart", TrayAction::Restart),
+                item("Quit Discord", TrayAction::Quit),
+            ]
+        }
+    }
+
+    /// RustCord's icon at the sizes trays ask for, as ARGB (network byte order).
+    fn pixmaps() -> Vec<ksni::Icon> {
+        let Ok(img) = image::load_from_memory(include_bytes!("../assets/icon-256.png")) else { return Vec::new() };
+        [22u32, 32, 48, 64]
+            .iter()
+            .map(|&size| {
+                let rgba = img.resize_exact(size, size, image::imageops::FilterType::Lanczos3).to_rgba8();
+                let data = rgba.pixels().flat_map(|p| [p[3], p[0], p[1], p[2]]).collect();
+                ksni::Icon { width: size as i32, height: size as i32, data }
+            })
+            .collect()
+    }
+
+    /// Where the running RustCord listens for a second launch.
+    fn socket_path() -> Option<std::path::PathBuf> {
+        let dir = std::env::var_os("XDG_RUNTIME_DIR")?;
+        Some(std::path::Path::new(&dir).join("rustcord.sock"))
+    }
+
+    /// A RustCord is already running (maybe hidden in the tray): bring its window up.
+    /// True if one answered (then this launch should just exit).
+    pub fn activate_running() -> bool {
+        use std::io::Write;
+        if std::env::var_os("RUSTCORD_KEEP_OTHERS").is_some() {
+            return false;
+        }
+        let Some(path) = socket_path() else { return false };
+        match std::os::unix::net::UnixStream::connect(&path) {
+            Ok(mut stream) => stream.write_all(b"open\n").is_ok(),
+            Err(_) => false,
+        }
+    }
+
+    /// Answer later launches: each connection shows this window.
+    fn listen(tx: Sender<TrayAction>, ctx: eframe::egui::Context) {
+        if std::env::var_os("RUSTCORD_KEEP_OTHERS").is_some() || std::env::args().any(|a| a == "--demo") {
+            return;
+        }
+        let Some(path) = socket_path() else { return };
+        let _ = std::fs::remove_file(&path);
+        let Ok(listener) = std::os::unix::net::UnixListener::bind(&path) else { return };
+        let _ = std::thread::Builder::new().name("rustcord-activate".into()).spawn(move || {
+            for stream in listener.incoming() {
+                if stream.is_ok() {
+                    log::info!("tray: another launch asked for the window");
+                    let _ = tx.send(TrayAction::Open);
+                    ctx.request_repaint();
+                }
+            }
+        });
+    }
+
+    /// Start the tray icon. None if no tray host could be reached (then closing the
+    /// window quits, as before).
+    pub fn start(ctx: eframe::egui::Context) -> Option<Receiver<TrayAction>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        listen(tx.clone(), ctx.clone());
+        match (Icon { tx, ctx, pixmaps: pixmaps() }).spawn() {
+            Ok(handle) => {
+                let _ = HANDLE.set(Mutex::new(Some(handle)));
+                log::info!("tray: icon shown (StatusNotifierItem)");
+                Some(rx)
+            }
+            Err(e) => {
+                log::warn!("tray: no tray icon: {e}");
+                None
+            }
+        }
+    }
+
+    /// Take the icon away before exiting.
+    pub fn remove() {
+        if let Some(handle) = HANDLE.get().and_then(|h| h.lock().ok()?.take()) {
+            handle.shutdown().wait();
+        }
     }
 }

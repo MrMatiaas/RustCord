@@ -1076,7 +1076,20 @@ pub(crate) async fn run(
                 } else {
                     0
                 };
-                let active = enabled && !control.muted && !control.deafened && latest.is_some();
+                // FakeSoundboard: queued sounds join the microphone (or replace it while muted).
+                let mut injected: crate::Frame = [0.0; 960];
+                let has_injected = enabled && !waiting && !control.deafened && !stalled && crate::take_injected(&mut injected);
+                let mic_on = !control.muted && latest.is_some();
+                let latest = if has_injected {
+                    let mut frame = if mic_on { latest.unwrap_or([0.0; 960]) } else { [0.0; 960] };
+                    for (sample, extra) in frame.iter_mut().zip(injected.iter()) {
+                        *sample += extra;
+                    }
+                    Some(frame)
+                } else {
+                    latest
+                };
+                let active = enabled && !control.deafened && ((!control.muted && latest.is_some()) || has_injected);
                 if active && !speaking_now {
                     json_send(&mut ws, speaking(true, ssrc)).await?;
                     speaking_now = true;

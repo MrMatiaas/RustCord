@@ -98,7 +98,11 @@ pub enum Command {
     /// Recent mentions for the inbox.
     FetchMentions,
     /// Trending GIFs (None) or a GIF search.
-    FetchGifs(Option<String>),
+    /// GIF search (or trending, without a query) from a provider (GifProviderSwitcher).
+    FetchGifs(Option<String>, rencord::plugins::gif_provider_switcher::GifProvider),
+    /// The GIF picker's category tiles from a provider Discord doesn't proxy (Tenor or
+    /// Giphy directly): answered as `Event::Api { tag: "expr:gifcats" }`.
+    FetchGifCategories(rencord::plugins::gif_provider_switcher::GifProvider),
     FetchTheme(String),
     /// Quests + Orbs balance.
     FetchQuests,
@@ -1565,11 +1569,29 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                     em.emit(Event::Mentions(http.mentions().await.map_err(|e| format!("{e:#}"))));
                 });
             }
-            Command::FetchGifs(query) => {
+            Command::FetchGifs(query, provider) => {
                 let (http, em) = (http.clone(), em.clone());
                 tokio::spawn(async move {
-                    let result = http.gifs(query.as_deref()).await.map_err(|e| format!("{e:#}"));
+                    let result = match (provider.discord_param(), provider.url(query.as_deref())) {
+                        (Some(param), _) => http.gifs(query.as_deref(), param).await.map_err(|e| format!("{e:#}")),
+                        // Tenor or Giphy directly: no Discord token goes with these.
+                        (None, Some(url)) => fetch_json(http.plain_client(), &url).await.map(|v| provider.parse_gifs(&v)),
+                        (None, None) => Ok(Vec::new()),
+                    };
+                    if let Ok(list) = &result {
+                        log::info!("gifs: {} from {} ({:?})", list.len(), provider.label(), list.first().map(|g| g.url.split('/').take(3).collect::<Vec<_>>().join("/")));
+                    }
                     em.emit(Event::Gifs { query, result });
+                });
+            }
+            Command::FetchGifCategories(provider) => {
+                let (http, em) = (http.clone(), em.clone());
+                tokio::spawn(async move {
+                    let result = match provider.categories_url() {
+                        Some(url) => fetch_json(http.plain_client(), &url).await.map(|v| provider.parse_categories(&v)),
+                        None => Ok(serde_json::json!({ "categories": [] })),
+                    };
+                    em.emit(Event::Api { tag: "expr:gifcats".into(), result });
                 });
             }
             Command::Relationship { user, add, location } => {
@@ -1679,6 +1701,12 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
             Command::FetchTheme(url) => spawn_theme_fetch(http.plain_client().clone(), url, em.clone()),
         }
     }
+}
+
+/// GET a JSON document from outside Discord (no Discord headers or token).
+async fn fetch_json(client: &reqwest::Client, url: &str) -> Result<serde_json::Value, String> {
+    let resp = client.get(url).send().await.and_then(|r| r.error_for_status()).map_err(|e| e.without_url().to_string())?;
+    resp.json::<serde_json::Value>().await.map_err(|e| e.without_url().to_string())
 }
 
 pub fn spawn_theme_fetch(client: reqwest::Client, url: String, em: Emitter) {

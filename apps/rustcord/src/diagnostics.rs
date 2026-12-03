@@ -108,6 +108,12 @@ pub fn init() {
     for module in ["tungstenite", "tokio_tungstenite", "hyper", "hyper_util", "reqwest", "h2", "rustls", "native_tls"] {
         builder.filter_module(module, log::LevelFilter::Info);
     }
+    // Linux: the D-Bus library (keyring, accessibility, desktop portals) logs every
+    // handshake step and socket read at info, through `tracing`'s span records: hundreds
+    // of multi-kilobyte lines per start that bury RustCord's own. Only its problems show.
+    for module in ["zbus", "zbus_names", "zvariant", "tracing::span", "async_io", "polling"] {
+        builder.filter_module(module, log::LevelFilter::Warn);
+    }
     builder
         .target(env_logger::Target::Pipe(Box::new(Tee { file: file.map(Mutex::new) })))
         .format_timestamp_millis()

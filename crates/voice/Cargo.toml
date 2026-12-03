@@ -83,6 +83,14 @@ windows-future = "=0.2.1"
 # Windows Graphics Capture (monitors and windows), as in Serein.
 windows-capture = "=2.0.1"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Go Live on Linux: the desktop portal (xdg-desktop-portal ScreenCast) picks the screen or
+# window and hands over a PipeWire stream; the system audio comes from PipeWire too.
+# ashpd at the version rfd already builds (async-std flavour, so no second runtime).
+ashpd = { version = "=0.11.1", default-features = false, features = ["async-std"] }
+pipewire = "0.10"
+pollster = "0.4"
+
 [dev-dependencies]
 # RustCord drives `connect` from a multi-threaded runtime; the API tests do the same.
 tokio = { version = "1.50", features = ["rt-multi-thread", "io-util"] }

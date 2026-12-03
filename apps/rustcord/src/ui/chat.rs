@@ -830,7 +830,7 @@ impl RustCord {
                         );
                         ui.add_space(4.0);
                         do_search = search.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !self.search_input.trim().is_empty();
-                        if channel.guild_id.is_some() {
+                        if channel.guild_id.is_some() || channel.kind == channel_kind::GROUP_DM {
                             let r = header_icon(ui, &t, icon::PEOPLE, self.show_members, if self.show_members { "Hide Member List" } else { "Show Member List" });
                             toggle_members = r.clicked();
                         } else if is_dm {

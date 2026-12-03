@@ -124,11 +124,17 @@ pub struct SharePicker {
     quality: voice::StreamQuality,
     audio: bool,
     opened: u64,
+    /// For the system's own picker (Linux: the desktop portal), whose answer comes later.
+    tx: std::sync::mpsc::Sender<PickerMsg>,
+    /// The system's picker is open: Go Live waits for it.
+    preparing: bool,
 }
 
 enum PickerMsg {
     Sources(Result<Vec<voice::ScreenSource>, String>),
     Thumb(String, voice::VideoFrame),
+    /// The system's picker closed: what to share (or why not), with the chosen quality and audio.
+    Prepared(Result<voice::ScreenSource, String>, voice::StreamQuality, bool),
 }
 
 /// Copy a frame into a texture (a video frame is opaque, so straight RGBA is
@@ -177,6 +183,7 @@ impl RustCord {
             return;
         }
         let (tx, rx) = std::sync::mpsc::channel();
+        let picker_tx = tx.clone();
         let ctx = self.ctx.clone();
         // Listing windows and grabbing a still of each takes a moment: off the UI thread.
         let _ = std::thread::Builder::new().name("rustcord-share-sources".into()).spawn(move || {
@@ -199,14 +206,18 @@ impl RustCord {
             thumbs: HashMap::new(),
             windows_tab: false,
             selected: None,
-            // Discord's defaults: 1080p60 with Nitro, 720p30 without.
-            quality: if self.store.me.as_ref().and_then(|u| u.premium_type).is_some_and(|p| p > 0) {
+            // Discord's defaults: 1080p60 with Nitro (or FakeNitro's stream quality), 720p30 without.
+            quality: if self.store.me.as_ref().and_then(|u| u.premium_type).is_some_and(|p| p > 0)
+                || self.fake_nitro().is_some_and(|s| s.bool("enableStreamQualityBypass"))
+            {
                 voice::StreamQuality { max_height: 1080, fps: 60 }
             } else {
                 voice::StreamQuality { max_height: 720, fps: 30 }
             },
             audio: true,
             opened: self.ctx.cumulative_pass_nr(),
+            tx: picker_tx,
+            preparing: false,
         });
     }
 
@@ -243,6 +254,9 @@ impl RustCord {
         if let Some(h) = &g.handle {
             h.stop();
         }
+        // A portal session Discord never got to stream from (Linux) ends too.
+        let source = g.source.clone();
+        let _ = std::thread::Builder::new().name("rustcord-share-release".into()).spawn(move || voice::release_screen_source(&source));
         self.backend.send(Command::StreamDelete(g.key));
     }
 
@@ -855,6 +869,7 @@ impl RustCord {
     pub fn share_picker_ui(&mut self, ctx: &egui::Context) {
         let t = self.theme.clone();
         let Some(pk) = self.share_picker.as_mut() else { return };
+        let (mut prepared, mut prepare_error) = (None, None);
         while let Ok(msg) = pk.rx.try_recv() {
             match msg {
                 PickerMsg::Sources(s) => {
@@ -871,8 +886,26 @@ impl RustCord {
                         pk.thumbs.insert(id, tex);
                     }
                 }
+                PickerMsg::Prepared(result, quality, audio) => {
+                    pk.preparing = false;
+                    match result {
+                        Ok(source) => prepared = Some((source, quality, audio)),
+                        Err(e) => prepare_error = Some(e),
+                    }
+                }
             }
         }
+        if let Some((s, q, a)) = prepared {
+            self.share_picker = None;
+            self.start_go_live(s, q, a);
+            return;
+        }
+        if let Some(e) = prepare_error {
+            if !e.contains("cancelled") {
+                self.toast(format!("Couldn't share your screen: {e}"), true);
+            }
+        }
+        let Some(pk) = self.share_picker.as_mut() else { return };
         let screen = ctx.screen_rect();
         let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         let mut go: Option<(voice::ScreenSource, voice::StreamQuality, bool)> = None;
@@ -1006,10 +1039,11 @@ impl RustCord {
                     ui.horizontal(|ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let chosen = pk.selected.as_ref().and_then(|id| pk.sources.as_ref()?.as_ref().ok()?.iter().find(|s| &s.id == id).cloned());
-                            let enabled = chosen.is_some();
+                            let enabled = chosen.is_some() && !pk.preparing;
+                            let label = if pk.preparing { "Waiting…" } else { "Go Live" };
                             let b = ui.add_enabled(
                                 enabled,
-                                egui::Button::new(RichText::new("Go Live").font(FontId::new(14.0, egui::FontFamily::Name(crate::style::BOLD.into()))).color(Color32::WHITE))
+                                egui::Button::new(RichText::new(label).font(FontId::new(14.0, egui::FontFamily::Name(crate::style::BOLD.into()))).color(Color32::WHITE))
                                     .fill(t.accent)
                                     .rounding(8.0)
                                     .min_size(vec2(110.0, 38.0)),
@@ -1022,14 +1056,34 @@ impl RustCord {
                             if ui.add(egui::Button::new(RichText::new("Cancel").size(14.0).color(t.header_primary)).frame(false)).clicked() {
                                 close = true;
                             }
+                            if pk.preparing {
+                                ui.label(RichText::new("Pick what to share in the system dialog").size(13.0).color(t.text_muted));
+                            }
                         });
                     });
                 });
         });
         if let Some((s, q, a)) = go {
-            self.share_picker = None;
-            self.start_go_live(s, q, a);
-        } else if close {
+            if cfg!(target_os = "linux") {
+                // The desktop portal asks the user first (its own dialog); Discord is asked
+                // for the stream only once something was picked.
+                if let Some(pk) = self.share_picker.as_mut() {
+                    pk.preparing = true;
+                    let (tx, ctx) = (pk.tx.clone(), self.ctx.clone());
+                    let _ = std::thread::Builder::new().name("rustcord-share-portal".into()).spawn(move || {
+                        let result = voice::prepare_screen_source(&s, q);
+                        // The picker went away meanwhile (the call ended): don't keep the session.
+                        if let Err(std::sync::mpsc::SendError(PickerMsg::Prepared(Ok(source), ..))) = tx.send(PickerMsg::Prepared(result, q, a)) {
+                            voice::release_screen_source(&source);
+                        }
+                        ctx.request_repaint();
+                    });
+                }
+            } else {
+                self.share_picker = None;
+                self.start_go_live(s, q, a);
+            }
+        } else if close && !self.share_picker.as_ref().is_some_and(|pk| pk.preparing) {
             self.share_picker = None;
         }
     }

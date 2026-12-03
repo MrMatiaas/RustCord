@@ -87,6 +87,10 @@ pub trait Plugin: Send {
     /// A message was edited. `new` starts as a copy of `old` with the update applied.
     fn message_update(&mut self, _cx: &Cx, _old: &Message, _new: &mut Message) {}
 
+    /// A message from history (a page loaded by scrolling, or the cache): not new, so
+    /// not for loggers, but for plugins that change how messages look.
+    fn message_loaded(&mut self, _cx: &Cx, _msg: &mut Message) {}
+
     /// A message was deleted.
     fn message_delete(&mut self, _cx: &Cx, _msg: &mut Message) -> DeleteAction {
         DeleteAction::Remove
@@ -294,6 +298,13 @@ impl Rencord {
     pub fn message_create(&mut self, msg: &mut Message) {
         self.each(|p, cx| {
             p.message_create(cx, msg);
+            true
+        });
+    }
+
+    pub fn message_loaded(&mut self, msg: &mut Message) {
+        self.each(|p, cx| {
+            p.message_loaded(cx, msg);
             true
         });
     }

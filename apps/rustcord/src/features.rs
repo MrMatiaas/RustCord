@@ -60,6 +60,8 @@ pub struct EmojiRules {
     pub nitro: bool,
     /// Other servers' emoji are allowed in this channel.
     pub external: bool,
+    /// Rencord's FakeNitro sends emoji you can't use as picture links.
+    pub fake: bool,
 }
 
 impl EmojiRules {
@@ -71,6 +73,15 @@ impl EmojiRules {
             EmojiAccess::Locked
         } else {
             EmojiAccess::Usable
+        }
+    }
+
+    /// [`Self::access`] for putting an emoji in a message: with FakeNitro on, one you
+    /// can't use is sent as a link instead (reactions can't be faked).
+    pub fn pick_access(&self, from: Id, animated: bool, managed: bool) -> EmojiAccess {
+        match self.access(from, animated, managed) {
+            EmojiAccess::Locked | EmojiAccess::Hidden if self.fake => EmojiAccess::Usable,
+            access => access,
         }
     }
 }
@@ -749,17 +760,122 @@ impl RustCord {
             Some(c) => self.store.channel_perms(c).map_or(true, |p| p & discord::model::permissions::USE_EXTERNAL_EMOJIS != 0),
             None => true,
         };
-        EmojiRules { here, nitro: self.has_nitro(), external }
+        let fake = self
+            .rencord
+            .enabled(rencord::plugins::fake_nitro::ID)
+            .is_some_and(|p| p.settings.bool("enableEmojiBypass"));
+        EmojiRules { here, nitro: self.has_nitro(), external, fake }
+    }
+
+    /// FakeNitro: send a sticker you can't use as its link (PNG, GIF) or, for an animated
+    /// (APNG) one, download it to attach as a GIF. False when it can be sent normally.
+    pub fn fake_nitro_sticker(&mut self, channel: Id, id: Id) -> bool {
+        use rencord::plugins::fake_nitro as fake;
+        let Some(settings) = self.fake_nitro().filter(|s| s.bool("enableStickerBypass")).cloned() else { return false };
+        let Some((guild, sticker)) = self
+            .store
+            .guilds
+            .iter()
+            .find_map(|(gid, g)| g.guild.stickers.iter().find(|s| s.id == id).map(|s| (*gid, s.clone())))
+        else {
+            return false;
+        };
+        let here = self.store.channels.get(&channel).and_then(|c| c.guild_id);
+        let external = match self.store.channels.get(&channel).filter(|c| c.guild_id.is_some()) {
+            Some(c) => self.store.channel_perms(c).map_or(true, |p| p & discord::model::permissions::USE_EXTERNAL_STICKERS != 0),
+            None => true,
+        };
+        let usable = sticker.available != Some(false) && (here == Some(guild) || (self.has_nitro() && external));
+        if usable || sticker.format_type == fake::STICKER_LOTTIE {
+            return false;
+        }
+        if sticker.format_type == fake::STICKER_APNG {
+            let url = fake::sticker_url(&settings, id, fake::STICKER_APNG, true);
+            self.fake_stickers.insert(url.clone(), (channel, sticker.name.clone()));
+            self.backend.send(Command::FetchBytes(url));
+            self.toast("FakeNitro: converting the animated sticker to a GIF…", false);
+            return true;
+        }
+        match fake::sticker_link(&settings, id, &sticker.name, sticker.format_type) {
+            Some(link) => {
+                self.send_message(channel, link);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Where GIF search goes: GifProviderSwitcher's choice, else Discord's endpoints.
+    pub fn gif_provider(&self) -> rencord::plugins::gif_provider_switcher::GifProvider {
+        use rencord::plugins::gif_provider_switcher as gps;
+        self.rencord.enabled(gps::ID).map(|p| gps::provider(&p.settings)).unwrap_or_default()
+    }
+
+    /// GifProviderSwitcher: switch provider (from the GIF picker) and search again.
+    pub fn set_gif_provider(&mut self, provider: rencord::plugins::gif_provider_switcher::GifProvider) {
+        use rencord::plugins::gif_provider_switcher as gps;
+        let Some(index) = self.rencord.entries().iter().position(|e| e.meta.id == gps::ID) else { return };
+        self.rencord.set_setting(index, "provider", rencord::SettingValue::Text(gps::setting_value(provider).into()));
+        self.gif_provider_changed();
+    }
+
+    /// The provider changed (in the picker or in the plugin's settings): forget what the
+    /// last one gave and ask the new one.
+    pub fn gif_provider_changed(&mut self) {
+        self.api_results.remove("expr:gifcats");
+        self.gif_trending = None;
+        let provider = self.gif_provider();
+        if let Some(g) = self.gif_picker.as_mut() {
+            g.results = None;
+            g.edited = None;
+            self.backend.send(Command::FetchGifs(g.query.clone(), provider));
+        }
+        self.backend.send(Command::FetchGifs(None, provider));
+    }
+
+    /// FakeNitro's settings, while it's on.
+    pub fn fake_nitro(&self) -> Option<&rencord::PluginSettings> {
+        self.rencord.enabled(rencord::plugins::fake_nitro::ID).map(|p| &p.settings)
+    }
+
+    /// FakeNitro: the custom emoji in `content` that can't be used in `channel` become
+    /// links to their pictures. Returns whether it changed anything.
+    pub fn fake_nitro_emoji(&self, channel: Id, content: &mut String) -> bool {
+        let Some(settings) = self.fake_nitro() else { return false };
+        let mut rules = self.emoji_rules(Some(channel));
+        rules.fake = false;
+        let lookup = |id: Id| {
+            self.store.guilds.iter().find_map(|(gid, g)| {
+                let e = g.guild.emojis.iter().find(|e| e.id == Some(id))?;
+                (rules.access(*gid, e.animated, e.managed) != EmojiAccess::Usable || e.available == Some(false))
+                    .then(|| (e.name.clone().unwrap_or_else(|| "emoji".into()), e.animated))
+            })
+        };
+        rencord::plugins::fake_nitro::outgoing_emoji(settings, content, lookup)
     }
 
     /// Whether the server emoji `id` can be used in `channel`. An emoji not
     /// found in any server you're in can't be.
     pub fn custom_emoji_access(&self, id: Id, channel: Option<Id>) -> EmojiAccess {
+        self.custom_emoji_access_for(id, channel, false)
+    }
+
+    /// [`Self::custom_emoji_access`]; `insert` (into a message, not a reaction) lets
+    /// FakeNitro make locked ones usable.
+    pub fn custom_emoji_access_for(&self, id: Id, channel: Option<Id>, insert: bool) -> EmojiAccess {
         let rules = self.emoji_rules(channel);
         self.store
             .guilds
             .iter()
-            .find_map(|(gid, g)| g.guild.emojis.iter().find(|e| e.id == Some(id)).map(|e| rules.access(*gid, e.animated, e.managed)))
+            .find_map(|(gid, g)| {
+                g.guild.emojis.iter().find(|e| e.id == Some(id)).map(|e| {
+                    if insert {
+                        rules.pick_access(*gid, e.animated, e.managed)
+                    } else {
+                        rules.access(*gid, e.animated, e.managed)
+                    }
+                })
+            })
             .unwrap_or(EmojiAccess::Locked)
     }
 
@@ -779,7 +895,8 @@ impl RustCord {
         // (The pickers don't offer these; a Nitro-locked emoji would reach
         // Discord as plain ":name:" text.)
         if let PickedEmoji::Custom { id, .. } = &picked {
-            if self.custom_emoji_access(*id, picker.target.channel(self.compose.poll.as_ref())) != EmojiAccess::Usable {
+            let insert = matches!(picker.target, PickerTarget::Insert { .. });
+            if self.custom_emoji_access_for(*id, picker.target.channel(self.compose.poll.as_ref()), insert) != EmojiAccess::Usable {
                 return;
             }
         }
@@ -858,7 +975,7 @@ impl RustCord {
                         e.name.as_deref() == Some(name)
                             && e.id.is_some()
                             && e.available != Some(false)
-                            && rules.access(*g, e.animated, e.managed) == EmojiAccess::Usable
+                            && rules.pick_access(*g, e.animated, e.managed) == EmojiAccess::Usable
                     })
                 });
                 if let Some(e) = found {
@@ -1347,7 +1464,7 @@ impl RustCord {
         // Trending GIFs were fetched at startup: show them straight away and
         // refresh quietly.
         let cached = self.gif_trending.clone();
-        self.backend.send(Command::FetchGifs(None));
+        self.backend.send(Command::FetchGifs(None, self.gif_provider()));
         self.gif_picker = Some(GifPicker {
             channel,
             search: String::new(),
@@ -1363,7 +1480,7 @@ impl RustCord {
     /// when a picker is opened.
     pub fn warm_up(&mut self) {
         if self.gif_trending.is_none() {
-            self.backend.send(Command::FetchGifs(None));
+            self.backend.send(Command::FetchGifs(None, self.gif_provider()));
         }
         // Favourite GIFs and sticker use, for the expression picker.
         self.want_frecency();
@@ -1375,6 +1492,7 @@ impl RustCord {
 
     /// Run the debounced search once typing pauses.
     pub fn gif_search_tick(&mut self) {
+        let provider = self.gif_provider();
         let Some(g) = self.gif_picker.as_mut() else { return };
         let Some(at) = g.edited else { return };
         if at.elapsed() < std::time::Duration::from_millis(350) {
@@ -1387,7 +1505,7 @@ impl RustCord {
         if query != g.query || g.results.as_ref().is_some_and(|r| r.is_err()) {
             g.query = query.clone();
             g.results = None;
-            self.backend.send(Command::FetchGifs(query));
+            self.backend.send(Command::FetchGifs(query, provider));
         }
     }
 
@@ -1573,4 +1691,27 @@ mod tests {
         // A field the file doesn't have yet (a newer RustCord's) is added.
         assert_eq!(merge_changed(Some(json!({ "zoom": 1.5 })), Some(&now), &now), json!({ "zoom": 1.5, "hour24": true }));
     }
+}
+
+/// FakeNitro: an animated PNG sticker as a looping GIF (Discord shows uploaded GIFs
+/// animated; a sticker link to an APNG shows only its first frame).
+pub fn apng_to_gif(png: &[u8]) -> Result<Vec<u8>, String> {
+    use image::codecs::gif::{GifEncoder, Repeat};
+    use image::codecs::png::PngDecoder;
+    use image::AnimationDecoder;
+    let decoder = PngDecoder::new(std::io::Cursor::new(png)).map_err(|e| e.to_string())?;
+    let frames: Vec<image::Frame> = if decoder.is_apng().unwrap_or(false) {
+        decoder.apng().map_err(|e| e.to_string())?.into_frames().collect_frames().map_err(|e| e.to_string())?
+    } else {
+        let still = image::load_from_memory(png).map_err(|e| e.to_string())?.to_rgba8();
+        vec![image::Frame::new(still)]
+    };
+    let mut out = Vec::new();
+    {
+        // Speed 10 of 30: good colours for a 160 px picture, still a few ms a frame.
+        let mut encoder = GifEncoder::new_with_speed(&mut out, 10);
+        encoder.set_repeat(Repeat::Infinite).map_err(|e| e.to_string())?;
+        encoder.encode_frames(frames).map_err(|e| e.to_string())?;
+    }
+    Ok(out)
 }
