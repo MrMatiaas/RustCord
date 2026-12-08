@@ -976,17 +976,19 @@ pub fn install_fonts(ctx: &egui::Context) {
     // to Discord's nearest icons).
     fonts.font_data.insert("discord-icons".into(), FontData::from_static(DISCORD_ICONS));
     let mut icons = vec!["discord-icons".to_string()];
+    fonts.font_data.insert("discord-icons-fallback".into(), FontData::from_static(DISCORD_ICONS_FALLBACK));
     #[cfg(not(windows))]
-    {
-        fonts.font_data.insert("discord-icons-fallback".into(), FontData::from_static(DISCORD_ICONS_FALLBACK));
-        icons.push("discord-icons-fallback".into());
-    }
+    icons.push("discord-icons-fallback".into());
     for path in ["C:\\Windows\\Fonts\\SegoeIcons.ttf", "C:\\Windows\\Fonts\\segmdl2.ttf"] {
         if let Some(data) = font_file(path) {
             fonts.font_data.insert(path.into(), data);
             icons.push(path.to_string());
         }
     }
+    // Windows 10 has no Segoe Fluent Icons and MDL2 lacks some of its icons: Discord's
+    // nearest ones fill those gaps instead of empty boxes.
+    #[cfg(windows)]
+    icons.push("discord-icons-fallback".into());
     icons.extend(fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default());
     fonts.families.insert(FontFamily::Name(ICONS.into()), icons);
     ctx.set_fonts(fonts);
@@ -1028,7 +1030,6 @@ pub fn medium(size: f32) -> egui::FontId {
 const DISCORD_ICONS: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/fonts/discord-icons.ttf"));
 /// Off Windows: Discord's icons at the Segoe code points that Windows' own
 /// icon font draws there.
-#[cfg(not(windows))]
 const DISCORD_ICONS_FALLBACK: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/fonts/discord-icons-fallback.ttf"));
 
 pub fn icon_font(size: f32) -> egui::FontId {
