@@ -144,6 +144,11 @@ impl RustCord {
                     }
                     if b.on_hover_text(tip).clicked() {
                         ctx.send_viewport_cmd(match cmd {
+                            // Like Discord: with a tray icon the X hides the window there.
+                            0 if self.has_tray() => {
+                                log::info!("tray: window hidden to the tray");
+                                ViewportCommand::Visible(false)
+                            }
                             0 => ViewportCommand::Close,
                             1 => ViewportCommand::Maximized(!maximized),
                             _ => ViewportCommand::Minimized(true),
@@ -411,6 +416,7 @@ impl RustCord {
         self.share_picker_ui(ctx);
         self.stream_card_ui(ctx);
         self.watching_fullscreen_ui(ctx);
+        self.own_fullscreen_ui(ctx);
         self.server_settings_ui(ctx);
         self.quest_video_ui(ctx);
         self.account_menu_ui(ctx);

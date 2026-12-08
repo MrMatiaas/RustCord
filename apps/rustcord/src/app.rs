@@ -896,6 +896,11 @@ impl RustCord {
         self.restore_nav = nav.as_ref().map(|n| (n.guild, n.channel));
     }
 
+    /// A tray icon is showing (closing the window hides it there).
+    pub fn has_tray(&self) -> bool {
+        self.tray.is_some()
+    }
+
     /// What was picked on the tray icon.
     fn tray_actions(&mut self, ctx: &egui::Context) {
         let picks: Vec<crate::tray::TrayAction> = match &self.tray {

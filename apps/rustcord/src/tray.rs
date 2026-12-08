@@ -114,7 +114,20 @@ mod win {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
+    /// RustCord's own window (see `set_window_icons`).
+    static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
+
     fn send(a: TrayAction) {
+        // Hidden to the tray, the window may get no frames to read the pick in: show it
+        // from here first (Quit then closes it at once).
+        let main = MAIN_HWND.load(Ordering::Acquire);
+        if main != 0 {
+            unsafe {
+                if IsWindowVisible(main as HWND) == 0 {
+                    ShowWindow(main as HWND, SW_SHOW);
+                }
+            }
+        }
         if let Some(tx) = TX.get().and_then(|t| t.lock().ok()) {
             let _ = tx.send(a);
         }
@@ -343,6 +356,7 @@ mod win {
     /// from the exe's own icon at exactly the sizes Windows asks for: the
     /// one eframe sets is a single 256 px image Windows scales down roughly.
     pub fn set_window_icons(hwnd: isize) {
+        MAIN_HWND.store(hwnd, Ordering::Release);
         unsafe {
             let hinst = GetModuleHandleW(std::ptr::null());
             for (kind, cx, cy) in [(ICON_BIG, SM_CXICON, SM_CYICON), (ICON_SMALL, SM_CXSMICON, SM_CYSMICON)] {

@@ -112,6 +112,10 @@ pub struct GoLiveUi {
     pub pending_watch: Option<(Id, Id)>,
     /// The voice channel's text chat is open beside the call.
     pub chat_open: bool,
+    /// Your own stream is on the big stage (your tile clicked while live).
+    pub own_focus: bool,
+    /// ...and full screen.
+    pub own_fullscreen: bool,
 }
 
 /// The "Screen Share" picker: monitors and windows with thumbnails, quality, audio.
@@ -251,6 +255,10 @@ impl RustCord {
     pub fn stop_go_live(&mut self) {
         let Some(g) = self.go_live.take() else { return };
         log::info!("go live: stopping {}", g.key);
+        self.golive_ui.own_focus = false;
+        if std::mem::take(&mut self.golive_ui.own_fullscreen) {
+            self.ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+        }
         if let Some(h) = &g.handle {
             h.stop();
         }
@@ -573,6 +581,94 @@ impl RustCord {
     }
 
     /// The watched stream's stats (zeros until it's up).
+    /// Your own stream is on the big stage in `channel`.
+    pub fn own_focused(&self, channel: Id) -> bool {
+        self.golive_ui.own_focus && self.go_live.as_ref().is_some_and(|g| g.channel == channel)
+    }
+
+    /// What your own stream sends (resolution, FPS, encoder).
+    pub fn own_stats(&self) -> voice::StreamStats {
+        self.go_live.as_ref().and_then(|g| g.handle.as_ref()).map(|h| h.stats()).unwrap_or_default()
+    }
+
+    /// Your own stream, big, like a stream you watch: Stream Info on hover,
+    /// double-click for full screen. Returns the rect left for the tiles.
+    pub fn own_stage(&mut self, ui: &mut Ui, t: &Theme, area: Rect) -> Rect {
+        let ctx = ui.ctx().clone();
+        let tex = self.own_stream_texture(&ctx);
+        let stats = self.own_stats();
+        let strip = 118.0_f32.min(area.height() * 0.24);
+        let stage = Rect::from_min_max(area.min, pos2(area.right(), area.bottom() - strip - 12.0));
+        let p = ui.painter_at(stage);
+        p.rect_filled(stage, 12.0, Color32::BLACK);
+        match &tex {
+            Some(tex) => {
+                let [w, h] = tex.size();
+                let video = fit(stage, w as f32, h as f32);
+                egui::Image::new((tex.id(), video.size())).rounding(Rounding::same(8.0)).paint_at(ui, video);
+            }
+            None => {
+                p.text(stage.center() - vec2(0.0, 14.0), Align2::CENTER_CENTER, SCREEN, icon_font(30.0), t.text_muted);
+                p.text(stage.center() + vec2(0.0, 22.0), Align2::CENTER_CENTER, "Starting your stream…", FontId::proportional(14.0), t.text_muted);
+            }
+        }
+        if ui.rect_contains_pointer(stage) && stats.width > 0 {
+            let bold = FontId::new(13.0, egui::FontFamily::Name(crate::style::BOLD.into()));
+            let mut rows: Vec<(&str, String)> = vec![
+                ("Video Codec:", if stats.codec.is_empty() { "H264".to_string() } else { stats.codec.to_string() }),
+                ("Resolution:", format!("{} x {}", stats.width, stats.height)),
+                ("FPS:", if stats.fps > 0.0 { format!("{:.0}", stats.fps) } else { "–".into() }),
+            ];
+            if stats.bitrate_kbps > 0 {
+                rows.push(("Bitrate:", format!("{:.1} Mbps", stats.bitrate_kbps as f32 / 1000.0)));
+            }
+            if !stats.engine.is_empty() {
+                rows.push(("Encoder:", stats.engine.to_string()));
+            }
+            let card = Rect::from_min_size(stage.min + vec2(12.0, 12.0), vec2(210.0, 12.0 + 19.0 * (rows.len() + 1) as f32));
+            p.rect_filled(card, 8.0, Color32::from_black_alpha(185));
+            p.text(card.min + vec2(10.0, 8.0), Align2::LEFT_TOP, "Stream Info", bold.clone(), Color32::WHITE);
+            for (i, (k, v)) in rows.into_iter().enumerate() {
+                let y = card.top() + 8.0 + 19.0 * (i + 1) as f32;
+                p.text(pos2(card.left() + 10.0, y), Align2::LEFT_TOP, k, FontId::proportional(12.5), crate::style::rgba(255, 255, 255, 200));
+                p.text(pos2(card.right() - 10.0, y), Align2::RIGHT_TOP, v, bold.clone(), Color32::WHITE);
+            }
+        }
+        ctx.request_repaint_after(Duration::from_millis(100));
+        let resp = ui.interact(stage, egui::Id::new("own_stream_video"), Sense::click());
+        if resp.double_clicked() {
+            self.golive_ui.own_fullscreen = !self.golive_ui.own_fullscreen;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.golive_ui.own_fullscreen));
+        }
+        Rect::from_min_max(pos2(area.left(), area.bottom() - strip), area.max)
+    }
+
+    /// Your own stream full screen: Esc or double-click to leave.
+    pub fn own_fullscreen_ui(&mut self, ctx: &egui::Context) {
+        if !self.golive_ui.own_fullscreen {
+            return;
+        }
+        let Some(tex) = self.own_stream_texture(ctx) else { return };
+        let screen = ctx.screen_rect();
+        let mut leave = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        egui::Area::new(egui::Id::new("own_stream_fullscreen")).order(Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
+            let (r, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+            ui.painter().rect_filled(r, 0.0, Color32::BLACK);
+            let [w, h] = tex.size();
+            let video = fit(r, w as f32, h as f32);
+            egui::Image::new((tex.id(), video.size())).paint_at(ui, video);
+            if ui.rect_contains_pointer(r) {
+                ui.painter().text(pos2(r.right() - 20.0, r.top() + 20.0), Align2::RIGHT_TOP, "Esc to exit full screen", FontId::proportional(13.0), crate::style::rgba(255, 255, 255, 140));
+            }
+            leave |= resp.double_clicked();
+        });
+        ctx.request_repaint_after(Duration::from_millis(100));
+        if leave {
+            self.golive_ui.own_fullscreen = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+        }
+    }
+
     pub fn watching_stats(&self) -> voice::StreamStats {
         self.watching.as_ref().and_then(|w| w.handle.as_ref()).map(|h| h.stats()).unwrap_or_default()
     }

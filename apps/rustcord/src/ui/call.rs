@@ -140,7 +140,13 @@ impl RustCord {
         p.text(pos2(header.left() + 24.0, cy), Align2::CENTER_CENTER, icon::SPEAK, icon_font(18.0), t.interactive_normal);
         let bold = |size: f32| FontId::new(size, egui::FontFamily::Name(crate::style::BOLD.into()));
         let title = paint_text_emoji(ui, &p, pos2(header.left() + 42.0, cy), &name, bold(16.0), t.header_primary);
-        let watching = self.watching.as_ref().filter(|w| w.channel == channel).map(|w| (w.streamer, w.viewers.clone()));
+        // Your own stream on the stage shows like one you watch: you, then who's watching.
+        let own = self.own_focused(channel);
+        let watching = if own {
+            self.store.me_id().zip(self.go_live.as_ref().map(|g| g.viewers.clone()))
+        } else {
+            self.watching.as_ref().filter(|w| w.channel == channel).map(|w| (w.streamer, w.viewers.clone()))
+        };
         let mut x = title.right();
         if let Some((streamer, _)) = &watching {
             p.text(pos2(x + 12.0, cy), Align2::CENTER_CENTER, crate::style::icon::CHEVRON, icon_font(10.0), t.text_muted);
@@ -195,7 +201,7 @@ impl RustCord {
             self.golive_ui.chat_open = !chat_on;
         }
         if let Some((_, viewers)) = &watching {
-            let stats = self.watching_stats();
+            let stats = if own { self.own_stats() } else { self.watching_stats() };
             // LIVE, then the quality ("1440p 60FPS").
             let pg = p.layout_no_wrap("LIVE".into(), bold(11.0), Color32::WHITE);
             let live = Rect::from_min_max(pos2(right - pg.size().x - 12.0, cy - 10.0), pos2(right - 2.0, cy + 10.0));
@@ -244,7 +250,13 @@ impl RustCord {
         let main_right = full.right() - chat_w;
         let body = Rect::from_min_max(pos2(full.left() + 16.0, header.bottom() + 16.0), pos2(main_right - 16.0, full.bottom() - bar_h.max(16.0)));
         if in_call {
-            let tiles_area = if watching.is_some() { self.watching_stage(ui, &t, body) } else { body };
+            let tiles_area = if own {
+                self.own_stage(ui, &t, body)
+            } else if watching.is_some() {
+                self.watching_stage(ui, &t, body)
+            } else {
+                body
+            };
             invite |= self.call_tiles(ui, &t, tiles_area, channel, gid, can_invite && watching.is_none());
             self.call_controls(ui, &t, Rect::from_min_max(pos2(full.left(), full.bottom() - bar_h), pos2(main_right, full.bottom())), can_invite);
         } else {
@@ -389,7 +401,11 @@ impl RustCord {
             self.toggle_voice_menu(super::voice_menu::VoiceMenuKind::User(uid), Rect::from_min_size(at, vec2(1.0, 1.0)));
         }
         if let Some((i, at)) = clicked {
-            if tiles[i].streaming && !tiles[i].me {
+            if tiles[i].streaming && tiles[i].me {
+                // Your own stream: onto the big stage (or off it again).
+                self.golive_ui.own_focus = !self.golive_ui.own_focus;
+            } else if tiles[i].streaming && !tiles[i].me {
+                self.golive_ui.own_focus = false;
                 self.watch_stream(tiles[i].id);
             } else if let Some(user) = tiles[i].user.clone() {
                 self.open_profile(user, gid, at + vec2(12.0, -60.0));
