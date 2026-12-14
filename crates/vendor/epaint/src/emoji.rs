@@ -113,6 +113,11 @@ pub fn emoji_len(chars: &[char], i: usize) -> Option<usize> {
     if is_regional(c) {
         return next.filter(|n| is_regional(*n)).map(|_| 2);
     }
+    // RustCord: U+FE0E asks for the symbol as text ("♏︎", "✋︎"): Discord's
+    // Twemoji leaves those alone, and so does RustCord.
+    if next == Some(0xFE0E) {
+        return None;
+    }
     if !(is_pictograph(c) || (is_text_default(c) && next == Some(0xFE0F))) {
         return None;
     }

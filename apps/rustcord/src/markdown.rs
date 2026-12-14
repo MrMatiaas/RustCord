@@ -435,6 +435,11 @@ mod tests {
         assert!(matches!(&v[1], Inline::Unicode { seq, .. } if seq == "🦀"));
         assert!(is_emoji_only(&parse("🦀 🦀")));
         assert!(!is_emoji_only(&parse("hi 🦀")));
+        // A text-style selector (U+FE0E) keeps the symbol as text, as on Discord.
+        let v = parse_inline("\u{270B}\u{FE0E} \u{264F}\u{FE0E}\u{2B27}", &mut n);
+        assert!(!v.iter().any(|i| matches!(i, Inline::Unicode { .. })));
+        let v = parse_inline("\u{264F}\u{FE0F}", &mut n);
+        assert!(matches!(&v[0], Inline::Unicode { .. }));
     }
 
     fn texts(v: &[Inline]) -> Vec<(String, Style)> {
