@@ -2850,7 +2850,10 @@ impl RustCord {
                 return;
             }
             // "Briefly leave voice?" before an update; confirming only shows a toast.
+            // (Over Settings → About, where "Update anyway" is usually asked from.)
             "update-confirm" => {
+                self.settings_open = true;
+                self.settings_tab = SettingsTab::About;
                 self.update_confirm = true;
                 return;
             }

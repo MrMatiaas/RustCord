@@ -479,10 +479,13 @@ impl<'a> Alert<'a> {
                 ui.add_space(24.0);
             }
             let (foot, _) = ui.allocate_exact_size(vec2(ALERT_W, 40.0 + ALERT_PAD), Sense::hover());
-            let bw = (inner - 8.0) / 2.0;
-            let no = Rect::from_min_size(pos2(foot.left() + ALERT_PAD, foot.top()), vec2(bw, 40.0));
+            // Halves, unless the action's label needs more (a long translation,
+            // "¡Actualizar de todos modos!"): then it takes Cancel's spare room.
+            let (no_w, ok_w) = alert_widths(inner, label_width(ui, self.cancel), label_width(ui, self.action.label));
+            let no = Rect::from_min_size(pos2(foot.left() + ALERT_PAD, foot.top()), vec2(no_w, 40.0));
             answer.cancel |= Button::secondary(self.cancel).show_at(ui, t, no, Id::new((self.id, "cancel"))).clicked();
-            answer.confirm |= self.action.size(Size::Md).show_at(ui, t, no.translate(vec2(bw + 8.0, 0.0)), ok_id).clicked();
+            let ok = Rect::from_min_size(pos2(no.right() + 8.0, foot.top()), vec2(ok_w, 40.0));
+            answer.confirm |= self.action.size(Size::Md).show_at(ui, t, ok, ok_id).clicked();
         });
         if self.enter {
             if answer.confirm || answer.cancel {
@@ -492,6 +495,33 @@ impl<'a> Alert<'a> {
             }
         }
         answer
+    }
+}
+
+/// The room an `Md` button needs for `label` (translated) without cutting it.
+fn label_width(ui: &Ui, label: &str) -> f32 {
+    label_galley(ui, crate::i18n::tr(label), Size::Md, f32::INFINITY).size().x + 2.0 * Size::Md.pad()
+}
+
+/// An alert's Cancel and action widths in `inner` (8 px apart): halves while
+/// both labels fit, else the action takes what Cancel doesn't need.
+fn alert_widths(inner: f32, cancel_needs: f32, action_needs: f32) -> (f32, f32) {
+    let half = (inner - 8.0) / 2.0;
+    if action_needs <= half {
+        return (half, half);
+    }
+    let no = cancel_needs.max(Size::Md.min_width()).min(half);
+    (no, inner - 8.0 - no)
+}
+
+#[cfg(test)]
+mod alert_width_tests {
+    #[test]
+    fn a_long_action_takes_cancels_spare_room() {
+        assert_eq!(super::alert_widths(350.0, 90.0, 120.0), (171.0, 171.0));
+        assert_eq!(super::alert_widths(350.0, 110.0, 230.0), (110.0, 232.0));
+        // Cancel keeps a button's least width.
+        assert_eq!(super::alert_widths(350.0, 60.0, 300.0), (100.0, 242.0));
     }
 }
 

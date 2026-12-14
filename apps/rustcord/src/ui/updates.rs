@@ -37,7 +37,7 @@ impl RustCord {
             return;
         }
         let t = self.theme.clone();
-        let answer = Alert::new("update_confirm", crate::i18n::tr(LEAVE_TITLE), Button::critical(LEAVE_CONFIRM)).subtitle(crate::i18n::tr(LEAVE_BODY)).enter_confirms().show(ctx, &t, |_| {});
+        let answer = Alert::new("update_confirm", crate::i18n::tr(LEAVE_TITLE), Button::critical(LEAVE_CONFIRM)).subtitle(crate::i18n::tr(LEAVE_BODY)).order(egui::Order::Tooltip).enter_confirms().show(ctx, &t, |_| {});
         let confirm = answer.confirm;
         if confirm || answer.cancel {
             self.update_confirm = false;

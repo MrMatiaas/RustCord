@@ -40,7 +40,7 @@ No Electron, no browser engine: one small program that looks and feels like Disc
 <a id="downloads"></a>
 ## 📦 Downloads
 
-Everything is on the [Releases](https://github.com/MrMatiaas/RustCord/releases) page. This fork's latest Windows installer: [RustCordSetup-0.4.48.5.exe](https://github.com/MrMatiaas/RustCord/releases/download/v0.4.48.5/RustCordSetup-0.4.48.5.exe) (it updates itself from this fork's releases).
+Everything is on the [Releases](https://github.com/MrMatiaas/RustCord/releases) page. This fork's latest Windows installer: [RustCordSetup-0.4.48.6.exe](https://github.com/MrMatiaas/RustCord/releases/download/v0.4.48.6/RustCordSetup-0.4.48.6.exe) (it updates itself from this fork's releases).
 Only download RustCord from there. **RustCord has no official website yet:** sites that offer
 it, such as rustcord.net, are fakes, and that one spreads malware.
 
