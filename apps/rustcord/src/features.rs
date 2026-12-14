@@ -1710,6 +1710,7 @@ impl RustCord {
         if g.query.as_deref() != Some(q.as_str()) || g.results.as_ref().is_some_and(|r| r.is_err()) {
             g.query = Some(q.clone());
             g.results = None;
+            log::info!("gifs: searching ({} characters)", q.chars().count());
             self.backend.send(Command::FetchGifs(Some(q)));
         }
     }

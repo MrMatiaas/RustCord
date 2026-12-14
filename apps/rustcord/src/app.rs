@@ -1951,6 +1951,11 @@ impl RustCord {
                 }
             }
             Event::Gifs { query, result } => {
+                let shown = self.gif_picker.as_ref().is_some_and(|g| g.query == query);
+                match &result {
+                    Ok(list) => log::info!("gifs: {} for {} ({})", list.len(), if query.is_some() { "a search" } else { "trending" }, if shown { "shown" } else { "not the picker's" }),
+                    Err(e) => log::warn!("gifs: {e}"),
+                }
                 if let (None, Ok(list)) = (&query, &result) {
                     // Keep trending for the next time its page opens. (Nothing is
                     // downloaded ahead of that: a provider without stills made

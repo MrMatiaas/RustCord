@@ -1278,8 +1278,11 @@ impl RustCord {
             if page == GifPage::Favourites {
                 search_field(&mut sui, t, &mut p.favourites_search, "Search Favourites", "gif_favourites", focus);
             } else {
-                let (_, changed) = search_field(&mut sui, t, &mut g.search, "Search Tenor", "gifs", focus);
-                if changed {
+                // (Typing waits for a pause; Enter searches at once.)
+                let (changed, enter) = search_field(&mut sui, t, &mut g.search, "Search Tenor", "gifs", focus);
+                if enter {
+                    g.edited = Instant::now().checked_sub(std::time::Duration::from_secs(1)).or(Some(Instant::now()));
+                } else if changed {
                     g.edited = Some(Instant::now());
                 }
             }
