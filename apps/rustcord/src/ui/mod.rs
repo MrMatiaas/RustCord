@@ -545,6 +545,7 @@ impl RustCord {
         self.share_picker_ui(ctx);
         self.stream_card_ui(ctx);
         self.watching_fullscreen_ui(ctx);
+        self.own_fullscreen_ui(ctx);
         self.camera_fullscreen_ui(ctx);
         self.server_settings_ui(ctx);
         self.quest_video_ui(ctx);

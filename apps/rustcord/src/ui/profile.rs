@@ -411,7 +411,7 @@ pub(super) const USER_CHECK_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/s
 
 /// Whether the account's language is British English (Discord's dates and
 /// spellings differ from its default, US English).
-fn british() -> bool {
+pub(super) fn british() -> bool {
     discord::http::account_locale().as_deref() == Some("en-GB")
 }
 

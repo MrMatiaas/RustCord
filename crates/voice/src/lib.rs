@@ -102,6 +102,42 @@ pub const SPEAKING_THRESHOLD_DB: f32 = audio::SEND_THRESHOLD_DB as f32;
 /// One 20 ms mono 48 kHz PCM frame.
 pub(crate) type Frame = [f32; 960];
 
+/// Sounds mixed into what this client sends, 48 kHz mono (RustCord's FakeSoundboard:
+/// soundboard sounds played through the microphone, so everyone hears them without the
+/// Nitro check of Discord's send-soundboard-sound).
+static INJECTED: Mutex<std::collections::VecDeque<f32>> = Mutex::new(std::collections::VecDeque::new());
+/// At most 30 s queued (Discord's sounds are at most 5.2 s).
+const MAX_INJECTED: usize = 48_000 * 30;
+
+/// Send `samples` (48 kHz mono, -1..=1) to the call after what's already queued. Plays
+/// even while muted (like Discord's soundboard), not while deafened or out of a call.
+pub fn inject_sound(samples: &[f32]) {
+    let mut queue = INJECTED.lock().unwrap_or_else(|e| e.into_inner());
+    let room = MAX_INJECTED.saturating_sub(queue.len());
+    queue.extend(samples.iter().take(room).map(|s| if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 }));
+}
+
+/// Drop any queued sound (leaving the call).
+pub fn clear_injected_sound() {
+    INJECTED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+/// The next 20 ms of queued sound, added into `frame`; false if nothing was queued.
+pub(crate) fn take_injected(frame: &mut Frame) -> bool {
+    let mut queue = INJECTED.lock().unwrap_or_else(|e| e.into_inner());
+    if queue.is_empty() {
+        return false;
+    }
+    for sample in frame.iter_mut() {
+        match queue.pop_front() {
+            Some(s) => *sample += s,
+            None => break,
+        }
+    }
+    true
+}
+
+
 /// Voice credentials for one call, collected from the main gateway.
 #[derive(Clone)]
 pub struct VoiceConfig {

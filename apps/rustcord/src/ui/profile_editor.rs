@@ -14,10 +14,10 @@ use crate::app::{CaptchaPrompt, RustCord};
 use crate::backend::Command;
 use crate::captcha_view::Challenge;
 use crate::style::{icon, icon_font, overlay, rgb, Theme};
-use discord::model::{AvatarDecoration, Collectibles, DisplayNameStyle, Id, Nameplate, PrimaryGuild, ProfileCollectible, ProfileEffectRef, ProfileMeta, User, UserProfile};
+use discord::model::{AvatarDecoration, Collectibles, DisplayNameStyle, Id, Nameplate, PrimaryGuild, ProfileCollectible, ProfileEffectRef, ProfileGame, ProfileMeta, ProfileWidget, ProfileWidgetData, User, UserProfile};
 use eframe::egui::{self, color_picker, pos2, vec2, Align2, Color32, FontId, Frame, Key, Margin, Order, Rect, RichText, ScrollArea, Sense, Stroke, Ui};
 use serde_json::{json, Map, Value};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 /// A change to something that can also be taken away: `None` leaves it as it
@@ -37,6 +37,99 @@ const TAG_STEP: &str = "set_server_tag";
 
 /// Discord's blurple, a theme or name colour's starting point.
 const BRAND: u32 = 0x5865F2;
+
+/// Game Collection's widgets as Discord's editor offers them: (type, title,
+/// most games). Only the favourite has a note and tags.
+const GAME_WIDGETS: [(&str, &str, usize); 4] = [
+    ("favorite_games", "Favorite Game", 1),
+    ("current_games", "Games in Rotation", 5),
+    ("played_games", "Games I Like", 20),
+    ("want_to_play_games", "Want to Play", 20),
+];
+/// How good you are: a favourite game wears one of these at most.
+const SKILL_TAGS: [&str; 7] = ["noob", "learning_the_ropes", "casual", "getting_good", "intermediate", "expert", "better_than_you"];
+/// The other tags, any number of them.
+const FEELING_TAGS: [&str; 13] = [
+    "obsessed", "love_it", "kind_of_love_it", "like_it", "kind_of_hate_it", "frustrated", "rage_quitting", "too_easy", "looking_for_group", "open_to_play", "looking_for_tips", "open_to_teach", "looking_to_discuss",
+];
+/// The longest note under a favourite game.
+const GAME_NOTE_LIMIT: usize = 100;
+/// Where Game Collection is saved (`PUT`, every widget at once).
+const WIDGETS_PATH: &str = "/users/@me/widgets";
+
+/// A tag as Discord shows it: "open_to_play" → "Open to play".
+fn tag_label(tag: &str) -> String {
+    let words = tag.replace('_', " ");
+    let mut c = words.chars();
+    c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+}
+
+/// The games of the draft's `kind` widget, made if it has none.
+fn widget_games<'a>(widgets: &'a mut Vec<ProfileWidget>, kind: &str) -> &'a mut Vec<ProfileGame> {
+    let at = match widgets.iter().position(|w| w.data.kind == kind) {
+        Some(i) => i,
+        None => {
+            widgets.push(ProfileWidget { id: None, data: ProfileWidgetData { kind: kind.to_string(), ..Default::default() } });
+            widgets.len() - 1
+        }
+    };
+    &mut widgets[at].data.games
+}
+
+/// One change made in the Game Collection popup.
+enum GameEdit {
+    Add(&'static str, Id, String),
+    Remove(&'static str, usize),
+    Note(&'static str, usize, String),
+    Tag(&'static str, usize, &'static str),
+    Search(Option<&'static str>),
+}
+
+/// Applies `edit` to the draft's widgets. An emptied widget goes.
+fn apply_game_edit(widgets: &mut Vec<ProfileWidget>, edit: &GameEdit) {
+    match edit {
+        GameEdit::Add(kind, id, _) => {
+            let max = GAME_WIDGETS.iter().find(|w| w.0 == *kind).map_or(1, |w| w.2);
+            let games = widget_games(widgets, kind);
+            if games.len() < max && !games.iter().any(|g| g.game_id == *id) {
+                games.push(ProfileGame { game_id: *id, comment: None, tags: Vec::new() });
+            }
+        }
+        GameEdit::Remove(kind, i) => {
+            let games = widget_games(widgets, kind);
+            if *i < games.len() {
+                games.remove(*i);
+            }
+        }
+        GameEdit::Note(kind, i, note) => {
+            if let Some(g) = widget_games(widgets, kind).get_mut(*i) {
+                let note: String = note.chars().take(GAME_NOTE_LIMIT).collect();
+                g.comment = (!note.trim().is_empty()).then_some(note);
+            }
+        }
+        GameEdit::Tag(kind, i, tag) => {
+            if let Some(g) = widget_games(widgets, kind).get_mut(*i) {
+                if let Some(at) = g.tags.iter().position(|t| t == tag) {
+                    g.tags.remove(at);
+                } else {
+                    // (One skill at a time: a new one takes the old one's place.)
+                    if SKILL_TAGS.contains(tag) {
+                        g.tags.retain(|t| !SKILL_TAGS.contains(&t.as_str()));
+                    }
+                    g.tags.push(tag.to_string());
+                }
+            }
+        }
+        GameEdit::Search(_) => {}
+    }
+    widgets.retain(|w| !w.data.games.is_empty() || w.data.application_id.is_some());
+}
+
+/// `PUT /users/@me/widgets`'s body: every widget the profile keeps.
+fn widgets_body(widgets: &[ProfileWidget]) -> Value {
+    let kept: Vec<&ProfileWidget> = widgets.iter().filter(|w| !w.data.games.is_empty() || w.data.application_id.is_some()).collect();
+    json!({ "widgets": kept })
+}
 
 /// The main profile's bio placeholders: Discord shows one of them, picked
 /// at random.
@@ -114,6 +207,8 @@ pub struct Draft {
     nameplate: Option<Cosmetic>,
     /// The server whose tag you wear.
     tag: Option<Id>,
+    /// Game Collection (the main profile's only).
+    games: Vec<ProfileWidget>,
 }
 
 /// The card as it will look once the draft is saved, built again only when
@@ -140,6 +235,7 @@ enum Tile {
     Theme,
     Banner,
     Effect,
+    Games,
 }
 
 /// One request of a save.
@@ -147,6 +243,8 @@ enum Tile {
 enum Step {
     /// `PATCH` `path` with `body`, answered under `tag`.
     Patch { tag: &'static str, path: String, body: Value },
+    /// `PUT` `path` with `body` (Game Collection), answered under `tag`.
+    Put { tag: &'static str, path: String, body: Value },
     /// Wear this server's tag (or none).
     Tag(Option<Id>),
 }
@@ -154,7 +252,7 @@ enum Step {
 impl Step {
     fn tag(&self) -> &'static str {
         match self {
-            Step::Patch { tag, .. } => tag,
+            Step::Patch { tag, .. } | Step::Put { tag, .. } => tag,
             Step::Tag(_) => TAG_STEP,
         }
     }
@@ -187,6 +285,14 @@ pub struct ProfileEditor {
     sending: Option<Step>,
     solved: bool,
     failed: bool,
+    /// Every game's name for Game Collection's search, once asked for.
+    game_names: Option<Result<Arc<Vec<crate::games::GameName>>, String>>,
+    names_asked: bool,
+    /// The widget a game is being searched for, and the search.
+    adding: Option<&'static str>,
+    game_search: String,
+    /// Names of the games picked here, before Discord's own info arrives.
+    picked_names: HashMap<Id, String>,
 }
 
 impl ProfileEditor {
@@ -199,6 +305,11 @@ impl ProfileEditor {
     pub fn closed(&mut self) {
         self.picker = None;
         self.owned = None;
+    }
+
+    /// Every game's name has arrived (or couldn't).
+    pub fn game_names_arrived(&mut self, result: Result<Arc<Vec<crate::games::GameName>>, String>) {
+        self.game_names = Some(result);
     }
 
     /// Whether a save is waiting for the answer to `tag`.
@@ -283,6 +394,9 @@ fn save_steps(guild: Option<Id>, was: &Draft, now: &Draft, worn: &[ProfileCollec
         .filter(|(_, _, body)| !body.is_empty())
         .map(|(tag, path, body)| Step::Patch { tag, path, body: Value::Object(body) })
         .collect();
+    if guild.is_none() && now.games != was.games {
+        steps.push_back(Step::Put { tag: "pe:widgets", path: WIDGETS_PATH.to_string(), body: widgets_body(&now.games) });
+    }
     if now.tag != was.tag {
         steps.push_back(Step::Tag(now.tag));
     }
@@ -374,6 +488,7 @@ fn current(me: &User, nick: Option<String>, profile: &UserProfile, guild: Option
             .filter(|n| guild.is_none() && !n.asset.is_empty())
             .map(|n| Cosmetic { sku: n.sku_id.unwrap_or_default(), asset: n.asset.clone(), palette: n.palette.clone() }),
         tag: me.server_tag_guild(),
+        games: if guild.is_none() { profile.widgets.clone() } else { Vec::new() },
     }
 }
 
@@ -727,6 +842,7 @@ impl RustCord {
         e.sending = e.steps.pop_front();
         match e.sending.clone() {
             Some(Step::Patch { tag, path, body }) => self.api(tag, reqwest::Method::PATCH, path, Some(body)),
+            Some(Step::Put { tag, path, body }) => self.api(tag, reqwest::Method::PUT, path, Some(body)),
             Some(Step::Tag(choice)) => self.set_server_tag(choice),
             None => self.profile_saved(),
         }
@@ -754,6 +870,7 @@ impl RustCord {
         let tag = step.tag();
         let (method, path, body) = match step {
             Step::Patch { path, body, .. } => (reqwest::Method::PATCH, path, body),
+            Step::Put { path, body, .. } => (reqwest::Method::PUT, path, body),
             Step::Tag(choice) => (reqwest::Method::PUT, "/users/@me/clan".to_string(), server_tag_body(choice)),
         };
         self.api_results.remove(tag);
@@ -910,6 +1027,22 @@ impl RustCord {
             }
         });
 
+        if !server {
+            tile_title(ui, t, "Game Collection", false);
+            let (r, resp) = tile(ui, vec2(ui.available_width(), 56.0), crate::i18n::tr("Edit Game Collection"), false);
+            let ids: Vec<Id> = shown.draft.games.iter().flat_map(|w| w.data.games.iter().map(|g| g.game_id)).take(((r.width() - 12.0) / 44.0) as usize).collect();
+            if ids.is_empty() {
+                plus(ui, t, r.center());
+            }
+            for (i, id) in ids.into_iter().enumerate() {
+                let at = Rect::from_min_size(pos2(r.left() + 10.0 + i as f32 * 44.0, r.center().y - 18.0), vec2(36.0, 36.0));
+                self.paint_game_icon(ui, at, id, t);
+            }
+            if resp.clicked() {
+                open = Some((Tile::Games, r.left_bottom()));
+            }
+        }
+
         if let Some((which, at)) = open {
             // As in Discord: a server's profile needs Nitro throughout; your
             // main one for the name style, theme and banner.
@@ -938,18 +1071,192 @@ impl RustCord {
         let mut done = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
         let area = egui::Area::new(egui::Id::new("profile_editor_picker")).order(Order::Tooltip).fixed_pos(at).constrain(true).show(ctx, |ui| {
             Frame::none().fill(t.bg_floating).rounding(8.0).stroke(Stroke::new(1.0_f32, t.border_subtle)).inner_margin(Margin::same(8.0)).show(ui, |ui| {
-                ui.set_width(if collectible { 328.0 } else { 232.0 });
+                ui.set_width(match which {
+                    Tile::Games => 360.0,
+                    _ if collectible => 328.0,
+                    _ => 232.0,
+                });
                 match which {
                     Tile::Avatar | Tile::Banner => done |= self.picture_menu(ui, t, which),
                     Tile::Theme => self.theme_menu(ui, t),
                     Tile::NameStyle => self.name_style_menu(ui, t),
                     Tile::Decoration | Tile::Effect | Tile::Nameplate => done |= self.cosmetic_menu(ui, t, which),
+                    Tile::Games => self.games_menu(ui, t),
                 }
             });
         });
         let outside = ctx.cumulative_pass_nr() > opened + 1 && super::pressed_outside(ctx, area.response.rect);
         if done || outside {
             self.profile_editor.picker = None;
+        }
+    }
+
+    /// A game's icon (Discord's app info), asked for when RustCord hasn't it.
+    fn paint_game_icon(&self, ui: &Ui, r: Rect, game: Id, t: &Theme) {
+        match self.apps.get(&game).and_then(|a| a.icon_url()) {
+            Some(url) => egui::Image::new(url).rounding(8.0).paint_at(ui, r),
+            None => {
+                if !self.apps.contains_key(&game) {
+                    self.apps_wanted.borrow_mut().insert(game);
+                }
+                ui.painter().rect_filled(r, 8.0, overlay(0.16));
+                ui.painter().text(r.center(), Align2::CENTER_CENTER, icon::GAME, icon_font(r.width() * 0.45), t.interactive_normal);
+            }
+        }
+    }
+
+    fn game_name(&self, game: Id) -> String {
+        self.apps
+            .get(&game)
+            .map(|a| a.name.clone())
+            .filter(|n| !n.is_empty())
+            .or_else(|| self.profile_editor.picked_names.get(&game).cloned())
+            .unwrap_or_else(|| crate::i18n::tr("Loading…").to_string())
+    }
+
+    /// Game Collection: each widget's games, a game's note and tags for the
+    /// favourite, and a search to add more (Discord's suggestions while it's empty).
+    fn games_menu(&mut self, ui: &mut Ui, t: &Theme) {
+        if !self.profile_editor.names_asked {
+            self.profile_editor.names_asked = true;
+            self.backend.send(Command::FetchGameNames);
+        }
+        self.api_get_once("pe:suggested", "/users/@me/widgets/suggested-games");
+        let suggested: Vec<Id> = match self.api_result("pe:suggested") {
+            Some(Ok(v)) => v["suggested_games"].as_array().into_iter().flatten().chain(v["suggested_wishlist_games"].as_array().into_iter().flatten()).filter_map(Id::from_value).collect(),
+            _ => Vec::new(),
+        };
+        let widgets = self.profile_editor.draft.games.clone();
+        let adding = self.profile_editor.adding;
+        let mut search = std::mem::take(&mut self.profile_editor.game_search);
+        let names = match &self.profile_editor.game_names {
+            Some(Ok(n)) => Some(Ok(n.clone())),
+            Some(Err(e)) => Some(Err(e.clone())),
+            None => None,
+        };
+        let mut edits: Vec<GameEdit> = Vec::new();
+
+        ui.label(RichText::new(crate::i18n::tr("Game Collection")).size(16.0).strong().color(t.header_primary));
+        ui.label(RichText::new(crate::i18n::tr("Show the games you play and love on your profile.")).size(12.0).color(t.text_muted));
+        ui.add_space(6.0);
+        ScrollArea::vertical().max_height(460.0).auto_shrink([false, true]).show(ui, |ui| {
+            for (kind, title, max) in GAME_WIDGETS {
+                let games: Vec<ProfileGame> = widgets.iter().filter(|w| w.data.kind == kind).flat_map(|w| w.data.games.clone()).collect();
+                ui.add_space(8.0);
+                let title = if kind == "favorite_games" && super::profile::british() { "Favourite Game" } else { title };
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(crate::i18n::tr(title)).size(13.0).strong().color(t.header_secondary));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(RichText::new(format!("{}/{max}", games.len())).size(12.0).color(t.text_muted));
+                    });
+                });
+                for (i, g) in games.iter().enumerate() {
+                    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
+                    self.paint_game_icon(ui, Rect::from_min_size(row.min + vec2(0.0, 4.0), vec2(32.0, 32.0)), g.game_id, t);
+                    let name = self.game_name(g.game_id);
+                    ui.painter().with_clip_rect(row.shrink2(vec2(0.0, 0.0)).with_max_x(row.right() - 32.0)).text(
+                        pos2(row.left() + 42.0, row.center().y),
+                        Align2::LEFT_CENTER,
+                        name,
+                        crate::style::medium(14.0),
+                        t.text_normal,
+                    );
+                    let x = Rect::from_center_size(pos2(row.right() - 14.0, row.center().y), vec2(24.0, 24.0));
+                    let resp = ui.interact(x, ui.id().with(("pe_game_remove", kind, i)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(crate::i18n::tr("Remove"));
+                    ui.painter().text(x.center(), Align2::CENTER_CENTER, icon::CLOSE, icon_font(12.0), if resp.hovered() { t.danger } else { t.interactive_normal });
+                    if resp.clicked() {
+                        edits.push(GameEdit::Remove(kind, i));
+                    }
+                    if kind == "favorite_games" {
+                        let mut note = g.comment.clone().unwrap_or_default();
+                        let hint = crate::i18n::tr("Say something about it");
+                        if ui.add(egui::TextEdit::singleline(&mut note).hint_text(hint).char_limit(GAME_NOTE_LIMIT).desired_width(f32::INFINITY)).changed() {
+                            edits.push(GameEdit::Note(kind, i, note));
+                        }
+                        ui.add_space(4.0);
+                        for group in [&SKILL_TAGS[..], &FEELING_TAGS[..]] {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                                for tag in group {
+                                    let on = g.tags.iter().any(|x| x == tag);
+                                    let text = RichText::new(crate::i18n::tr(&tag_label(tag))).size(12.0).color(if on { Color32::WHITE } else { t.text_normal });
+                                    let chip = egui::Button::new(text).rounding(10.0).fill(if on { crate::style::rgb(BRAND) } else { overlay(0.10) }).stroke(Stroke::NONE);
+                                    if ui.add(chip).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                        edits.push(GameEdit::Tag(kind, i, tag));
+                                    }
+                                }
+                            });
+                            ui.add_space(4.0);
+                        }
+                    }
+                }
+                if games.len() >= max {
+                    continue;
+                }
+                if adding != Some(kind) {
+                    if super::ctx_row(ui, t, Some(icon::ADD), "Add a Game", None, false, true).clicked() {
+                        edits.push(GameEdit::Search(Some(kind)));
+                    }
+                    continue;
+                }
+                let box_resp = ui.add(egui::TextEdit::singleline(&mut search).hint_text(crate::i18n::tr("Search for a game")).desired_width(f32::INFINITY));
+                if !box_resp.has_focus() && search.is_empty() && ui.memory(|m| m.focused().is_none()) {
+                    box_resp.request_focus();
+                }
+                let mut results: Vec<(Id, String)> = Vec::new();
+                match &names {
+                    _ if search.trim().is_empty() => {
+                        results.extend(suggested.iter().filter(|id| !games.iter().any(|g| g.game_id == **id)).take(8).map(|id| (*id, self.game_name(*id))));
+                        if !results.is_empty() {
+                            ui.label(RichText::new(crate::i18n::tr("Suggested")).size(11.0).color(t.text_muted));
+                        }
+                    }
+                    Some(Ok(list)) => results.extend(crate::games::search_names(list, &search, 8).into_iter().map(|g| g.clone())),
+                    Some(Err(e)) => {
+                        ui.label(RichText::new(crate::i18n::trf("Couldn't load the games: {e}", &[("e", e)])).size(12.0).color(t.danger));
+                    }
+                    None => {
+                        ui.label(RichText::new(crate::i18n::tr("Loading games…")).size(12.0).color(t.text_muted));
+                    }
+                }
+                if !search.trim().is_empty() && results.is_empty() && matches!(names, Some(Ok(_))) {
+                    ui.label(RichText::new(crate::i18n::tr("No games found.")).size(12.0).color(t.text_muted));
+                }
+                for (id, name) in results {
+                    let (row, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
+                    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if resp.hovered() {
+                        ui.painter().rect_filled(row, 4.0, overlay(0.08));
+                    }
+                    self.paint_game_icon(ui, Rect::from_min_size(row.min + vec2(4.0, 5.0), vec2(24.0, 24.0)), id, t);
+                    ui.painter().with_clip_rect(row).text(pos2(row.left() + 36.0, row.center().y), Align2::LEFT_CENTER, &name, FontId::proportional(14.0), t.text_normal);
+                    if resp.clicked() {
+                        edits.push(GameEdit::Add(kind, id, name));
+                    }
+                }
+                if super::ctx_row(ui, t, None, "Cancel", None, false, true).clicked() {
+                    edits.push(GameEdit::Search(None));
+                }
+            }
+        });
+
+        let e = &mut self.profile_editor;
+        e.game_search = search;
+        for edit in &edits {
+            match edit {
+                GameEdit::Search(kind) => {
+                    e.adding = *kind;
+                    e.game_search.clear();
+                }
+                GameEdit::Add(_, id, name) => {
+                    e.picked_names.insert(*id, name.clone());
+                    e.adding = None;
+                    e.game_search.clear();
+                    self.apps_wanted.borrow_mut().insert(*id);
+                }
+                _ => {}
+            }
+            apply_game_edit(&mut e.draft.games, edit);
         }
     }
 
@@ -1145,7 +1452,7 @@ mod tests {
 
     fn body(step: &Step) -> &Value {
         match step {
-            Step::Patch { body, .. } => body,
+            Step::Patch { body, .. } | Step::Put { body, .. } => body,
             Step::Tag(_) => panic!("not a PATCH"),
         }
     }
@@ -1207,6 +1514,38 @@ mod tests {
         assert_eq!(body(&sent[0]), &json!({ "display_name_font_id": 3, "display_name_effect_id": 2, "display_name_colors": [1, 2] }));
         let cleared: Vec<Step> = save_steps(None, &styled, &Draft::default(), &[]).into();
         assert_eq!(body(&cleared[0]), &json!({ "display_name_font_id": null, "display_name_effect_id": null, "display_name_colors": null }));
+    }
+
+    #[test]
+    fn game_collection_is_put_whole_and_only_for_the_main_profile() {
+        let was = Draft::default();
+        let mut now = Draft::default();
+        apply_game_edit(&mut now.games, &GameEdit::Add("favorite_games", Id(7), "Game".into()));
+        apply_game_edit(&mut now.games, &GameEdit::Tag("favorite_games", 0, "expert"));
+        apply_game_edit(&mut now.games, &GameEdit::Tag("favorite_games", 0, "noob"));
+        apply_game_edit(&mut now.games, &GameEdit::Tag("favorite_games", 0, "open_to_play"));
+        apply_game_edit(&mut now.games, &GameEdit::Note("favorite_games", 0, "since 2016".into()));
+        apply_game_edit(&mut now.games, &GameEdit::Add("favorite_games", Id(8), "Second".into()));
+        apply_game_edit(&mut now.games, &GameEdit::Add("played_games", Id(9), "Liked".into()));
+        let steps = save_steps(None, &was, &now, &[]);
+        assert_eq!(steps.len(), 1);
+        let Step::Put { path, body, .. } = &steps[0] else { panic!("not a PUT") };
+        assert_eq!(path, WIDGETS_PATH);
+        assert_eq!(
+            body,
+            &json!({ "widgets": [
+                { "data": { "type": "favorite_games", "games": [{ "game_id": "7", "comment": "since 2016", "tags": ["noob", "open_to_play"] }] } },
+                { "data": { "type": "played_games", "games": [{ "game_id": "9", "comment": null, "tags": [] }] } },
+            ] })
+        );
+        assert!(save_steps(Some(Id(1)), &was, &now, &[]).is_empty());
+        // Taking every game away removes the widget, and saves the empty list.
+        let mut cleared = now.clone();
+        apply_game_edit(&mut cleared.games, &GameEdit::Remove("favorite_games", 0));
+        apply_game_edit(&mut cleared.games, &GameEdit::Remove("played_games", 0));
+        assert!(cleared.games.is_empty());
+        let steps = save_steps(None, &now, &cleared, &[]);
+        assert!(matches!(&steps[0], Step::Put { body, .. } if body == &json!({ "widgets": [] })));
     }
 
     #[test]

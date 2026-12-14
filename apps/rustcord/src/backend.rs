@@ -155,6 +155,8 @@ pub enum Command {
     DetectedGame(Option<serde_json::Value>),
     /// Download Discord's list of detectable games (sending the saved list's ETag) and save it.
     FetchDetectables(Option<String>),
+    /// Every game's name, for the profile's Game Collection search.
+    FetchGameNames,
     /// How loud one person plays (0.0–2.0; 0 for a local mute). Kept for later calls too.
     VoiceUserVolume { user: Id, volume: f32 },
     /// The call's outgoing voice bitrate (bit/s), from its channel.
@@ -284,6 +286,8 @@ pub enum Event {
     Bytes { url: String, result: Result<std::sync::Arc<[u8]>, String> },
     /// Discord's list of detectable games was saved (how many games it has here).
     DetectablesSaved(Result<usize, String>),
+    /// Every game's name (Game Collection's search).
+    GameNames(Result<std::sync::Arc<Vec<crate::games::GameName>>, String>),
     /// Account settings (folders, status, custom status) from settings-proto.
     Settings(discord::settings_proto::UserSettings),
     Pins { channel: Id, result: Result<Vec<Message>, String> },
@@ -1923,6 +1927,16 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                     p.set_detected(game);
                 }
             }
+            Command::FetchGameNames => {
+                let (client, em) = (http.plain_client().clone(), em.clone());
+                tokio::spawn(async move {
+                    let result = fetch_game_names(&client).await.map(std::sync::Arc::new);
+                    if let Err(e) = &result {
+                        log::warn!("games: the game names didn't arrive: {e}");
+                    }
+                    em.emit(Event::GameNames(result));
+                });
+            }
             Command::FetchDetectables(etag) => {
                 let (client, em) = (http.plain_client().clone(), em.clone());
                 tokio::spawn(async move {
@@ -1935,6 +1949,30 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
             }
         }
     }
+}
+
+/// Every game's name: the saved ones while fresh, else Discord's list again.
+async fn fetch_game_names(client: &reqwest::Client) -> Result<Vec<crate::games::GameName>, String> {
+    if let Ok(Some(names)) = tokio::task::spawn_blocking(crate::games::load_names).await {
+        return Ok(names);
+    }
+    let url = crate::games::LIST_URL;
+    let sent = std::time::Instant::now();
+    let mut resp = client.get(url).send().await.map_err(|e| e.without_url().to_string())?;
+    let status = resp.status();
+    if !status.is_success() {
+        discord::reqlog::record_media("GET", url, sent, Some(status.as_u16()), 0, None);
+        return Err(format!("Discord answered {status}"));
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.without_url().to_string())? {
+        if body.len() + chunk.len() > crate::games::LIST_MAX_BYTES {
+            return Err("the list is too big".into());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    discord::reqlog::record_media("GET", url, sent, Some(status.as_u16()), body.len() as u64, None);
+    tokio::task::spawn_blocking(move || crate::games::save_names(&body)).await.map_err(|e| e.to_string())?
 }
 
 /// Discord's list of detectable games, as Discord's apps ask for it (with

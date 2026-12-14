@@ -1235,6 +1235,7 @@ impl RustCord {
     }
 
     pub fn leave_voice(&mut self) {
+        voice::clear_injected_sound();
         // The Noise Suppression popout and its mic test go with the call
         // (you stay deafened if the test deafened you, as in Discord).
         if self.noise_popout_open() || self.voice_ui.test_deafened {

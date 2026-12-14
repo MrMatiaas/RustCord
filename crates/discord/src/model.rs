@@ -640,21 +640,28 @@ pub struct UserProfile {
     pub widgets: Vec<ProfileWidget>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(default)]
 pub struct ProfileWidget {
+    /// (Optional when saving: `PUT /users/@me/widgets` keeps a widget by it.)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<Id>,
     pub data: ProfileWidgetData,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(default)]
 pub struct ProfileWidgetData {
     #[serde(rename = "type")]
     pub kind: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub games: Vec<ProfileGame>,
+    /// An `application` widget's game (it has no `games`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub application_id: Option<Id>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(default)]
 pub struct ProfileGame {
     pub game_id: Id,

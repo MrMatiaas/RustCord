@@ -8,6 +8,7 @@ pub mod better_gif_picker;
 mod better_nsfw_tag;
 mod clear_urls;
 pub mod fake_nitro;
+pub mod fake_soundboard;
 mod game_activity_toggle;
 mod member_count;
 mod message_logger;
@@ -33,6 +34,7 @@ pub use better_gif_picker::BetterGifPicker;
 pub use better_nsfw_tag::BetterNsfwTag;
 pub use clear_urls::ClearUrls;
 pub use fake_nitro::FakeNitro;
+pub use fake_soundboard::FakeSoundboard;
 pub use game_activity_toggle::GameActivityToggle;
 pub use member_count::MemberCount;
 pub use message_logger::MessageLogger;
@@ -83,5 +85,6 @@ pub fn builtin() -> Vec<Box<dyn Plugin>> {
         Box::new(BetterGifPicker),
         Box::new(ShowHiddenChannels),
         Box::new(FakeNitro),
+        Box::new(FakeSoundboard),
     ]
 }

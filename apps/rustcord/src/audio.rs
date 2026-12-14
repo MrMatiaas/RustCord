@@ -16,6 +16,37 @@ pub fn is_audio(filename: &str, content_type: Option<&str>) -> bool {
     [".mp3", ".wav", ".ogg", ".flac", ".m4a", ".aac"].iter().any(|e| f.ends_with(e))
 }
 
+/// A sound as 48 kHz mono samples at `gain` (FakeSoundboard sends it through the mic).
+pub fn decode_mono_48k(bytes: Arc<[u8]>, gain: f32) -> Option<Vec<f32>> {
+    let source = open(bytes).ok()?;
+    let channels = usize::from(source.channels().get()).max(1);
+    let rate = source.sample_rate().get();
+    let interleaved: Vec<f32> = source.take(48_000 * 30 * 2).collect();
+    let mono: Vec<f32> = interleaved.chunks(channels).map(|c| c.iter().sum::<f32>() / c.len() as f32).collect();
+    if mono.is_empty() || rate == 0 {
+        return None;
+    }
+    let gain = gain.clamp(0.0, 2.0);
+    if rate == 48_000 {
+        return Some(mono.into_iter().map(|s| s * gain).collect());
+    }
+    // Linear resampling: plenty for a short effect that Opus re-encodes anyway.
+    let step = f64::from(rate) / 48_000.0;
+    let out_len = (mono.len() as f64 / step) as usize;
+    Some(
+        (0..out_len)
+            .map(|i| {
+                let pos = i as f64 * step;
+                let j = pos as usize;
+                let frac = (pos - j as f64) as f32;
+                let a = mono[j.min(mono.len() - 1)];
+                let b = mono[(j + 1).min(mono.len() - 1)];
+                (a + (b - a) * frac) * gain
+            })
+            .collect(),
+    )
+}
+
 /// Decode audio bytes. Symphonia can't always sniff a bare MP3 (no ID3 tag, which
 /// is how Discord serves soundboard sounds), so retry with format hints.
 /// always pass byte length + seekable so duration + seeking work on MP3s

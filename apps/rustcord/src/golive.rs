@@ -169,6 +169,10 @@ pub struct GoLiveUi {
     /// Discord's grid view: no stage, every tile the same size, the streams
     /// you watch playing in theirs.
     pub stream_grid: bool,
+    /// Your own stream is on the stage (your tile clicked while you're live).
+    pub own_focus: bool,
+    /// ...and full screen.
+    pub own_fullscreen: bool,
     /// Go Live waits for the desktop's own screen picker.
     pub picking: Option<Picking>,
     /// The call's "Show New Message Previews".
@@ -546,6 +550,10 @@ impl RustCord {
         }
         let Some(g) = self.go_live.take() else { return };
         log::info!("go live: stopping {}", g.key);
+        self.golive_ui.own_focus = false;
+        if std::mem::take(&mut self.golive_ui.own_fullscreen) {
+            self.ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+        }
         voice::set_stream_audio_apps(None);
         if let Some(h) = &g.handle {
             h.stop();
@@ -578,6 +586,7 @@ impl RustCord {
     }
 
     fn watch_stream_with(&mut self, streamer: Id, force_multiple: bool) {
+        self.golive_ui.own_focus = false;
         let Some((guild, channel)) = self.voice.as_ref().filter(|v| v.connected).map(|v| (v.guild, v.channel)) else {
             self.toast(crate::i18n::tr("Join the voice channel to watch."), true);
             return;
@@ -957,11 +966,117 @@ impl RustCord {
     /// Put a stream you watch on the stage (clicking its tile, as in Discord),
     /// or `None`: Discord's grid view.
     pub fn focus_stream(&mut self, streamer: Option<Id>) {
+        self.golive_ui.own_focus = false;
         self.golive_ui.stream_grid = streamer.is_none();
         if streamer.is_some() {
             self.golive_ui.focused = streamer;
             // The stage holds one picture: the stream takes it from a camera.
             self.camera.focused = None;
+        }
+    }
+
+    /// Your own stream is on the stage in `channel`.
+    pub fn own_focused(&self, channel: Id) -> bool {
+        self.golive_ui.own_focus && self.go_live.as_ref().is_some_and(|g| g.channel == channel)
+    }
+
+    /// Your tile clicked while you're live: your stream onto the stage, or back.
+    pub fn toggle_own_focus(&mut self) {
+        self.golive_ui.own_focus = !self.golive_ui.own_focus && self.go_live.is_some();
+        if self.golive_ui.own_focus {
+            // The stage holds one picture.
+            self.camera.focused = None;
+        }
+    }
+
+    /// What your own stream sends (resolution, FPS, encoder).
+    pub fn own_stats(&self) -> voice::StreamStats {
+        self.go_live.as_ref().and_then(|g| g.handle.as_ref()).map(|h| h.stats()).unwrap_or_default()
+    }
+
+    /// Your own stream, big, like a stream you watch: Stream Info on hover,
+    /// double-click for full screen, click to put it back in the grid.
+    /// Returns the rect left for the tiles.
+    pub fn own_stage(&mut self, ui: &mut Ui, t: &Theme, area: Rect) -> Rect {
+        let ctx = ui.ctx().clone();
+        let tex = self.own_stream_texture(&ctx);
+        let stats = self.own_stats();
+        let strip = 118.0_f32.min(area.height() * 0.24);
+        let stage = Rect::from_min_max(area.min, pos2(area.right(), area.bottom() - strip - 12.0));
+        let resp = ui.interact(stage, egui::Id::new("own_stream_stage"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+        let p = ui.painter_at(stage);
+        p.rect_filled(stage, 12.0, Color32::BLACK);
+        match &tex {
+            Some(tex) => {
+                let [w, h] = tex.size();
+                let video = fit(stage, w as f32, h as f32);
+                egui::Image::new((tex.id(), video.size())).rounding(Rounding::same(8.0)).paint_at(ui, video);
+            }
+            None => {
+                p.text(stage.center() - vec2(0.0, 14.0), Align2::CENTER_CENTER, SCREEN, icon_font(30.0), t.text_muted);
+                p.text(stage.center() + vec2(0.0, 22.0), Align2::CENTER_CENTER, crate::i18n::tr("Starting your stream…"), FontId::proportional(14.0), t.text_muted);
+            }
+        }
+        if ui.rect_contains_pointer(stage) && stats.width > 0 && !self.voice_ui.prefs.hide_stream_info {
+            let mut rows: Vec<(&str, String)> = vec![
+                ("Video Codec:", if stats.codec.is_empty() { "H264".to_string() } else { stats.codec.to_string() }),
+                ("Resolution:", format!("{} x {}", stats.width, stats.height)),
+                ("FPS:", if stats.fps > 0.0 { format!("{:.0}", stats.fps) } else { "–".into() }),
+            ];
+            if stats.bitrate_kbps > 0 {
+                rows.push(("Bitrate:", format!("{:.1} Mbps", stats.bitrate_kbps as f32 / 1000.0)));
+            }
+            if !stats.engine.is_empty() {
+                rows.push(("Encoder:", stats.engine.to_string()));
+            }
+            let card = Rect::from_min_size(stage.min + vec2(12.0, 12.0), vec2(210.0, 12.0 + 19.0 * (rows.len() + 1) as f32));
+            p.rect_filled(card, 8.0, Color32::from_black_alpha(185));
+            p.text(card.min + vec2(10.0, 8.0), Align2::LEFT_TOP, crate::i18n::tr("Stream Info"), bold_font(13.0), Color32::WHITE);
+            for (i, (k, v)) in rows.into_iter().enumerate() {
+                let y = card.top() + 8.0 + 19.0 * (i + 1) as f32;
+                p.text(pos2(card.left() + 10.0, y), Align2::LEFT_TOP, crate::i18n::tr(k), FontId::proportional(12.5), crate::style::rgba(255, 255, 255, 200));
+                p.text(pos2(card.right() - 10.0, y), Align2::RIGHT_TOP, v, bold_font(13.0), Color32::WHITE);
+            }
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
+        ctx.request_repaint_after(Duration::from_millis(100));
+        if resp.double_clicked() {
+            self.toggle_own_fullscreen();
+        }
+        Rect::from_min_max(pos2(area.left(), area.bottom() - strip), area.max)
+    }
+
+    pub fn toggle_own_fullscreen(&mut self) {
+        self.golive_ui.own_fullscreen = !self.golive_ui.own_fullscreen;
+        if self.golive_ui.own_fullscreen {
+            self.golive_ui.own_focus = true;
+        }
+        self.ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.golive_ui.own_fullscreen));
+    }
+
+    /// Your own stream full screen: Esc or double-click to leave.
+    pub fn own_fullscreen_ui(&mut self, ctx: &egui::Context) {
+        if !self.golive_ui.own_fullscreen {
+            return;
+        }
+        let Some(tex) = self.own_stream_texture(ctx) else { return };
+        let screen = ctx.screen_rect();
+        let mut leave = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        egui::Area::new(egui::Id::new("own_stream_fullscreen")).order(Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
+            let (r, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+            ui.painter().rect_filled(r, 0.0, Color32::BLACK);
+            let [w, h] = tex.size();
+            let video = fit(r, w as f32, h as f32);
+            egui::Image::new((tex.id(), video.size())).paint_at(ui, video);
+            if ui.rect_contains_pointer(r) {
+                ui.painter().text(pos2(r.right() - 20.0, r.top() + 20.0), Align2::RIGHT_TOP, crate::i18n::tr("Press Esc to exit full screen"), FontId::proportional(13.0), crate::style::rgba(255, 255, 255, 140));
+            }
+            leave |= resp.double_clicked();
+        });
+        ctx.request_repaint_after(Duration::from_millis(100));
+        if leave {
+            self.golive_ui.own_fullscreen = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
         }
     }
 

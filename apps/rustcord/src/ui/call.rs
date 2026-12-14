@@ -94,14 +94,15 @@ enum TileClick {
     Watch,
     Camera,
     Profile,
-    Nothing,
+    /// Your own stream: onto the stage, or back.
+    Own,
 }
 
 fn tile_click(screen: bool, watched: bool, me: bool, picture: bool) -> TileClick {
     match screen {
         true if watched => TileClick::Stage,
         true if !me => TileClick::Watch,
-        true => TileClick::Nothing,
+        true => TileClick::Own,
         false if picture => TileClick::Camera,
         false => TileClick::Profile,
     }
@@ -200,7 +201,13 @@ impl RustCord {
         let p = ui.painter_at(header);
         p.text(pos2(header.left() + 24.0, cy), Align2::CENTER_CENTER, icon::SPEAK, icon_font(18.0), t.interactive_normal);
         let title = paint_text_emoji(ui, &p, pos2(header.left() + 42.0, cy), &name, bold_font(16.0), t.header_primary);
-        let watching = self.focused_watch().filter(|w| w.channel == channel).map(|w| (w.streamer, w.viewers.clone()));
+        // Your own stream on the stage shows like one you watch: you, then who's watching.
+        let own = self.own_focused(channel);
+        let watching = if own {
+            self.store.me_id().zip(self.go_live.as_ref().map(|g| g.viewers.clone()))
+        } else {
+            self.focused_watch().filter(|w| w.channel == channel).map(|w| (w.streamer, w.viewers.clone()))
+        };
         let mut right = header.right() - 12.0;
         let mut header_button = |ui: &mut Ui, id: &str, glyph: &str, on: bool, tip: &str| -> bool {
             let b = Rect::from_center_size(pos2(right - 17.0, cy), vec2(34.0, 34.0));
@@ -244,7 +251,13 @@ impl RustCord {
         let main_right = full.right() - chat_w;
         let body = Rect::from_min_max(pos2(full.left() + 16.0, header.bottom() + 16.0), pos2(main_right - 16.0, full.bottom() - bar_h.max(16.0)));
         if in_call {
-            let mut tiles_area = if watching.is_some() { self.watching_stage(ui, &t, body) } else { body };
+            let mut tiles_area = if own {
+                self.own_stage(ui, &t, body)
+            } else if watching.is_some() {
+                self.watching_stage(ui, &t, body)
+            } else {
+                body
+            };
             // No stream on the stage: a focused camera can have it.
             if tiles_area == body {
                 tiles_area = self.camera_stage(ui, body);
@@ -277,7 +290,7 @@ impl RustCord {
     #[allow(clippy::too_many_arguments)]
     fn paint_watching_header(&self, ui: &mut Ui, p: &egui::Painter, t: &Theme, channel: Id, gid: Option<Id>, streamer: Id, viewers: &[Id], left_start: f32, right_start: f32, cy: f32, show_chevron: bool) {
         let mut right = right_start;
-        let stats = self.watching_stats();
+        let stats = if Some(streamer) == self.store.me_id() { self.own_stats() } else { self.watching_stats() };
         // LIVE, then the quality ("1440p 60FPS").
         let pg = p.layout_no_wrap(crate::i18n::tr("LIVE").into(), bold_font(11.0), Color32::WHITE);
         let live = Rect::from_min_max(pos2(right - pg.size().x - 12.0, cy - 10.0), pos2(right - 2.0, cy + 10.0));
@@ -322,7 +335,7 @@ impl RustCord {
             x += 24.0;
         }
         let left_clip = ui.painter_at(Rect::from_min_max(pos2(x, cy - 16.0), pos2((right - 8.0).max(x), cy + 16.0)));
-        let user = self.store.users.get(&streamer).cloned();
+        let user = self.store.users.get(&streamer).cloned().or_else(|| self.store.me.clone().filter(|m| m.id == streamer));
         let av = Rect::from_center_size(pos2(x + 11.0, cy), vec2(22.0, 22.0));
         paint_avatar(ui, av, user.as_ref().map(|u| u.avatar_or_default(48)), user.as_ref().map_or("?", |u| u.display_name()));
         x = av.right() + 8.0;
@@ -510,7 +523,7 @@ impl RustCord {
                         self.open_profile(user, gid, at + vec2(12.0, -60.0));
                     }
                 }
-                TileClick::Nothing => {}
+                TileClick::Own => self.toggle_own_focus(),
             }
         }
         if alone && can_invite {
@@ -830,7 +843,22 @@ impl RustCord {
                 }
             }
         }
-        if self.camera.focused.is_some() {
+        let own_on_stage = self.voice.as_ref().is_some_and(|v| self.own_focused(v.channel));
+        if own_on_stage {
+            // Your own stream on the stage: full screen, and back to the grid.
+            let full = Rect::from_center_size(pos2(bar.right() - 34.0, cy), vec2(40.0, 40.0));
+            let on = self.golive_ui.own_fullscreen;
+            let (glyph, tip) = if on { (crate::golive::EXIT_FULLSCREEN, "Exit Full Screen") } else { (crate::golive::FULLSCREEN, "Full Screen") };
+            if round_button(ui, full, egui::Id::new("call_own_fullscreen"), Color32::TRANSPARENT, overlay(0.16), glyph, 17.0, t.header_primary, tip).clicked() {
+                self.toggle_own_fullscreen();
+            }
+            let lay = Rect::from_center_size(pos2(bar.right() - 80.0, cy), vec2(40.0, 40.0));
+            if round_button(ui, lay, egui::Id::new("call_own_grid"), Color32::TRANSPARENT, overlay(0.16), "", 17.0, t.header_primary, "Grid View").clicked() {
+                self.golive_ui.own_focus = false;
+            }
+            let icon = super::add_server::tinted_svg("grid-square", include_bytes!("../../assets/call/grid-square.svg"), t.header_primary);
+            egui::Image::new(icon).fit_to_exact_size(vec2(20.0, 20.0)).paint_at(ui, Rect::from_center_size(lay.center(), vec2(20.0, 20.0)));
+        } else if self.camera.focused.is_some() {
             // A camera on the stage: full screen, and back to the grid.
             let full = Rect::from_center_size(pos2(bar.right() - 34.0, cy), vec2(40.0, 40.0));
             let on = self.camera.fullscreen;
@@ -1110,7 +1138,7 @@ mod tests {
 
     #[test]
     fn camera_and_stream_tiles_click_apart() {
-        use TileClick::{Camera, Nothing, Profile, Stage, Watch};
+        use TileClick::{Camera, Own, Profile, Stage, Watch};
         // (stream tile, watched, yours, has a picture)
         assert_eq!(tile_click(false, true, false, true), Camera, "their camera, while you watch their stream");
         assert_eq!(tile_click(false, false, false, true), Camera, "their camera, while they're live");
@@ -1118,7 +1146,7 @@ mod tests {
         assert_eq!(tile_click(false, false, false, false), Profile);
         assert_eq!(tile_click(true, true, false, true), Stage);
         assert_eq!(tile_click(true, false, false, false), Watch);
-        assert_eq!(tile_click(true, false, true, true), Nothing);
+        assert_eq!(tile_click(true, false, true, true), Own);
     }
 
     #[test]

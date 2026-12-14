@@ -18,7 +18,7 @@ No Electron, no browser engine: one small program that looks and feels like Disc
 <a href="#faq">❓ FAQ</a>
 
 [![Release](https://img.shields.io/github/v/release/VRonGitHub/RustCord?label=release&color=5865F2)](https://github.com/VRonGitHub/RustCord/releases)
-[![Downloads](https://img.shields.io/github/downloads/VRonGitHub/RustCord/total?color=3ba55c)](https://github.com/VRonGitHub/RustCord/releases)
+[![Downloads](https://img.shields.io/github/downloads/VRonGitHub/RustCord/total?color=3ba55c)](https://github.com/MrMatiaas/RustCord/releases)
 [![Stars](https://img.shields.io/github/stars/VRonGitHub/RustCord?color=f0b232)](https://github.com/VRonGitHub/RustCord/stargazers)
 ![Rust](https://img.shields.io/badge/rust-1.98%2B-dea584?logo=rust)
 ![UI](https://img.shields.io/badge/ui-egui%20%2F%20OpenGL-e67e22)
@@ -40,7 +40,7 @@ No Electron, no browser engine: one small program that looks and feels like Disc
 <a id="downloads"></a>
 ## 📦 Downloads
 
-Everything is on the [Releases](https://github.com/VRonGitHub/RustCord/releases) page.
+Everything is on the [Releases](https://github.com/MrMatiaas/RustCord/releases) page. This fork's latest Windows installer: [RustCordSetup-0.4.48-mod3.exe](https://github.com/MrMatiaas/RustCord/releases/download/v0.4.48-mod3/RustCordSetup-0.4.48-mod3.exe).
 Only download RustCord from there. **RustCord has no official website yet:** sites that offer
 it, such as rustcord.net, are fakes, and that one spreads malware.
 

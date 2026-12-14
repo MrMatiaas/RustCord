@@ -2073,6 +2073,7 @@ impl RustCord {
                 }
                 Err(e) => self.theme_status = crate::i18n::trf("Couldn't load {source}: {e}", &[("source", &source), ("e", &e)]),
             },
+            Event::GameNames(result) => self.profile_editor.game_names_arrived(result),
             Event::DetectablesSaved(result) => {
                 if let Ok(games) = result {
                     log::info!("games: Discord's list has {games} games for this system");

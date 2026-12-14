@@ -331,6 +331,7 @@ impl RustCord {
             self.camera.focused = None;
         } else {
             self.camera.focused = Some(user);
+            self.golive_ui.own_focus = false;
             // A stream on the stage makes room (it plays on in its tile).
             self.golive_ui.stream_grid = true;
         }

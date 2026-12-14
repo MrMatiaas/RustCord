@@ -327,6 +327,96 @@ pub fn save_list(answer: Option<(&[u8], Option<&str>)>) -> Result<usize, String>
     Ok(games)
 }
 
+// ---- Every game's name (Settings → Profiles → Game Collection) ----------------
+
+/// Every game of Discord's list by name, for the Game Collection's search: only
+/// ids and names, whatever system each runs on. Written when the editor first
+/// searches, and used for [`NAMES_TTL`].
+const NAMES_FILE: &str = "game-names.tsv";
+const NAMES_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+/// A game of the list: Discord's application id and its name.
+pub type GameName = (discord::model::Id, String);
+
+#[derive(Deserialize)]
+struct Named {
+    id: String,
+    name: String,
+}
+
+fn names_path() -> Option<PathBuf> {
+    crate::paths::cache_dir().map(|d| d.join(NAMES_FILE))
+}
+
+/// The saved names, while they're fresh enough.
+pub fn load_names() -> Option<Vec<GameName>> {
+    let path = names_path()?;
+    let age = std::fs::metadata(&path).ok()?.modified().ok()?.elapsed().unwrap_or_default();
+    if age > NAMES_TTL {
+        return None;
+    }
+    let names: Vec<GameName> = std::fs::read_to_string(path)
+        .ok()?
+        .lines()
+        .filter_map(|l| {
+            let (id, name) = l.split_once('\t')?;
+            Some((discord::model::Id(id.parse().ok()?), name.to_string()))
+        })
+        .collect();
+    (!names.is_empty()).then_some(names)
+}
+
+/// Discord's list (its JSON) as names, saved for next time.
+pub fn save_names(json: &[u8]) -> Result<Vec<GameName>, String> {
+    let list: Vec<Named> = serde_json::from_slice(json).map_err(|e| format!("Discord's list didn't read: {e}"))?;
+    let mut names: Vec<GameName> = list
+        .into_iter()
+        .filter_map(|g| Some((discord::model::Id(g.id.parse().ok()?), tsv_field(g.name.trim()))))
+        .filter(|(_, n)| !n.is_empty())
+        .collect();
+    names.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()));
+    names.dedup_by(|a, b| a.0 == b.0);
+    if let Some(path) = names_path() {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let text: String = names.iter().map(|(id, n)| format!("{}\t{n}\n", id.0)).collect();
+        if let Err(e) = write_replacing(&path, text.as_bytes()) {
+            log::warn!("games: couldn't save the game names: {e}");
+        }
+    }
+    Ok(names)
+}
+
+/// The games whose names match `query` (any case): names that start with it
+/// first, then names with a word that does, then the rest that contain it.
+pub fn search_names<'a>(names: &'a [GameName], query: &str, limit: usize) -> Vec<&'a GameName> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let mut hits: Vec<(u8, usize, &GameName)> = names
+        .iter()
+        .filter_map(|g| {
+            let n = g.1.to_lowercase();
+            let rank = if n == q {
+                0
+            } else if n.starts_with(&q) {
+                1
+            } else if n.split(|c: char| !c.is_alphanumeric()).any(|w| w.starts_with(&q)) {
+                2
+            } else if n.contains(&q) {
+                3
+            } else {
+                return None;
+            };
+            Some((rank, n.len(), g))
+        })
+        .collect();
+    hits.sort_by_key(|h| (h.0, h.1));
+    hits.into_iter().take(limit).map(|h| h.2).collect()
+}
+
 // ---- The running programs -----------------------------------------------------
 
 /// A running program.
@@ -771,6 +861,20 @@ mod tests {
 
     /// The list file reads back as it was written, ETag and age included,
     /// and a file that isn't one reads as nothing.
+    #[test]
+    fn game_names_are_searched_by_start_then_word_then_anywhere() {
+        let names: Vec<GameName> = ["Minecraft Dungeons", "Minecraft", "Super Minecraft Bros", "Grand Theft Auto V", "Craftopia"]
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (discord::model::Id(i as u64 + 1), n.to_string()))
+            .collect();
+        let found: Vec<&str> = search_names(&names, "minecraft", 10).iter().map(|g| g.1.as_str()).collect();
+        assert_eq!(found, ["Minecraft", "Minecraft Dungeons", "Super Minecraft Bros"]);
+        let found: Vec<&str> = search_names(&names, "craft", 10).iter().map(|g| g.1.as_str()).collect();
+        assert_eq!(found, ["Craftopia", "Minecraft", "Minecraft Dungeons", "Super Minecraft Bros"]);
+        assert!(search_names(&names, "  ", 10).is_empty());
+    }
+
     #[test]
     fn the_list_file_reads_back() {
         let catalog = Catalog::from_discord(LIST.as_bytes()).unwrap();
