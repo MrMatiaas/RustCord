@@ -1469,8 +1469,12 @@ fn font_definitions(theme: &ThemeFont, language: Option<Cjk>) -> FontDefinitions
     // no Noto Sans Math or CJK (#330).
     #[cfg(target_os = "linux")]
     {
-        let added = add_last_resort_fonts(&mut fonts, fontconfig_fallbacks());
-        log::info!("fonts: {added} fallback fonts from fontconfig");
+        let (sorted, scripts) = fontconfig_fallbacks();
+        let added = add_last_resort_fonts(&mut fonts, sorted, MAX_LAST_RESORT_FONTS);
+        // Then a font for each script people decorate names with (𓆩 ᚠ 𒀭 ඞ ಠ):
+        // fontconfig's sorted list reaches them past the first fonts, if at all.
+        let script_fonts = add_last_resort_fonts(&mut fonts, scripts, usize::MAX);
+        log::info!("fonts: {added} fallback fonts from fontconfig, {script_fonts} more for decorative scripts");
     }
 
     // A real bold face for **bold**, names and headings. Always defined (it
@@ -1574,19 +1578,59 @@ fn font_definitions(theme: &ThemeFont, language: Option<Cjk>) -> FontDefinitions
 /// --sort` leaves out the fonts that add none). Asked once a run, and given
 /// up on after 2 seconds (fontconfig rebuilding its cache, say) so the
 /// window isn't held up; none where fontconfig's tools aren't installed.
+/// Also (second) a font for each of [`DECORATIVE_PROBES`]' scripts that one
+/// installed font has, from `fc-list`'s character sets.
 #[cfg(target_os = "linux")]
-fn fontconfig_fallbacks() -> &'static [(std::path::PathBuf, u32)] {
-    static FILES: std::sync::OnceLock<Vec<(std::path::PathBuf, u32)>> = std::sync::OnceLock::new();
-    FILES.get_or_init(|| {
+#[allow(clippy::type_complexity)]
+fn fontconfig_fallbacks() -> (&'static [(std::path::PathBuf, u32)], &'static [(std::path::PathBuf, u32)]) {
+    static FILES: std::sync::OnceLock<(Vec<(std::path::PathBuf, u32)>, Vec<(std::path::PathBuf, u32)>)> = std::sync::OnceLock::new();
+    let (sorted, scripts) = FILES.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::channel();
+        let (tx2, rx2) = std::sync::mpsc::channel();
         let spawned = std::thread::Builder::new().name("fc-match".into()).spawn(move || {
             let _ = tx.send(std::process::Command::new("fc-match").args(["--sort", "--format", "%{file}\t%{index}\n", "sans-serif"]).output());
+            let _ = tx2.send(std::process::Command::new("fc-list").args(["--format", "%{file}\t%{index}\t%{charset}\n"]).output());
         });
         if let Err(e) = spawned {
             log::warn!("fonts: no fallback fonts from fontconfig ({e})");
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
-        match rx.recv_timeout(std::time::Duration::from_secs(2)) {
+        let sorted = fc_sorted(rx.recv_timeout(std::time::Duration::from_secs(2)));
+        let scripts = match rx2.recv_timeout(std::time::Duration::from_secs(1)) {
+            Ok(Ok(out)) if out.status.success() => fc_script_files(&String::from_utf8_lossy(&out.stdout), DECORATIVE_PROBES),
+            _ => {
+                log::info!("fonts: no fonts for decorative scripts from fontconfig (fc-list)");
+                Vec::new()
+            }
+        };
+        (sorted, scripts)
+    });
+    (sorted, scripts)
+}
+
+/// A letter of each script people decorate names and statuses with that
+/// RustCord's fonts and the first fallbacks usually lack: Egyptian
+/// hieroglyphs (𓆩𓆪), cuneiform, runes, ogham, Canadian syllabics (ᓚᘏᗢ),
+/// Sinhala (ඞ), Kannada (ಠ_ಠ), Tibetan (༺༻), Javanese (ꦿ), Georgian (ღ),
+/// Tamil (ஜ), Tifinagh, Vai, Bamum, Ethiopic, Cherokee, Gothic, Old Italic,
+/// Linear B, Phoenician, Deseret, Glagolitic, Coptic, musical symbols, Tai
+/// Xuan Jing and more.
+#[cfg(any(target_os = "linux", test))]
+const DECORATIVE_PROBES: &[char] = &[
+    '\u{131A9}', '\u{12000}', '\u{16A0}', '\u{1681}', '\u{14DA}', '\u{0D9E}', '\u{0CA0}', '\u{0F3A}', '\u{A9BF}', '\u{10E6}', '\u{0B9C}', '\u{2D30}',
+    '\u{A500}', '\u{16800}', '\u{1200}', '\u{13A0}', '\u{10330}', '\u{10300}', '\u{10000}', '\u{10900}', '\u{10400}', '\u{2C30}', '\u{2C80}', '\u{1D11E}',
+    '\u{1D306}', '\u{2800}', '\u{0710}', '\u{0780}', '\u{0A74}', '\u{0950}', '\u{1700}', '\u{A4D0}', '\u{1950}', '\u{AA80}', '\u{1A00}', '\u{1B05}',
+    '\u{1B83}', '\u{103A0}', '\u{17D9}', '\u{ABC0}', '\u{1820}', '\u{10480}', '\u{A840}', '\u{1C00}', '\u{0F00}', '\u{1980}',
+    // Symbols "Wingdings" text and fancy statuses are made of: lozenges and
+    // stars (⬧ ⯁), dingbats, ornaments (🙰), geometric shapes and arrows,
+    // technical symbols, cards and dominoes, legacy computing (🬀).
+    '\u{2B27}', '\u{2BC1}', '\u{2B9A}', '\u{2700}', '\u{2756}', '\u{1F650}', '\u{1F780}', '\u{1F800}', '\u{1FB00}', '\u{2300}', '\u{23F5}',
+    '\u{27C0}', '\u{2980}', '\u{2A00}', '\u{1F100}', '\u{1F030}', '\u{1F0A1}', '\u{1D360}', '\u{2E80}', '\u{3200}', '\u{1F10D}',
+];
+
+#[cfg(target_os = "linux")]
+fn fc_sorted(answer: Result<std::io::Result<std::process::Output>, std::sync::mpsc::RecvTimeoutError>) -> Vec<(std::path::PathBuf, u32)> {
+        match answer {
             Ok(Ok(out)) if out.status.success() => fc_match_files(&String::from_utf8_lossy(&out.stdout)),
             Ok(Ok(out)) => {
                 log::warn!("fonts: fc-match failed: {}", String::from_utf8_lossy(&out.stderr).trim());
@@ -1601,7 +1645,44 @@ fn fontconfig_fallbacks() -> &'static [(std::path::PathBuf, u32)] {
                 Vec::new()
             }
         }
-    })
+}
+
+/// For each of `probes`, the installed font that has it (from `fc-list
+/// --format '%{file}\t%{index}\t%{charset}\n'`): a Noto font first, then an
+/// upright regular one; each font once, in the probes' order.
+#[cfg(any(target_os = "linux", test))]
+fn fc_script_files(listing: &str, probes: &[char]) -> Vec<(std::path::PathBuf, u32)> {
+    let has = |charset: &str, c: u32| {
+        charset.split_ascii_whitespace().any(|range| {
+            let (a, b) = range.split_once('-').unwrap_or((range, range));
+            matches!((u32::from_str_radix(a, 16), u32::from_str_radix(b, 16)), (Ok(a), Ok(b)) if (a..=b).contains(&c))
+        })
+    };
+    let fonts: Vec<(&str, u32, &str)> = listing
+        .lines()
+        .filter_map(|l| {
+            let mut f = l.splitn(3, '\t');
+            let (file, index, charset) = (f.next()?, f.next()?.trim().parse::<u32>().ok()?, f.next()?);
+            let lower = file.to_ascii_lowercase();
+            [".ttf", ".otf", ".ttc", ".otc"].iter().any(|ext| lower.ends_with(ext)).then_some((file, index & 0xFFFF, charset))
+        })
+        .collect();
+    let rank = |file: &str| {
+        let name = file.rsplit('/').next().unwrap_or(file).to_ascii_lowercase();
+        let styled = ["thin", "light", "medium", "bold", "black", "italic", "condensed", "display"].iter().any(|w| name.contains(w));
+        (!name.contains("noto"), styled, name.contains("mono"), name.len())
+    };
+    let mut out: Vec<(std::path::PathBuf, u32)> = Vec::new();
+    for &probe in probes {
+        let best = fonts.iter().filter(|(_, _, charset)| has(charset, probe as u32)).min_by_key(|(file, _, _)| rank(file));
+        if let Some((file, index, _)) = best {
+            let entry = (std::path::PathBuf::from(*file), *index);
+            if !out.contains(&entry) {
+                out.push(entry);
+            }
+        }
+    }
+    out
 }
 
 /// The font files in `fc-match --format '%{file}\t%{index}\n'` lines that
@@ -1641,15 +1722,15 @@ const MAX_LAST_RESORT_FONTS: usize = 32;
 /// something is there. At most [`MAX_LAST_RESORT_FONTS`] are added. Returns
 /// how many were.
 #[cfg(any(target_os = "linux", test))]
-fn add_last_resort_fonts(fonts: &mut FontDefinitions, files: &[(std::path::PathBuf, u32)]) -> usize {
+fn add_last_resort_fonts(fonts: &mut FontDefinitions, files: &[(std::path::PathBuf, u32)], limit: usize) -> usize {
     // (`font_file` maps a file once, so a face already in the list has the
     // same bytes. One used for some characters alone, as Noto Sans Math is
     // for math letters, still has the rest to give.)
     let mut loaded: Vec<(*const u8, u32)> = fonts.font_data.values().filter(|d| d.only.is_none()).map(|d| (d.font.as_ptr(), d.index)).collect();
     let mut added = 0;
     for (path, index) in files {
-        if added == MAX_LAST_RESORT_FONTS {
-            log::info!("fonts: fontconfig lists {} fallback fonts, the first {MAX_LAST_RESORT_FONTS} used", files.len());
+        if added == limit {
+            log::info!("fonts: fontconfig lists {} fallback fonts, the first {limit} used", files.len());
             break;
         }
         let Some(mut data) = font_file(path) else { continue };
@@ -2302,7 +2383,7 @@ mod tests {
         let dir = super::windows_fonts();
         let not_a_font = std::env::current_exe().unwrap();
         let files = [(dir.join("seguisym.ttf"), 0), (dir.join("cambria.ttc"), 1), (dir.join("no-such-font.ttf"), 0), (not_a_font, 0), (dir.join("cambria.ttc"), 1), (dir.join("arial.ttf"), 0)];
-        assert_eq!(super::add_last_resort_fonts(&mut fonts, &files), 2);
+        assert_eq!(super::add_last_resort_fonts(&mut fonts, &files, super::MAX_LAST_RESORT_FONTS), 2);
         let added = [format!("fallback:{}#1", dir.join("cambria.ttc").display()), format!("fallback:{}#0", dir.join("arial.ttf").display())];
         for (family, before) in [(FontFamily::Proportional, proportional), (FontFamily::Monospace, monospace)] {
             let after = &fonts.families[&family];
@@ -2332,15 +2413,27 @@ mod tests {
         assert!(files.len() > 2 * super::MAX_LAST_RESORT_FONTS, "{} fonts", files.len());
         let mut fonts = super::font_definitions(&Default::default(), None);
         let before = fonts.families[&FontFamily::Proportional].len();
-        assert_eq!(super::add_last_resort_fonts(&mut fonts, &files), super::MAX_LAST_RESORT_FONTS);
+        assert_eq!(super::add_last_resort_fonts(&mut fonts, &files, super::MAX_LAST_RESORT_FONTS), super::MAX_LAST_RESORT_FONTS);
         assert_eq!(fonts.families[&FontFamily::Proportional].len(), before + super::MAX_LAST_RESORT_FONTS);
     }
 
     /// fontconfig's fallback fonts are files on this PC.
     #[cfg(target_os = "linux")]
     #[test]
+    fn decorative_scripts_get_a_noto_regular_font_each_once() {
+        let listing = "/f/Symbola.ttf\t0\t20-7e 13000-1342e 16a0-16f8\n\
+            /f/NotoSansEgyptianHieroglyphs-Bold.ttf\t0\t20 13000-1342e\n\
+            /f/NotoSansEgyptianHieroglyphs-Regular.ttf\t0\t20 13000-1342e\n\
+            /f/NotoSansRunic-Regular.ttf\t0\t20 16a0-16f8\n\
+            /f/readme.txt\t0\t16a0\n";
+        let files = super::fc_script_files(listing, &['\u{131A9}', '\u{131AA}', '\u{16A0}', '\u{0D9E}']);
+        let names: Vec<String> = files.iter().map(|(p, _)| p.display().to_string()).collect();
+        assert_eq!(names, ["/f/NotoSansEgyptianHieroglyphs-Regular.ttf", "/f/NotoSansRunic-Regular.ttf"]);
+    }
+
+    #[test]
     fn fontconfig_fallbacks_are_installed_fonts() {
-        for (path, _) in super::fontconfig_fallbacks() {
+        for (path, _) in super::fontconfig_fallbacks().0.iter().chain(super::fontconfig_fallbacks().1) {
             assert!(path.is_file(), "{}", path.display());
         }
     }

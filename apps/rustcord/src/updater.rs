@@ -38,26 +38,33 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// This fork's version: upstream RustCord's, then the fork's release ("mod")
+/// number, so "0.4.48.4" is mod 4 on 0.4.48. Releases are tagged with it
+/// (`v0.4.48.4`, `RustCordSetup-0.4.48.4.exe`), and a later mod or a newer
+/// upstream base compares newer. Bump the last number for every release.
+pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), ".4");
+
 /// The latest published (not draft, not pre-release) release.
-const LATEST: &str = "https://api.github.com/repos/VRonGitHub/RustCord/releases/latest";
+const LATEST: &str = "https://api.github.com/repos/MrMatiaas/RustCord/releases/latest";
 /// The public page that redirects to the latest release's tag: read when the
 /// API's allowance (60 an hour per address without a login) is used up (#275),
 /// and opened by the green button of a copy that doesn't update itself.
-pub const LATEST_PAGE: &str = "https://github.com/VRonGitHub/RustCord/releases/latest";
+pub const LATEST_PAGE: &str = "https://github.com/MrMatiaas/RustCord/releases/latest";
 /// Where downloads come from (nothing else is installed).
-const DOWNLOADS: &str = "https://github.com/VRonGitHub/RustCord/releases/download/";
-pub const RELEASES_PAGE: &str = "https://github.com/VRonGitHub/RustCord/releases";
+const DOWNLOADS: &str = "https://github.com/MrMatiaas/RustCord/releases/download/";
+pub const RELEASES_PAGE: &str = "https://github.com/MrMatiaas/RustCord/releases";
 /// RustCord's GitHub page (Settings → About → GitHub).
-pub const REPO_PAGE: &str = "https://github.com/VRonGitHub/RustCord";
-/// The public half of RustCord's update key. A download is installed only
+pub const REPO_PAGE: &str = "https://github.com/MrMatiaas/RustCord";
+/// The public half of this fork's update key (MrMatiaas; the secret half is in
+/// ~/.rustcord-release/update-key on the PC that builds the releases). A download is installed only
 /// with a `.sig` made with its secret half (`rustcord-sign` in apps/setup, run
 /// on the maintainer's PC by build-installer.cmd for the Windows installer and
 /// by sign-release-downloads.ps1 for the Linux and macOS downloads): publishing
 /// a release on GitHub, the account's or a stolen login's, isn't enough to put
 /// code on every installed RustCord.
 const UPDATE_KEY: [u8; 32] = [
-    0xcf, 0x95, 0x49, 0x8b, 0x3f, 0xfe, 0xd4, 0xcd, 0x28, 0xdc, 0x07, 0x77, 0x41, 0x33, 0x30, 0x14,
-    0x65, 0x5a, 0xf6, 0x0b, 0xa2, 0x92, 0x9f, 0x45, 0x5a, 0x8c, 0x26, 0x12, 0x45, 0xe9, 0xf0, 0x5a,
+    0x4e, 0x2b, 0xf4, 0xc6, 0xc3, 0x4b, 0xb4, 0x44, 0x02, 0xa0, 0x70, 0x75, 0x43, 0x9f, 0x2a, 0x4b,
+    0x94, 0x98, 0x67, 0x1b, 0x4d, 0x75, 0xf1, 0x40, 0x56, 0x7b, 0xfe, 0xf1, 0x48, 0x89, 0xff, 0xfa,
 ];
 const FIRST_CHECK: Duration = Duration::from_secs(60);
 const EVERY: Duration = Duration::from_secs(6 * 3600);
@@ -115,7 +122,7 @@ impl Updater {
             return None;
         }
         let first = if pretend.is_some() { Duration::from_secs(5) } else { FIRST_CHECK };
-        let version = pretend.unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+        let version = pretend.unwrap_or_else(|| VERSION.to_string());
         let (check_now, wake) = std::sync::mpsc::channel();
         let enabled = switched_on(install.is_some());
         let mut updater = Self { status: Arc::new(Mutex::new(Status::Idle)), enabled, check_now, install, unstarted: Some((wake, ctx.clone(), version, first)) };
@@ -773,16 +780,16 @@ mod tests {
 
     #[test]
     fn the_release_page_names_the_latest_release() {
-        let r = release_at("https://github.com/VRonGitHub/RustCord/releases/tag/v0.4.48").unwrap();
+        let r = release_at("https://github.com/MrMatiaas/RustCord/releases/tag/v0.4.48").unwrap();
         assert_eq!(r["tag_name"], "v0.4.48");
         let urls: Vec<&str> = r["assets"].as_array().unwrap().iter().filter_map(|a| a["browser_download_url"].as_str()).collect();
-        assert!(urls.contains(&"https://github.com/VRonGitHub/RustCord/releases/download/v0.4.48/RustCordSetup-0.4.48.exe"));
-        assert!(urls.contains(&"https://github.com/VRonGitHub/RustCord/releases/download/v0.4.48/RustCordSetup-0.4.48.exe.sha256"));
+        assert!(urls.contains(&"https://github.com/MrMatiaas/RustCord/releases/download/v0.4.48/RustCordSetup-0.4.48.exe"));
+        assert!(urls.contains(&"https://github.com/MrMatiaas/RustCord/releases/download/v0.4.48/RustCordSetup-0.4.48.exe.sha256"));
         // Linux and macOS update from the same page.
-        assert!(urls.contains(&"https://github.com/VRonGitHub/RustCord/releases/download/v0.4.48/RustCord-0.4.48-linux-x86_64.tar.gz.sig"));
-        assert!(urls.contains(&"https://github.com/VRonGitHub/RustCord/releases/download/v0.4.48/RustCord-0.4.48-macos-universal.dmg"));
+        assert!(urls.contains(&"https://github.com/MrMatiaas/RustCord/releases/download/v0.4.48/RustCord-0.4.48-linux-x86_64.tar.gz.sig"));
+        assert!(urls.contains(&"https://github.com/MrMatiaas/RustCord/releases/download/v0.4.48/RustCord-0.4.48-macos-universal.dmg"));
         // (Not redirected: no tag, no release.)
-        assert!(release_at("https://github.com/VRonGitHub/RustCord/releases/latest").is_none());
+        assert!(release_at("https://github.com/MrMatiaas/RustCord/releases/latest").is_none());
         assert!(release_at("https://example.com/releases/tag/v9").is_none());
     }
     use super::{newer, release_at, signed_by, update_message, work_dir, UPDATE_KEY};
@@ -900,5 +907,10 @@ mod tests {
         assert!(!newer("0.4.38", "0.4.38"));
         assert!(!newer("0.4.38", "0.4.39"));
         assert!(!newer("0.4", "0.4.0"));
+        // This fork's mods, and a newer upstream base under a later mod.
+        assert!(newer("0.4.48.5", "0.4.48.4"));
+        assert!(newer("0.4.50.5", "0.4.48.4"));
+        assert!(newer("0.4.48.4", "0.4.48"));
+        assert!(super::VERSION.starts_with(env!("CARGO_PKG_VERSION")) && super::VERSION.split('.').count() == 4);
     }
 }

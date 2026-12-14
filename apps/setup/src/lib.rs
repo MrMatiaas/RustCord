@@ -35,7 +35,7 @@ pub const UNINSTALLER: &str = "rustcord-uninstall.exe";
 /// RustCord's home page (its repository), and what it is in one line (the
 /// repository's description): the website and comment that Installed apps
 /// and uninstaller tools show next to RustCord.
-pub const WEBSITE: &str = "https://github.com/VRonGitHub/RustCord";
+pub const WEBSITE: &str = "https://github.com/MrMatiaas/RustCord";
 pub const DESCRIPTION: &str = "Lightweight native Discord client for Windows, Linux and macOS, written in Rust. No Electron, no browser engine.";
 /// RustCord's font for the installer's window (gg sans, the files the app
 /// builds in from apps/rustcord/fonts/rrsans), packed next to the programs

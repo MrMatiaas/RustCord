@@ -1000,7 +1000,7 @@ impl RustCord {
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     ui.add_space(12.0);
-                    ui.label(RichText::new(concat!("RustCord ", env!("CARGO_PKG_VERSION"))).size(12.0).color(t.text_muted));
+                    ui.label(RichText::new(format!("RustCord {}", crate::updater::VERSION)).size(12.0).color(t.text_muted));
                 });
                 ui.add_space(16.0);
             });
@@ -3872,7 +3872,7 @@ impl RustCord {
             ui.vertical(|ui| {
                 ui.add_space(10.0);
                 ui.label(RichText::new("RustCord").font(bold_font(24.0)).color(t.header_primary));
-                ui.label(RichText::new(crate::i18n::trf("Version {version}", &[("version", &env!("CARGO_PKG_VERSION"))])).size(14.0).color(t.text_muted));
+                ui.label(RichText::new(crate::i18n::trf("Version {version}", &[("version", &crate::updater::VERSION)])).size(14.0).color(t.text_muted));
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
@@ -3953,8 +3953,8 @@ fn update_status(status: &crate::updater::Status, automatic: bool) -> (String, S
     use crate::updater::Status;
     let mb = |bytes: u64| bytes as f64 / (1024.0 * 1024.0);
     match status {
-        Status::Idle if automatic => (concat!("RustCord ", env!("CARGO_PKG_VERSION")).into(), "Not checked for a newer version yet.".into()),
-        Status::Idle => (concat!("RustCord ", env!("CARGO_PKG_VERSION")).into(), "Automatic updates are off.".into()),
+        Status::Idle if automatic => (format!("RustCord {}", crate::updater::VERSION), "Not checked for a newer version yet.".into()),
+        Status::Idle => (format!("RustCord {}", crate::updater::VERSION), "Automatic updates are off.".into()),
         Status::Checking => ("Checking for updates\u{2026}".into(), String::new()),
         Status::UpToDate(at) => {
             let clock = crate::dates::format(at, crate::dates::Format::Time);

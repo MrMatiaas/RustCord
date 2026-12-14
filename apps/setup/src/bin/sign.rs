@@ -49,7 +49,7 @@ fn key_file() -> Result<PathBuf, String> {
     if let Some(path) = std::env::var_os("RUSTCORD_UPDATE_KEY") {
         return Ok(PathBuf::from(path));
     }
-    let home = std::env::var_os("USERPROFILE").ok_or("USERPROFILE isn't set")?;
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).ok_or("no home folder")?;
     Ok(PathBuf::from(home).join(".rustcord-release").join("update-key"))
 }
 
@@ -87,7 +87,13 @@ fn save(path: &std::path::Path, secret: &[u8; 32]) -> Result<(), String> {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
     let sealed = dpapi::seal(secret).ok_or("Windows couldn't seal the key")?;
-    std::fs::write(path, sealed).map_err(|e| format!("{}: {e}", path.display()))
+    std::fs::write(path, sealed).map_err(|e| format!("{}: {e}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    Ok(())
 }
 
 fn load() -> Result<ed25519_dalek::SigningKey, String> {
@@ -163,15 +169,16 @@ mod dpapi {
     }
 }
 
-/// (Releases are signed on Windows, where the installer is built.)
+/// Elsewhere (this fork signs on Linux, where it cross-builds the installer):
+/// the key as it is, in a file only its owner may read.
 #[cfg(not(windows))]
 mod dpapi {
-    pub fn seal(_: &[u8]) -> Option<Vec<u8>> {
-        None
+    pub fn seal(plain: &[u8]) -> Option<Vec<u8>> {
+        Some(plain.to_vec())
     }
 
-    pub fn open(_: &[u8]) -> Option<Vec<u8>> {
-        None
+    pub fn open(sealed: &[u8]) -> Option<Vec<u8>> {
+        Some(sealed.to_vec())
     }
 }
 
