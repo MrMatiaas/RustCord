@@ -2420,6 +2420,19 @@ mod tests {
     /// fontconfig's fallback fonts are files on this PC.
     #[cfg(target_os = "linux")]
     #[test]
+    fn variation_selectors_and_flag_tags_take_no_room() {
+        // "✋︎" and "❤️" carry a variation selector, flags tag characters: drawn
+        // as nothing, not as the dashed boxes some fallback fonts have for them.
+        let ctx = eframe::egui::Context::default();
+        ctx.begin_pass(Default::default());
+        let width = |s: &str| ctx.fonts(|f| f.layout_no_wrap(s.to_string(), eframe::egui::FontId::proportional(14.0), eframe::egui::Color32::WHITE).size().x);
+        for marks in ["\u{FE0E}", "\u{FE0F}", "\u{E0067}\u{E007F}", "\u{E0100}"] {
+            assert_eq!(width(&format!("a{marks}b")), width("ab"), "{marks:?}");
+        }
+        let _ = ctx.end_pass();
+    }
+
+    #[test]
     fn decorative_scripts_get_a_noto_regular_font_each_once() {
         let listing = "/f/Symbola.ttf\t0\t20-7e 13000-1342e 16a0-16f8\n\
             /f/NotoSansEgyptianHieroglyphs-Bold.ttf\t0\t20 13000-1342e\n\

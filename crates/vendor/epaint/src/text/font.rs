@@ -852,6 +852,15 @@ fn invisible_char(c: char) -> bool {
             | '\u{206E}' // NATIONAL DIGIT SHAPES
             | '\u{206F}' // NOMINAL DIGIT SHAPES
             | '\u{FEFF}' // ZERO WIDTH NO-BREAK SPACE
+            // RustCord: variation selectors (text / emoji style, "✋︎" and
+            // "❤️"), Mongolian ones, the combining grapheme joiner and the tag
+            // characters of flag sequences (🏴󠁧󠁢󠁳󠁣󠁴󠁿). Some fallback fonts
+            // (DejaVu, Symbola) draw them as dashed boxes; browsers don't draw them.
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{E0100}'..='\u{E01EF}'
+            | '\u{180B}'..='\u{180F}'
+            | '\u{034F}'
+            | '\u{E0000}'..='\u{E007F}'
     )
 }
 

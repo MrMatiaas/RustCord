@@ -42,7 +42,7 @@ use std::time::{Duration, Instant};
 /// number, so "0.4.48.4" is mod 4 on 0.4.48. Releases are tagged with it
 /// (`v0.4.48.4`, `RustCordSetup-0.4.48.4.exe`), and a later mod or a newer
 /// upstream base compares newer. Bump the last number for every release.
-pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), ".4");
+pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), ".5");
 
 /// The latest published (not draft, not pre-release) release.
 const LATEST: &str = "https://api.github.com/repos/MrMatiaas/RustCord/releases/latest";
