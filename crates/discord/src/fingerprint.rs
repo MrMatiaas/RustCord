@@ -21,7 +21,9 @@
 //! requests without it read as a script borrowing a browser's name: the
 //! client hints ([`client_hints`], which only restate the user agent's
 //! browser and version), the fetch metadata of a page calling its own API,
-//! and HTTP/2, which browsers use wherever the server offers it.
+//! and, on macOS, HTTP/2, which browsers use wherever the server offers it.
+//! (On Windows and Linux the API is spoken to over HTTP/1.1: see
+//! `http::discord_client` for why.)
 //!
 //! So is the connection itself, for Discord's API: the TLS handshake and
 //! HTTP/2 settings of the browser named ([`browser_emulation`]). Fresh logins
