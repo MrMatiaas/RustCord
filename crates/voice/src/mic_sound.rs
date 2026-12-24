@@ -22,9 +22,9 @@ use std::sync::{
 pub(crate) type MicSound = Arc<[f32]>;
 
 /// Sounds that can wait for the worker at once (it takes them every 20 ms).
-const WAITING: usize = 4;
+const WAITING: usize = 16;
 /// Sounds that can play over each other; one more is skipped.
-const VOICES: usize = 4;
+const VOICES: usize = 16;
 
 /// A mic sound plays in the running call: its frames count as speech for your own
 /// speaking indicator, whatever the input sensitivity or Push to Talk say.

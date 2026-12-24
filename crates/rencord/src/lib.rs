@@ -452,3 +452,25 @@ impl Rencord {
         }
     }
 }
+
+#[cfg(test)]
+mod adopt_tests {
+    use super::*;
+
+    /// Whoever had this fork's FakeSoundboard on keeps the feature under its new name.
+    #[test]
+    fn fake_soundboard_becomes_mic_soundboard() {
+        let read = |json: &str| {
+            let mut file: ConfigFile = serde_json::from_str(json).unwrap();
+            file.adopt_fake_soundboard();
+            assert!(!file.plugins.contains_key("FakeSoundboard"));
+            file.plugins.get(plugins::mic_soundboard::ID).map(|p| (p.enabled, p.settings.contains_key("alwaysMic")))
+        };
+        assert_eq!(read(r#"{"plugins":{"FakeSoundboard":{"enabled":true,"settings":{}}}}"#), Some((true, false)));
+        assert_eq!(read(r#"{"plugins":{"FakeSoundboard":{"enabled":true,"settings":{"allSounds":true}}}}"#), Some((true, true)));
+        assert_eq!(read(r#"{"plugins":{"FakeSoundboard":{"enabled":false}}}"#), None);
+        // MicSoundboard's own choice wins.
+        assert_eq!(read(r#"{"plugins":{"FakeSoundboard":{"enabled":true},"MicSoundboard":{"enabled":false}}}"#), Some((false, false)));
+        assert_eq!(read(r#"{"plugins":{}}"#), None);
+    }
+}

@@ -319,6 +319,31 @@ fn role_chip(ui: &mut Ui, t: &crate::style::Theme, r: &discord::model::Role, rem
     b.on_hover_text(crate::i18n::tr("Remove role")).on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 
+/// How wide `n` pictures are in the mutuals row: 16 px each, overlapping by 3,
+/// then 4 px.
+fn mutual_pictures(n: usize) -> f32 {
+    if n > 0 { 16.0 + (n - 1) as f32 * 13.0 + 4.0 } else { 0.0 }
+}
+
+/// What fits of the mutuals row in `room` px: how many of its `pictures`, and
+/// how wide the friends' and the servers' text (`None`: not in the row) may be.
+/// Pictures go first; then both texts give way, the longer one more.
+fn fit_mutuals(room: f32, pictures: usize, friends: Option<f32>, servers: Option<f32>) -> (usize, f32, f32) {
+    let dot = if friends.is_some() && servers.is_some() { 16.0 } else { 0.0 };
+    let (f, s) = (friends.unwrap_or(0.0), servers.unwrap_or(0.0));
+    let shown = (0..=pictures).rev().find(|n| mutual_pictures(*n) + f + dot + s <= room).unwrap_or(0);
+    let text = (room - mutual_pictures(shown) - dot).max(0.0);
+    if f + s <= text {
+        return (shown, f, s);
+    }
+    let half = text / 2.0;
+    match (f <= half, s <= half) {
+        (true, _) => (shown, f, text - f),
+        (_, true) => (shown, text - s, s),
+        _ => (shown, half, half),
+    }
+}
+
 /// The badge chip's "+N": Discord's 20 px slot with the count centred in it.
 fn more_badges(ui: &mut Ui, t: &crate::style::Theme, hidden: usize) -> egui::Response {
     let galley = ui.painter().layout_no_wrap(format!("+{hidden}"), FontId::proportional(14.0), t.header_primary);
@@ -898,14 +923,23 @@ impl RustCord {
         let line: f32 = if size == 12.0 { 16.0 } else { 18.0 };
         let pictures: f32 = if friends > 0 { 16.0 } else if !icons.is_empty() { 19.0 } else { 0.0 };
         let row_h = line.max(pictures) + 8.0;
+        let friends_text = if friends == 1 { crate::i18n::tr("1 Mutual Friend").to_string() } else { crate::i18n::trf("{n} Mutual Friends", &[("n", &friends)]) };
+        let servers_text = if servers == 1 { crate::i18n::tr("1 Mutual Server").to_string() } else { crate::i18n::trf("{n} Mutual Servers", &[("n", &servers)]) };
+        // (Longer in other languages: the row gives up pictures, then the end
+        // of its text, instead of pushing the card wider than its banner.)
+        let width = |text: &str| ui.painter().layout_no_wrap(text.to_string(), FontId::proportional(size), t.header_secondary).size().x;
+        let pictured = if friends > 0 { users.len() } else { icons.len() }.min(3);
+        let (faces, friends_w, servers_w) = fit_mutuals(ui.available_width(), pictured, (friends > 0).then(|| width(&friends_text)), (servers > 0).then(|| width(&servers_text)));
         ui.allocate_ui_with_layout(vec2(ui.available_width(), row_h), egui::Layout::left_to_right(egui::Align::Center), |ui| {
             ui.set_min_height(row_h);
             ui.spacing_mut().item_spacing.x = 0.0;
-            let part = |ui: &mut Ui, avatars: &[User], servers: &[(Option<String>, String)], text: String| -> bool {
-                let galley = ui.painter().layout_no_wrap(text, FontId::proportional(size), t.header_secondary);
+            let part = |ui: &mut Ui, avatars: &[User], servers: &[(Option<String>, String)], text: String, widest: f32| -> bool {
+                let mut job = egui::text::LayoutJob::simple_singleline(text, FontId::proportional(size), t.header_secondary);
+                // (Half a pixel over its own width: rounding must not cut a text that fits.)
+                job.wrap = egui::text::TextWrapping::truncate_at_width(widest + 0.5);
+                let galley = ui.painter().layout_job(job);
                 let n = avatars.len().max(servers.len()).min(3);
-                // (16 px pictures overlapping by 3, then 4 px.)
-                let av_w = if n > 0 { 16.0 + (n - 1) as f32 * 13.0 + 4.0 } else { 0.0 };
+                let av_w = mutual_pictures(n);
                 let (r, resp) = ui.allocate_exact_size(vec2(av_w + galley.size().x, row_h), Sense::click());
                 let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                 for (i, u) in avatars.iter().take(3).enumerate() {
@@ -936,7 +970,7 @@ impl RustCord {
                 }
                 resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
             };
-            if friends > 0 && part(ui, users, &[], if friends == 1 { crate::i18n::tr("1 Mutual Friend").to_string() } else { crate::i18n::trf("{n} Mutual Friends", &[("n", &friends)]) }) {
+            if friends > 0 && part(ui, &users[..users.len().min(faces)], &[], friends_text, friends_w) {
                 open = Some(TAB_FRIENDS);
             }
             // (A 4 px dot, 6 px either side.)
@@ -944,8 +978,8 @@ impl RustCord {
                 let (d, _) = ui.allocate_exact_size(vec2(16.0, row_h), Sense::hover());
                 ui.painter().circle_filled(d.center(), 2.0, t.header_secondary);
             }
-            let shown: &[(Option<String>, String)] = if friends > 0 { &[] } else { &icons };
-            if servers > 0 && part(ui, &[], shown, if servers == 1 { crate::i18n::tr("1 Mutual Server").to_string() } else { crate::i18n::trf("{n} Mutual Servers", &[("n", &servers)]) }) {
+            let shown: &[(Option<String>, String)] = if friends > 0 { &[] } else { &icons[..icons.len().min(faces)] };
+            if servers > 0 && part(ui, &[], shown, servers_text, servers_w) {
                 open = Some(TAB_SERVERS);
             }
         });
@@ -4593,6 +4627,44 @@ impl RustCord {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The popout is 300 px with 16 px of padding: a row wider than what's left
+    /// made the card wider than its banner.
+    #[test]
+    fn mutual_friends_and_servers_stay_inside_the_card() {
+        let ctx = egui::Context::default();
+        crate::style::install_fonts(&ctx);
+        let _ = ctx.run(Default::default(), |_| {});
+        let width = |text: &str| ctx.fonts(|f| f.layout_no_wrap(text.to_string(), FontId::proportional(12.0), Color32::WHITE).size().x);
+        let room = POPOUT_W - 32.0;
+        let (friends, servers) = (width("12 amigos en común"), width("10 servidores en común"));
+        assert!(mutual_pictures(3) + friends + 16.0 + servers > room, "Spanish is too long with three faces: {friends} + {servers}");
+        let mut cut = Vec::new();
+        for file in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/i18n")).unwrap().flatten() {
+            let Ok(all) = serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(file.path()).unwrap_or_default()) else { continue };
+            let text = |key: &str| {
+                let v = &all[key];
+                v.as_str().or_else(|| v["other"].as_str()).unwrap_or(key).replace("{n}", "128")
+            };
+            let (friends, servers) = (width(&text("{n} Mutual Friends")), width(&text("{n} Mutual Servers")));
+            let (faces, f, s) = fit_mutuals(room, 3, Some(friends), Some(servers));
+            assert!(mutual_pictures(faces) + f + 16.0 + s <= room + 0.01, "{:?}", file.file_name());
+            if f + s < friends + servers {
+                cut.push(file.file_name());
+            }
+        }
+        println!("texts cut short in: {cut:?}");
+    }
+
+    #[test]
+    fn a_long_mutuals_row_gives_up_pictures_then_text() {
+        assert_eq!(fit_mutuals(268.0, 3, Some(90.0), Some(100.0)), (3, 90.0, 100.0));
+        assert_eq!(fit_mutuals(268.0, 3, Some(110.0), Some(120.0)), (1, 110.0, 120.0));
+        assert_eq!(fit_mutuals(268.0, 3, Some(120.0), Some(130.0)), (0, 120.0, 130.0));
+        assert_eq!(fit_mutuals(268.0, 3, Some(100.0), Some(200.0)), (0, 100.0, 152.0));
+        assert_eq!(fit_mutuals(268.0, 3, Some(200.0), Some(200.0)), (0, 126.0, 126.0));
+        assert_eq!(fit_mutuals(268.0, 3, None, Some(120.0)), (3, 0.0, 120.0));
+    }
 
     #[test]
     fn custom_status_clear_after_like_discord() {
