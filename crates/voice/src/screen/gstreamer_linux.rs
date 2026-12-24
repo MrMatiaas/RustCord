@@ -17,9 +17,12 @@ use ::gstreamer as gst;
 use gst::prelude::*;
 use gstreamer_app as app;
 use gstreamer_video::{self as video, VideoFrameExt};
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, AtomicU64, Ordering},
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 const INVALID: &str = "Screen capture returned an unsupported frame";
@@ -27,6 +30,10 @@ const UNAVAILABLE: &str = "Screen capture or encoder is unavailable";
 const MAX_SOURCE_BYTES: usize = 7680 * 4320 * 4;
 /// The local preview's rate, as the Windows preview's 66 ms interval.
 const PREVIEW_FPS: u32 = 15;
+/// Damage-driven desktops (xdg-desktop-portal-hyprland) send no picture while the screen
+/// is still, and pipewiresrc's keepalive does not make up for it: the last picture is sent
+/// again after this long without one, so a viewer who joins a still screen gets a keyframe.
+const REPEAT_AFTER: Duration = Duration::from_millis(500);
 
 /// The hardware encoder family the installed GPU can drive. It decides which mode is tried
 /// first: xdg-desktop-portal-cosmic offers only DMA-BUF, and a stream whose first attempt
@@ -151,9 +158,16 @@ pub(super) struct Capture {
     changed: Arc<tokio::sync::Notify>,
     preview_gate: gst::Element,
     visible: Arc<AtomicU64>,
+    repeat_stop: Arc<AtomicBool>,
+    repeater: Option<std::thread::JoinHandle<()>>,
 }
 impl Drop for Capture {
     fn drop(&mut self) {
+        // The repeater pushes into the pipeline: it ends before the pipeline does.
+        self.repeat_stop.store(true, Ordering::Release);
+        if let Some(repeater) = self.repeater.take() {
+            let _ = repeater.join();
+        }
         // Downward transitions never complete asynchronously: this joins the streaming threads
         // and closes the encoder session before returning, which the exit wait relies on.
         let _ = self.pipeline.set_state(gst::State::Null);
@@ -359,10 +373,24 @@ impl Capture {
                     .build(),
             );
         }
-        bin.by_name("gate")
+        let gate_src = bin
+            .by_name("gate")
             .and_then(|gate| gate.static_pad("src"))
-            .ok_or(UNAVAILABLE)?
-            .add_probe(gst::PadProbeType::BUFFER, move |pad, _| {
+            .ok_or(UNAVAILABLE)?;
+        // The last scaled picture and when a picture last went to the encoder (added first,
+        // so it sees every picture before the gate below decides on it).
+        let last: Arc<Mutex<Option<(gst::Buffer, Instant)>>> = Arc::default();
+        gate_src.add_probe(gst::PadProbeType::BUFFER, {
+            let last = last.clone();
+            move |_, info| {
+                if let Some(buffer) = info.buffer() {
+                    *last.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        Some((buffer.clone(), Instant::now()));
+                }
+                gst::PadProbeReturn::Ok
+            }
+        });
+        gate_src.add_probe(gst::PadProbeType::BUFFER, move |pad, _| {
                 if stop.load(Ordering::Acquire) || !ready.load(Ordering::Acquire) {
                     keyframe.store(true, Ordering::Release);
                     return gst::PadProbeReturn::Drop;
@@ -382,6 +410,17 @@ impl Capture {
                 }
                 gst::PadProbeReturn::Ok
             });
+        let repeat_stop = Arc::new(AtomicBool::new(false));
+        let repeater = std::thread::Builder::new()
+            .name("rustcord-repeat".into())
+            .spawn({
+                let stop = repeat_stop.clone();
+                let pad = gate_src.clone();
+                let pipeline = pipeline.downgrade();
+                let duration = gst::ClockTime::SECOND / u64::from(settings.fps.max(1));
+                move || repeat_still_pictures(&stop, &pad, &pipeline, &last, duration)
+            })
+            .map_err(|_| UNAVAILABLE)?;
         let capture = Self {
             pipeline,
             frames,
@@ -391,6 +430,8 @@ impl Capture {
             changed,
             preview_gate,
             visible,
+            repeat_stop,
+            repeater: Some(repeater),
         };
         capture
             .pipeline
@@ -440,6 +481,71 @@ impl Capture {
         (width > 0 && height > 0).then_some((width, height))
     }
 }
+/// Sends the last picture again, newly timed, whenever none has gone to the encoder for
+/// `REPEAT_AFTER`. It is pushed from the gate's source pad, so the gate's probes (stopped,
+/// not ready, no room, keyframe wanted) apply to it as to any picture; the encoder and the
+/// app sink take their own stream locks, so a real picture arriving meanwhile is safe.
+fn repeat_still_pictures(
+    stop: &AtomicBool,
+    pad: &gst::Pad,
+    pipeline: &gst::glib::WeakRef<gst::Pipeline>,
+    last: &Mutex<Option<(gst::Buffer, Instant)>>,
+    duration: gst::ClockTime,
+) {
+    let mut logged = false;
+    let mut failed = None;
+    while !stop.load(Ordering::Acquire) {
+        std::thread::sleep(Duration::from_millis(50));
+        let (buffer, at) = {
+            let last = last.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            match &*last {
+                Some((buffer, at)) if at.elapsed() >= REPEAT_AFTER => (buffer.clone(), *at),
+                _ => continue,
+            }
+        };
+        // The pipeline's state is not asked: with xdg-desktop-portal-hyprland's stream it
+        // need not report PLAYING although pictures flow. A stopping pipeline refuses the
+        // push (flushing), and Drop ends this loop first anyway.
+        let elapsed = gst::ClockTime::from_nseconds(at.elapsed().as_nanos() as u64);
+        let Some(pts) = buffer
+            .pts()
+            .map(|pts| pts + elapsed)
+            .or_else(|| pipeline.upgrade().and_then(|p| p.current_running_time()))
+        else {
+            continue;
+        };
+        let mut buffer = buffer.copy();
+        {
+            let buffer = buffer.make_mut();
+            buffer.set_pts(pts);
+            buffer.set_dts(gst::ClockTime::NONE);
+            buffer.set_duration(duration);
+            buffer.unset_flags(gst::BufferFlags::DISCONT);
+        }
+        match pad.push(buffer) {
+            Ok(_) => {
+                failed = None;
+                if !logged {
+                    log::info!("go live: the screen is still; sending its last picture again");
+                    logged = true;
+                }
+            }
+            Err(error) => {
+                // Not flooding the log: once per kind of failure.
+                if failed != Some(error) {
+                    log::warn!("go live: repeating the last picture failed: {error:?}");
+                    failed = Some(error);
+                }
+                // Next attempt after another REPEAT_AFTER, not every 50 ms.
+                let mut last = last.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some((_, when)) = last.as_mut() {
+                    *when = Instant::now();
+                }
+            }
+        }
+    }
+}
+
 fn sink(bin: &gst::Bin, name: &str) -> Result<app::AppSink, &'static str> {
     bin.by_name(name)
         .and_then(|element| element.downcast().ok())
@@ -736,6 +842,60 @@ mod tests {
             frames >= 4,
             "only {frames} pictures reached the encoder sink"
         );
+    }
+
+    /// A still screen sends nothing on damage-driven desktops: the last picture is sent
+    /// again, newly timed, so a viewer joining then still gets one (and its keyframe).
+    #[test]
+    fn a_still_screen_keeps_sending_its_last_picture() {
+        gst::init().unwrap();
+        for mode in [Mode::Software, Mode::VaCopy, Mode::Va] {
+            if mode != Mode::Software && gst::ElementFactory::find("vah264enc").is_none() {
+                continue;
+            }
+            let source = gst::parse::bin_from_description(
+                "videotestsrc is-live=true ! video/x-raw,framerate=30/1 ! valve name=still",
+                true,
+            )
+            .unwrap();
+            let still = source.by_name("still").unwrap();
+            let settings = settings();
+            let capture = Capture::new(
+                settings,
+                mode,
+                settings.bit_rate(),
+                source.upcast(),
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicBool::new(true)),
+                Arc::new(AtomicBool::new(true)),
+                || true,
+            )
+            .unwrap();
+            let wait = gst::ClockTime::from_mseconds(50);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut moving = 0;
+            while moving < 5 && Instant::now() < deadline {
+                moving += usize::from(capture.frames.try_pull_sample(wait).is_some());
+            }
+            assert!(moving >= 5, "{mode:?}: the moving screen sent {moving}");
+            still.set_property("drop", true);
+            // Whatever was queued before the screen stopped.
+            while capture.frames.try_pull_sample(gst::ClockTime::from_mseconds(200)).is_some() {}
+            let started = Instant::now();
+            let mut pts = Vec::new();
+            while started.elapsed() < Duration::from_millis(2600) {
+                if let Some(sample) = capture.frames.try_pull_sample(wait) {
+                    pts.push(sample.buffer().unwrap().pts().unwrap());
+                }
+            }
+            assert!(!capture.failed(), "{mode:?}: the pipeline failed");
+            assert!(
+                (4..=7).contains(&pts.len()),
+                "{mode:?}: {} pictures in 2.6 s of a still screen",
+                pts.len()
+            );
+            assert!(pts.windows(2).all(|pair| pair[0] < pair[1]), "{mode:?}: {pts:?}");
+        }
     }
 
     /// The software mode end to end: a test picture becomes a decodable H.264 keyframe at the

@@ -302,6 +302,9 @@ unsafe fn candidate(pa: &Pulse, info: &pulse::pa_sink_input_info) -> Option<Cand
     if info.index == pulse::PA_INVALID_INDEX
         || info.sink == pulse::PA_INVALID_INDEX
         || info.client == pulse::PA_INVALID_INDEX
+        // Paused (corked) playback makes no sound, and a monitor recording of it never
+        // finishes connecting on PipeWire's Pulse server: each retry would leak a stream.
+        || info.corked != 0
     {
         return None;
     }
@@ -597,7 +600,7 @@ struct Native {
     events: Box<Events>,
     /// Streams dropped while still connecting (see `Capture`'s Drop), disconnected by
     /// `close_connected` once the server has made them.
-    closing: std::rc::Rc<RefCell<Vec<*mut pulse::pa_stream>>>,
+    closing: std::rc::Rc<RefCell<Vec<(*mut pulse::pa_stream, u32)>>>,
 }
 impl Native {
     fn new() -> Result<Self, &'static str> {
@@ -684,7 +687,7 @@ impl Native {
     /// server has made them (or released them, when they failed). Cheap with none waiting.
     fn close_connected(&self) {
         let pa = self.pa;
-        self.closing.borrow_mut().retain(|&stream| {
+        self.closing.borrow_mut().retain(|&(stream, _)| {
             // SAFETY: each stream in `closing` still holds the reference its Capture handed
             // over, released here exactly once, and the context is alive (Native's own).
             unsafe {
@@ -710,7 +713,7 @@ impl Drop for Native {
         // their data (Events) is freed, and the main loop goes last, after the context that
         // uses it.
         unsafe {
-            for stream in self.closing.borrow_mut().drain(..) {
+            for (stream, _) in self.closing.borrow_mut().drain(..) {
                 if (pa.pa_stream_get_state)(stream) == pulse::PA_STREAM_READY {
                     (pa.pa_stream_disconnect)(stream);
                 }
@@ -753,7 +756,7 @@ struct Capture {
     pa: &'static Pulse,
     stream: *mut pulse::pa_stream,
     /// Native's list of streams to disconnect once made (see Drop).
-    closing: std::rc::Rc<RefCell<Vec<*mut pulse::pa_stream>>>,
+    closing: std::rc::Rc<RefCell<Vec<(*mut pulse::pa_stream, u32)>>>,
     pending: Pending,
     input: Input,
     /// When this attachment was made, to bound how long it may take to connect.
@@ -887,7 +890,7 @@ impl Drop for Capture {
             // the server has made it), and would then record for nobody until the share
             // ends: Native disconnects it once it's made.
             if (self.pa.pa_stream_get_state)(self.stream) == pulse::PA_STREAM_CREATING {
-                self.closing.borrow_mut().push(self.stream);
+                self.closing.borrow_mut().push((self.stream, self.input.index));
                 return;
             }
             (self.pa.pa_stream_disconnect)(self.stream);
@@ -1041,8 +1044,12 @@ fn run(
                     }
                 }
                 for input in inputs {
+                    // Not while an earlier attachment to the same playback is still waiting
+                    // for the server: one that never connects must not be retried forever,
+                    // each retry holding a server-side stream until the share ends.
                     if captures.len() >= MAX_INPUTS
                         || captures.iter().any(|capture| capture.input == input)
+                        || native.closing.borrow().iter().any(|&(_, index)| index == input.index)
                     {
                         continue;
                     }

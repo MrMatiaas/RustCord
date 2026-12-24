@@ -33,3 +33,6 @@ rustcord.exe.keep
 .claude/
 .vscode/
 .idea/
+
+# Old binaries kept on this PC.
+.backup/
