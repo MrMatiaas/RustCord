@@ -40,7 +40,7 @@ No Electron, no browser engine: one small program that looks and feels like Disc
 <a id="downloads"></a>
 ## 📦 Downloads
 
-Everything is on the [Releases](https://github.com/MrMatiaas/RustCord/releases) page. This fork's latest Windows installer: [RustCordSetup-0.4.56.8.exe](https://github.com/MrMatiaas/RustCord/releases/download/v0.4.56.8/RustCordSetup-0.4.56.8.exe) (it updates itself from this fork's releases).
+Everything is on the [Releases](https://github.com/MrMatiaas/RustCord/releases) page. This fork's latest Windows installer: [RustCordSetup-0.4.56.8.exe](https://github.com/MrMatiaas/RustCord/releases/download/v0.4.56.8/RustCordSetup-0.4.56.8.exe) (it updates itself from this fork's releases). For Linux on x86_64: [RustCord-0.4.56.8-linux-x86_64.tar.gz](https://github.com/MrMatiaas/RustCord/releases/download/v0.4.56.8/RustCord-0.4.56.8-linux-x86_64.tar.gz) ([how to install](#-linux-experimental)).
 Only download this fork from there. The original RustCord is at
 [rustcord.app](https://rustcord.app/download); other sites that offer it, such as rustcord.net,
 are fakes, and that one spreads malware.
@@ -104,9 +104,8 @@ sudo pacman -S webkit2gtk-4.1          # Arch
 #### Step 2 — Install RustCord
 
 Download **`RustCord-<version>-linux-x86_64.tar.gz`** from
-[Releases](https://github.com/VRonGitHub/RustCord/releases/latest), unpack it and run
-`install.sh`. On ARM64, download **`RustCord-<version>-linux-aarch64.tar.gz`** and use
-`aarch64` in place of `x86_64` below. The script installs RustCord for your account only
+[this fork's Releases](https://github.com/MrMatiaas/RustCord/releases/latest), unpack it and
+run `install.sh`. This fork publishes x86_64 only (no ARM64). The script installs RustCord for your account only
 (no root) and adds it to your app menu:
 
 ```sh
