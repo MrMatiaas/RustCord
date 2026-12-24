@@ -234,22 +234,37 @@ mod tests {
         assert!(down(&[0x110, 0x111, 0x130]).is_empty());
     }
 
-    /// The whole path, with real keys: run alone, then press F24 (a virtual
-    /// keyboard will do) within 15 seconds.
+    fn within(what: &str, mut done: impl FnMut() -> bool) {
+        let until = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < until, "{what}: F24 never arrived");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        println!("ok: {what}");
+    }
+
+    /// The whole path, with real keys: run alone, while F24 is pressed again
+    /// and again (a virtual keyboard will do).
     /// `cargo test -p rustcord --release evdev -- --ignored --nocapture`
     #[test]
-    #[ignore = "needs a key press"]
-    fn a_real_key_press_reaches_the_toggles() {
+    #[ignore = "needs key presses"]
+    fn real_key_presses_record_and_fire_shortcuts() {
+        use crate::hotkey::{self, Toggle};
+        const F24: u32 = 0x87;
         assert!(readable(), "no input device can be opened (input group?)");
-        crate::hotkey::set_toggle_keys([Some((0x87, 0)), None, None, None]);
-        println!("waiting for F24");
-        let until = Instant::now() + Duration::from_secs(15);
-        let mut hit = false;
-        while !hit && Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(20));
-            hit = crate::hotkey::take_toggles().has(crate::hotkey::Toggle::Mute);
-        }
-        crate::hotkey::set_toggle_keys([None; 4]);
-        assert!(hit, "F24 never arrived");
+
+        let mut before = hotkey::Before::default();
+        within("the Push to Talk recorder", || hotkey::any_pressed(&mut before) == Some(F24));
+        let (mut before, mut best) = (hotkey::Before::default(), None);
+        within("the toggle recorder", || hotkey::record_step(&mut best, hotkey::toggle_combo_pressed(&mut before)) == Some((F24, 0)));
+
+        hotkey::set_push_to_talk(Some(F24));
+        within("Push to Talk held", || hotkey::take_push_to_talk_changes().into_iter().any(|on| on));
+        within("Push to Talk let go", || hotkey::take_push_to_talk_changes().into_iter().any(|on| !on));
+        hotkey::set_push_to_talk(None);
+
+        hotkey::set_toggle_keys([Some((F24, 0)), None, None, None]);
+        within("Toggle Mute", || hotkey::take_toggles().has(Toggle::Mute));
+        hotkey::set_toggle_keys([None; 4]);
     }
 }

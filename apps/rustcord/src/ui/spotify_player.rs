@@ -181,11 +181,14 @@ impl RustCord {
         let text_left = art.right() + 10.0;
         let text_right = rect.right() - 40.0;
         let clip = ui.painter_at(Rect::from_min_max(pos2(text_left, rect.top()), pos2(text_right, art.bottom() + 2.0)));
-        clip.text(pos2(text_left, art.top() + 11.0), Align2::LEFT_CENTER, &p.track, bold_font(14.0), t.header_primary);
+        let room = text_right - text_left;
+        let track = super::elide_text_emoji(ui, &p.track, &bold_font(14.0), room);
+        clip.text(pos2(text_left, art.top() + 11.0), Align2::LEFT_CENTER, track, bold_font(14.0), t.header_primary);
         let sub = match &p.device {
             Some(d) => crate::i18n::trf("{artists} · on {device}", &[("artists", &p.artists), ("device", &d)]),
             None => p.artists.clone(),
         };
+        let sub = super::elide_text_emoji(ui, &sub, &FontId::proportional(12.0), room);
         clip.text(pos2(text_left, art.top() + 30.0), Align2::LEFT_CENTER, sub, FontId::proportional(12.0), t.text_muted);
         if let Some(link) = &p.link {
             let title = Rect::from_min_max(pos2(text_left, art.top()), pos2(text_right, art.top() + 22.0));
@@ -356,24 +359,42 @@ impl RustCord {
             (None, Some(_)) => (crate::i18n::tr("Nothing playing"), crate::i18n::tr("Play something in Spotify.").to_string()),
         };
         let pc = sp.devices.iter().find(|d| d.kind.eq_ignore_ascii_case("computer")).cloned();
-        let button_w = if sp.error.is_none() { 92.0 } else { 0.0 };
-        let clip = ui.painter_at(Rect::from_min_max(pos2(logo.right() + 10.0, rect.top()), pos2(rect.right() - button_w - 12.0, rect.bottom())));
-        clip.text(pos2(logo.right() + 10.0, rect.center().y - 9.0), Align2::LEFT_CENTER, title, bold_font(14.0), t.header_primary);
-        clip.text(pos2(logo.right() + 10.0, rect.center().y + 9.0), Align2::LEFT_CENTER, &sub, FontId::proportional(12.0), t.text_muted);
-        if !sub.is_empty() && sub.len() > 40 {
-            ui.interact(rect, egui::Id::new("spotify_idle_tip"), Sense::hover()).on_hover_text(sub);
+        let (label, tip) = match &pc {
+            Some(d) => (crate::i18n::tr("Use this PC"), crate::i18n::trf("Play on {name}", &[("name", &d.name)])),
+            None => (crate::i18n::tr("Playlists"), crate::i18n::tr("Your playlists").to_string()),
+        };
+        // The button is as wide as its label, or only an icon where that would
+        // leave the text no room (a narrow sidebar).
+        let font = crate::style::medium(13.0);
+        let label_w = ui.painter().layout_no_wrap(label.to_string(), font.clone(), t.header_primary).size().x;
+        let text_left = logo.right() + 10.0;
+        let compact = rect.right() - text_left - label_w - 36.0 < 120.0;
+        let button_w = match (&sp.error, compact) {
+            (Some(_), _) => 0.0,
+            (None, true) => 28.0,
+            (None, false) => (label_w + 20.0).max(92.0),
+        };
+        let room = rect.right() - button_w - 14.0 - text_left;
+        let short_title = super::elide_text_emoji(ui, title, &bold_font(14.0), room);
+        let short_sub = super::elide_text_emoji(ui, &sub, &FontId::proportional(12.0), room);
+        if short_title != title || short_sub != sub {
+            ui.interact(rect, egui::Id::new("spotify_idle_tip"), Sense::hover()).on_hover_text(format!("{title}\n{sub}"));
         }
+        ui.painter().text(pos2(text_left, rect.center().y - 9.0), Align2::LEFT_CENTER, short_title, bold_font(14.0), t.header_primary);
+        ui.painter().text(pos2(text_left, rect.center().y + 9.0), Align2::LEFT_CENTER, short_sub, FontId::proportional(12.0), t.text_muted);
         if sp.error.is_some() {
             return;
         }
         let b = Rect::from_min_size(pos2(rect.right() - button_w - 8.0, rect.center().y - 14.0), vec2(button_w, 28.0));
         let resp = ui.interact(b, egui::Id::new("spotify_idle_button"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
         ui.painter().rect_filled(b, 6.0, if resp.hovered() { crate::style::overlay(0.2) } else { crate::style::overlay(0.12) });
-        let (label, tip) = match &pc {
-            Some(d) => (crate::i18n::tr("Use this PC"), crate::i18n::trf("Play on {name}", &[("name", &d.name)])),
-            None => (crate::i18n::tr("Playlists"), crate::i18n::tr("Your playlists").to_string()),
-        };
-        ui.painter().text(b.center(), Align2::CENTER_CENTER, label, crate::style::medium(13.0), t.header_primary);
+        if compact {
+            let (key, svg) = if pc.is_some() { ("sp-idle-play", PLAY) } else { ("sp-idle-list", LIST) };
+            egui::Image::new(super::add_server::tinted_svg(key, svg, t.header_primary)).paint_at(ui, Rect::from_center_size(b.center(), vec2(16.0, 16.0)));
+        } else {
+            ui.painter().text(b.center(), Align2::CENTER_CENTER, label, font, t.header_primary);
+        }
+        let tip = if compact { format!("{label}: {tip}") } else { tip };
         if resp.on_hover_text(tip).clicked() {
             match pc {
                 Some(d) => self.spotify_do(Sp::Transfer(d.id)),

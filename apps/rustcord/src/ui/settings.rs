@@ -585,6 +585,37 @@ fn choice_row(ui: &mut Ui, t: &Theme, id: &str, title: &str, desc: &str, options
     pick
 }
 
+/// A shortcut's row: its name, and its keys and buttons (`side`, laid out
+/// right to left and about `side_w` wide) on the right, or under the name on a
+/// page too narrow for both.
+fn shortcut_row(ui: &mut Ui, t: &Theme, title: &str, side_w: f32, side: impl FnOnce(&mut Ui)) {
+    let title = crate::i18n::tr(title);
+    let font = crate::style::medium(16.0);
+    let title_w = text_w(ui, title, font.clone());
+    let title = RichText::new(title).font(font).color(t.header_primary);
+    if title_w + side_w + 24.0 <= ui.available_width() {
+        ui.horizontal(|ui| {
+            ui.set_height(40.0);
+            ui.label(title);
+            ui.with_layout(Layout::right_to_left(Align::Center), side);
+        });
+    } else {
+        ui.add(egui::Label::new(title).wrap());
+        let w = ui.available_width();
+        ui.allocate_ui_with_layout(vec2(w, 40.0), Layout::right_to_left(Align::Center).with_main_wrap(true), side);
+    }
+}
+
+/// How wide `text` is on one line.
+fn text_w(ui: &Ui, text: &str, font: FontId) -> f32 {
+    ui.painter().layout_no_wrap(text.to_string(), font, Color32::WHITE).size().x
+}
+
+/// How wide [`keycap`] draws `key`.
+fn keycap_w(ui: &Ui, key: &str) -> f32 {
+    text_w(ui, key, bold_font(12.0)) + 16.0
+}
+
 /// A keyboard key, as Discord's shortcut list draws it.
 fn keycap(ui: &mut Ui, t: &Theme, key: &str) {
     let g = ui.painter().layout_no_wrap(key.to_string(), bold_font(12.0), t.header_primary);
@@ -866,6 +897,10 @@ impl RustCord {
                 self.api("us:proto-get", reqwest::Method::GET, "/users/@me/settings-proto/1", None);
             }
         }
+        #[cfg(target_os = "linux")]
+        if !self.settings_open || !matches!(self.settings_tab, SettingsTab::System | SettingsTab::VoiceVideo) {
+            crate::hotkey::release_unwatched();
+        }
         if !self.settings_open {
             return;
         }
@@ -1096,6 +1131,11 @@ impl RustCord {
             let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(content).layout(Layout::top_down(Align::Min)));
             // (Account Standing's page scrolls on its own, from the top.)
             crate::ui::scroll::vertical().id_salt(("settings_content", self.settings_tab as u8, standing)).auto_shrink([false, false]).show(&mut cui, |ui| {
+                // (A page that doesn't scroll sideways doesn't clip there either:
+                // whatever is too wide must not be drawn over the sidebar.)
+                let mut clip = ui.clip_rect();
+                clip.min.x = clip.min.x.max(content.left());
+                ui.set_clip_rect(clip);
                 let col = 696.0_f32.min(content.width() - 56.0);
                 let pad = ((content.width() - 12.0 - col) / 2.0).max(16.0);
                 ui.horizontal_top(|ui| {
@@ -3028,10 +3068,6 @@ impl RustCord {
             }
             note(ui, t, "These shortcuts work in any app.");
         }
-        #[cfg(target_os = "linux")]
-        if !crate::evdev_keys::readable() {
-            note(ui, t, "RustCord can't read your keyboard, so these shortcuts stay off. Add your user to the input group (sudo usermod -aG input $USER) and log in again.");
-        }
 
         section(ui, t, general + 1, "Default Keybinds");
         use super::shortcuts::{group_note, groups, hint, key_text, shortcut_combos, COMBOS_TOGGLE, MAC};
@@ -3078,6 +3114,13 @@ impl RustCord {
         let mut reset = false;
         // (The keys first, then the label in what they leave: the longest one
         // is cut short instead of running under them.)
+        // On a page too narrow for both (the keys' width as last drawn), the
+        // label gets a line of its own.
+        let keys_w_id = ui.id().with(("keybind_keys_w", s.label));
+        let stacked = ui.data(|d| d.get_temp::<f32>(keys_w_id)).is_some_and(|w| w + 172.0 > ui.available_width());
+        if stacked {
+            ui.add(egui::Label::new(RichText::new(crate::i18n::tr(s.label)).size(16.0).color(t.text_normal)).wrap());
+        }
         let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
         let mut keys = ui.new_child(egui::UiBuilder::new().max_rect(row).layout(Layout::right_to_left(Align::Center)));
         {
@@ -3140,10 +3183,13 @@ impl RustCord {
                 }
             }
         }
-        let label_w = keys.min_rect().left() - row.left() - 12.0;
-        let font = egui::FontId::proportional(16.0);
-        let label = super::elide_text_emoji(ui, crate::i18n::tr(s.label), &font, label_w);
-        ui.painter().text(row.left_center(), egui::Align2::LEFT_CENTER, label, font.clone(), t.text_normal);
+        let keys_left = keys.min_rect().left();
+        ui.data_mut(|d| d.insert_temp(keys_w_id, row.right() - keys_left));
+        if !stacked {
+            let font = egui::FontId::proportional(16.0);
+            let label = super::elide_text_emoji(ui, crate::i18n::tr(s.label), &font, keys_left - row.left() - 12.0);
+            ui.painter().text(row.left_center(), egui::Align2::LEFT_CENTER, label, font.clone(), t.text_normal);
+        }
         if s.binds.iter().any(|id| recording.as_deref() == Some(*id)) {
             note(ui, t, "Press a key combination (Ctrl or Alt with a key, or an F key), or Esc to cancel. Combinations already in use are ignored.");
         }
@@ -3745,24 +3791,27 @@ impl RustCord {
         let rec_id = egui::Id::new("settings_ptt_recording");
         let recording = ui.data(|d| d.get_temp::<bool>(rec_id).unwrap_or(false));
         let key = self.voice_ui.prefs.ptt_key;
-        ui.horizontal(|ui| {
-            ui.set_height(40.0);
-            ui.label(RichText::new(crate::i18n::tr("Shortcut")).font(crate::style::medium(16.0)).color(t.header_primary));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let b = if recording { primary_button(ui, t, "Press a key…") } else { secondary_button(ui, t, if key == 0 { "Record Keybind" } else { "Edit Keybind" }) };
-                if b.clicked() {
-                    ui.data_mut(|d| {
-                        d.insert_temp(rec_id, !recording);
-                        d.remove::<crate::hotkey::Before>(rec_id);
-                    });
-                }
-                ui.add_space(8.0);
-                if key != 0 {
-                    keycap(ui, t, &crate::hotkey::name(key).to_uppercase());
-                } else {
-                    ui.label(RichText::new(crate::i18n::tr("No keybind set")).size(14.0).color(t.text_muted));
-                }
-            });
+        let (look, label) = match (recording, key) {
+            (true, _) => (ButtonKind::Primary, "Press a key…"),
+            (false, 0) => (ButtonKind::Secondary, "Record Keybind"),
+            _ => (ButtonKind::Secondary, "Edit Keybind"),
+        };
+        let shown = if key != 0 { crate::hotkey::name(key).to_uppercase() } else { String::new() };
+        let shown_w = if key != 0 { keycap_w(ui, &shown) } else { text_w(ui, crate::i18n::tr("No keybind set"), FontId::proportional(14.0)) };
+        let side_w = Button::new(look, label).measure(ui) + 8.0 + shown_w;
+        shortcut_row(ui, t, "Shortcut", side_w, |ui| {
+            if action_button(ui, t, label, look).clicked() {
+                ui.data_mut(|d| {
+                    d.insert_temp(rec_id, !recording);
+                    d.remove::<crate::hotkey::Before>(rec_id);
+                });
+            }
+            ui.add_space(8.0);
+            if key != 0 {
+                keycap(ui, t, &shown);
+            } else {
+                ui.label(RichText::new(crate::i18n::tr("No keybind set")).size(14.0).color(t.text_muted));
+            }
         });
         if recording {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(30));
@@ -3776,6 +3825,10 @@ impl RustCord {
                 self.voice_ui.changed();
                 ui.data_mut(|d| d.insert_temp(rec_id, false));
             }
+        }
+        #[cfg(target_os = "linux")]
+        if !crate::evdev_keys::readable() {
+            note(ui, t, "RustCord can't read your keyboard, so shortcuts in other apps stay off. Add your user to the input group (sudo usermod -aG input $USER) and log in again.");
         }
         if self.voice_ui.prefs.push_to_talk && self.voice_ui.prefs.ptt_key == 0 {
             note(ui, t, "Until a shortcut is set, RustCord keeps sending while you speak.");
@@ -3804,12 +3857,22 @@ impl RustCord {
             Toggle::StreamerMode => "Toggle Streamer Mode",
         };
         let mut set: Option<Option<(u32, u32)>> = None;
-        ui.horizontal(|ui| {
-            ui.set_height(40.0);
-            ui.label(RichText::new(crate::i18n::tr(title)).font(crate::style::medium(16.0)).color(t.header_primary));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let b = if recording { primary_button(ui, t, "Press a key…") } else { secondary_button(ui, t, if combo.is_none() { "Record Keybind" } else { "Edit Keybind" }) };
-                if b.clicked() {
+        let (look, label) = match (recording, combo) {
+            (true, _) => (ButtonKind::Primary, "Press a key…"),
+            (false, None) => (ButtonKind::Secondary, "Record Keybind"),
+            _ => (ButtonKind::Secondary, "Edit Keybind"),
+        };
+        let keys = combo.map(|(key, mods)| crate::overlay::shortcut_keys(key, mods)).unwrap_or_default();
+        let mut side_w = Button::new(look, label).measure(ui) + 8.0;
+        if combo.is_some() && !recording {
+            side_w += 8.0 + Button::new(ButtonKind::Secondary, "Remove Keybind").measure(ui);
+        }
+        side_w += match combo {
+            Some(_) => keys.iter().map(|k| keycap_w(ui, k) + 4.0).sum::<f32>(),
+            None => text_w(ui, crate::i18n::tr("No keybind set"), FontId::proportional(14.0)),
+        };
+        shortcut_row(ui, t, title, side_w, |ui| {
+                if action_button(ui, t, label, look).clicked() {
                     ui.data_mut(|d| {
                         d.remove::<(u32, u32)>(rec_id.with("buttons"));
                         d.remove::<u32>(rec_id.with("alone"));
@@ -3829,17 +3892,13 @@ impl RustCord {
                 }
                 ui.add_space(8.0);
                 ui.spacing_mut().item_spacing.x = 4.0;
-                match combo {
-                    Some((key, mods)) => {
-                        for k in crate::overlay::shortcut_keys(key, mods).iter().rev() {
-                            keycap(ui, t, k);
-                        }
+                if combo.is_some() {
+                    for k in keys.iter().rev() {
+                        keycap(ui, t, k);
                     }
-                    None => {
-                        ui.label(RichText::new(crate::i18n::tr("No keybind set")).size(14.0).color(t.text_muted));
-                    }
+                } else {
+                    ui.label(RichText::new(crate::i18n::tr("No keybind set")).size(14.0).color(t.text_muted));
                 }
-            });
         });
         // Discord's descriptions, under the two that need one.
         match which {
@@ -4426,28 +4485,46 @@ pub fn mic_meter(ui: &mut Ui, level_db: f32, threshold_db: f32, width: f32) {
 const COMMUNITY_INVITE: &str = "TgKP2PYwc8";
 
 impl RustCord {
+    /// About's links, in the header or under it.
+    fn about_buttons(&mut self, ui: &mut Ui, t: &Theme) {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        // (Starring happens on GitHub: this opens RustCord's page there,
+        // with its Star button. It was the "GitHub" button.)
+        let star = secondary_button(ui, t, "Star on GitHub").on_hover_text(crate::i18n::tr("Opens RustCord's GitHub page, where you can star it."));
+        if star.clicked() {
+            ui.ctx().open_url(egui::OpenUrl::new_tab(crate::updater::REPO_PAGE));
+        }
+        if !COMMUNITY_INVITE.is_empty() && primary_button(ui, t, "Join the RustCord community").clicked() {
+            self.follow_invite(COMMUNITY_INVITE.to_string(), None);
+        }
+    }
+
     fn about_tab(&mut self, ui: &mut Ui, t: &Theme) {
+        // The buttons sit right of the name while both fit, else under it.
+        let version = crate::i18n::trf("Version {version}", &[("version", &crate::updater::VERSION)]);
+        let name_w = text_w(ui, "RustCord", bold_font(24.0)).max(text_w(ui, &version, FontId::proportional(14.0)));
+        let mut buttons_w = Button::new(ButtonKind::Secondary, "Star on GitHub").measure(ui);
+        if !COMMUNITY_INVITE.is_empty() {
+            buttons_w += 8.0 + Button::new(ButtonKind::Primary, "Join the RustCord community").measure(ui);
+        }
+        let beside = 64.0 + 12.0 + name_w + buttons_w + 40.0 <= ui.available_width();
         ui.horizontal(|ui| {
             ui.add(egui::Image::new(super::badges::rustcord_icon()).fit_to_exact_size(vec2(64.0, 64.0)));
             ui.add_space(12.0);
             ui.vertical(|ui| {
                 ui.add_space(10.0);
                 ui.label(RichText::new("RustCord").font(bold_font(24.0)).color(t.header_primary));
-                ui.label(RichText::new(crate::i18n::trf("Version {version}", &[("version", &crate::updater::VERSION)])).size(14.0).color(t.text_muted));
+                ui.label(RichText::new(version).size(14.0).color(t.text_muted));
             });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                // (Starring happens on GitHub: this opens RustCord's page there,
-                // with its Star button. It was the "GitHub" button.)
-                let star = secondary_button(ui, t, "Star on GitHub").on_hover_text(crate::i18n::tr("Opens RustCord's GitHub page, where you can star it."));
-                if star.clicked() {
-                    ui.ctx().open_url(egui::OpenUrl::new_tab(crate::updater::REPO_PAGE));
-                }
-                if !COMMUNITY_INVITE.is_empty() && primary_button(ui, t, "Join the RustCord community").clicked() {
-                    self.follow_invite(COMMUNITY_INVITE.to_string(), None);
-                }
-            });
+            if beside {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| self.about_buttons(ui, t));
+            }
         });
+        if !beside {
+            ui.add_space(12.0);
+            let w = ui.available_width();
+            ui.allocate_ui_with_layout(vec2(w, 40.0), Layout::left_to_right(Align::Center).with_main_wrap(true), |ui| self.about_buttons(ui, t));
+        }
         ui.add_space(16.0);
         ui.label(crate::i18n::tr("A native Discord client written in Rust with egui. No Electron, no web runtime."));
         ui.add_space(8.0);

@@ -161,6 +161,15 @@ fn watched_keys() -> [(u8, Option<(u32, u32)>); 5] {
     [mute, deafen, share, streamer, (OVERLAY_LOCK, unpack(&OVERLAY_LOCK_KEY))]
 }
 
+/// Closes the input devices when no shortcut is watched: Settings opens them
+/// to record one and to say whether they can be read.
+#[cfg(target_os = "linux")]
+pub fn release_unwatched() {
+    if PTT_KEY.load(Ordering::Acquire) == 0 && watched_keys().iter().all(|(_, key)| key.is_none()) {
+        crate::evdev_keys::release();
+    }
+}
+
 /// The modifiers held right now, as `overlay::MOD_*` bits (Alt, Ctrl, Shift,
 /// and on Linux Super, which its window managers build their shortcuts on).
 #[cfg(any(windows, target_os = "linux"))]
