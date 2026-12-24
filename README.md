@@ -64,8 +64,8 @@ Windows 10 (1903 or newer) or Windows 11. No administrator rights needed.
 #### Option 1 — The installer
 
 Download **`RustCordSetup-<version>.exe`** from
-[Releases](https://github.com/VRonGitHub/RustCord/releases/latest) and run it.
-On Windows on ARM, use **`RustCordSetup-<version>-arm64.exe`**.
+[this fork's Releases](https://github.com/MrMatiaas/RustCord/releases/latest) and run it.
+This fork publishes no ARM64 installer.
 
 - The installer isn't code-signed, so SmartScreen may warn the first time: **More info → Run anyway**.
 - RustCord then keeps itself up to date (turn that off in **Settings → About**). Running a newer
@@ -124,9 +124,10 @@ cd RustCord-<version>-linux-x86_64
 
 #### On Arch: the AUR instead
 
-Instead of steps 1 and 2, you can install
-[`rustcord-bin`](https://aur.archlinux.org/packages/rustcord-bin), which a member of the
-community packs from this download, with your AUR helper (it brings WebKitGTK along):
+The [`rustcord-bin`](https://aur.archlinux.org/packages/rustcord-bin) package, which a member
+of the community keeps, installs the **original** RustCord, without this fork's changes: for
+this fork, follow steps 1 and 2 on Arch too. For the original, with your AUR helper (it brings
+WebKitGTK along):
 
 ```sh
 yay -S rustcord-bin
@@ -144,9 +145,12 @@ A copy from a package manager is updated by the package manager instead of by Ru
   sudo apt install gnome-keyring libpam-gnome-keyring
   ```
 
-- **What works:** chat, voice and video calls, Go Live and nearly everything else. Keybinds that
-  work in other apps, the startup settings and video quests are Windows-only for now. The game
-  overlay is new on Linux: it shows over games under X11 or XWayland while a compositor runs (turn
+- **What works:** chat, voice and video calls, Go Live and nearly everything else. The startup
+  settings and video quests are Windows-only for now.
+- **Keybinds that work in other apps** need your user in the `input` group
+  (`sudo usermod -aG input $USER`, then log in again). Any program you run can then read your
+  keyboard, not only RustCord.
+- **The game overlay** is new on Linux: it shows over games under X11 or XWayland while a compositor runs (turn
   it on in **Settings → Game Overlay**). On a Wayland desktop RustCord runs through XWayland.
 - **Spell checking** uses the system's Hunspell dictionaries (for example `hunspell-fr`,
   `hunspell-en_us`), found for your system language plus English; words added with "Add to
