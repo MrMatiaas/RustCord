@@ -898,7 +898,7 @@ impl RustCord {
             }
         }
         #[cfg(target_os = "linux")]
-        if !self.settings_open || !matches!(self.settings_tab, SettingsTab::System | SettingsTab::VoiceVideo) {
+        if !self.settings_open || !matches!(self.settings_tab, SettingsTab::System | SettingsTab::VoiceVideo | SettingsTab::GameOverlay) {
             crate::hotkey::release_unwatched();
         }
         if !self.settings_open {

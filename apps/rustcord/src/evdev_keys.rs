@@ -16,7 +16,6 @@ use std::time::{Duration, Instant};
 /// A bit per kernel key code (`KEY_MAX` is 0x2ff).
 type KeyBits = [u8; 96];
 
-const EV_KEY: u32 = 1;
 /// How often new keyboards and mice are looked for.
 const SCAN_EVERY: Duration = Duration::from_secs(3);
 /// How long one look at the devices serves (Push to Talk looks every 8 ms;
@@ -59,7 +58,14 @@ pub fn readable() -> bool {
 /// Close the devices: nothing is watched any more.
 pub fn release() {
     let mut d = devices();
-    (d.open, d.scanned, d.read, d.down) = (Vec::new(), None, None, [0; 4]);
+    let open = std::mem::take(&mut d.open);
+    (d.scanned, d.read, d.down) = (None, None, [0; 4]);
+    drop(d);
+    // (The kernel takes tens of milliseconds to close each one: not here,
+    // where the window's thread may be.)
+    if !open.is_empty() {
+        std::thread::spawn(move || drop(open));
+    }
 }
 
 impl Devices {
@@ -71,13 +77,12 @@ impl Devices {
         let Ok(entries) = std::fs::read_dir("/dev/input") else { return };
         for path in entries.flatten().map(|e| e.path()) {
             let event = path.file_name().is_some_and(|n| n.to_string_lossy().starts_with("event"));
-            if !event || self.open.iter().any(|(p, _)| *p == path) {
+            if !event || self.open.iter().any(|(p, _)| *p == path) || !has_our_keys(&path) {
                 continue;
             }
-            let Ok(file) = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(&path) else { continue };
-            // (Lid switches, power buttons and the like have none of ours.)
-            let has_keys = bits(&file, 0x20 + EV_KEY).is_some_and(|able| translate(&able) != [0; 4]);
-            if has_keys {
+            // (One just plugged in may not have its permissions yet: the next
+            // scan tries it again.)
+            if let Ok(file) = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(&path) {
                 self.open.push((path, file));
             }
         }
@@ -99,8 +104,29 @@ impl Devices {
     }
 }
 
-/// An evdev "read a bitmap" request: 0x18 is EVIOCGKEY (keys down now),
-/// 0x20 + type EVIOCGBIT (what the device has).
+/// Whether this `/dev/input/event*` has any key or button a shortcut can be
+/// (sound jacks, lid switches and power buttons don't). Asked of sysfs, so the
+/// others are never opened: closing one is slow, and there are dozens.
+fn has_our_keys(device: &std::path::Path) -> bool {
+    let Some(name) = device.file_name() else { return false };
+    let able = PathBuf::from("/sys/class/input").join(name).join("device/capabilities/key");
+    std::fs::read_to_string(able).is_ok_and(|words| translate(&sysfs_bits(&words)) != [0; 4])
+}
+
+/// sysfs writes a bitmap as hex longs, the highest first.
+fn sysfs_bits(words: &str) -> KeyBits {
+    let mut out: KeyBits = [0; 96];
+    let size = std::mem::size_of::<usize>();
+    for (i, word) in words.split_whitespace().rev().enumerate() {
+        let word = usize::from_str_radix(word, 16).unwrap_or(0).to_le_bytes();
+        for (at, byte) in out.iter_mut().skip(i * size).zip(word) {
+            *at = byte;
+        }
+    }
+    out
+}
+
+/// An evdev "read a bitmap" request: 0x18 is EVIOCGKEY (keys down now).
 fn bits(file: &File, number: u32) -> Option<KeyBits> {
     let mut out: KeyBits = [0; 96];
     // _IOR('E', number, KeyBits)
@@ -218,6 +244,32 @@ mod tests {
         }
         let set = translate(&keys);
         (0..256).filter(|vk| has(&set, *vk)).collect()
+    }
+
+    #[test]
+    fn sysfs_capabilities_read_as_key_bits() {
+        if usize::BITS != 64 {
+            return;
+        }
+        // Key 30 (A) and key 0x113 (Mouse 4).
+        let bits = sysfs_bits("80000 0 0 0 40000000\n");
+        let set = translate(&bits);
+        assert_eq!((0..256).filter(|vk| has(&set, *vk)).collect::<Vec<_>>(), [5, u32::from(b'A')]);
+        assert!(translate(&sysfs_bits("0\n")) == [0; 4]);
+    }
+
+    /// Push to Talk looks every 8 ms: looking for devices again must not
+    /// stall it. `cargo test -p rustcord --release evdev -- --ignored --nocapture`
+    #[test]
+    #[ignore = "reads this PC's input devices"]
+    fn looking_for_devices_again_is_quick() {
+        assert!(readable(), "no input device can be opened (input group?)");
+        let mut d = devices();
+        d.scanned = None;
+        let started = Instant::now();
+        d.look();
+        println!("ok: rescan took {:?} with {} devices open", started.elapsed(), d.open.len());
+        assert!(started.elapsed() < Duration::from_millis(20), "{:?}", started.elapsed());
     }
 
     #[test]
