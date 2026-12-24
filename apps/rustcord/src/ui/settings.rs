@@ -3021,12 +3021,16 @@ impl RustCord {
             self.voice_ui.changed();
         }
         self.ptt_shortcut_row(ui, t);
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         {
             for which in crate::hotkey::Toggle::ALL {
                 self.toggle_keybind_row(ui, t, which);
             }
             note(ui, t, "These shortcuts work in any app.");
+        }
+        #[cfg(target_os = "linux")]
+        if !crate::evdev_keys::readable() {
+            note(ui, t, "RustCord can't read your keyboard, so these shortcuts stay off. Add your user to the input group (sudo usermod -aG input $USER) and log in again.");
         }
 
         section(ui, t, general + 1, "Default Keybinds");
@@ -3787,7 +3791,7 @@ impl RustCord {
 
     /// One of Custom Keybinds' toggles (Windows): a key with or without Shift,
     /// Ctrl and Alt, or mouse buttons, watched while it is set (`hotkey.rs`).
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     fn toggle_keybind_row(&mut self, ui: &mut Ui, t: &Theme, which: crate::hotkey::Toggle) {
         use crate::hotkey::Toggle;
         let rec_id = egui::Id::new(TOGGLE_RECORDING);

@@ -69,6 +69,8 @@ use std::time::Instant;
 pub const MOD_ALT: u32 = 1;
 pub const MOD_CONTROL: u32 = 2;
 pub const MOD_SHIFT: u32 = 4;
+/// The Super (Windows) key, in toggle keybinds recorded on Linux.
+pub const MOD_SUPER: u32 = 8;
 
 /// Notifications kept for the Notifications widget.
 const MAX_NOTICES: usize = 20;
@@ -217,7 +219,7 @@ fn combo(key: u32, mods: u32) -> Option<(u32, u32)> {
 
 /// The keys of a shortcut, one keycap each ("SHIFT", "`").
 pub fn shortcut_keys(key: u32, mods: u32) -> Vec<String> {
-    let mut keys: Vec<String> = [(MOD_CONTROL, "CTRL"), (MOD_ALT, "ALT"), (MOD_SHIFT, "SHIFT")].into_iter().filter(|(bit, _)| mods & bit != 0).map(|(_, name)| name.to_string()).collect();
+    let mut keys: Vec<String> = [(MOD_SUPER, "SUPER"), (MOD_CONTROL, "CTRL"), (MOD_ALT, "ALT"), (MOD_SHIFT, "SHIFT")].into_iter().filter(|(bit, _)| mods & bit != 0).map(|(_, name)| name.to_string()).collect();
     // Mouse buttons held with a toggle shortcut's mouse button.
     use crate::hotkey::{MIDDLE_BUTTON, MOD_MIDDLE, MOD_MOUSE4, MOD_MOUSE5};
     keys.extend([(MOD_MIDDLE, MIDDLE_BUTTON), (MOD_MOUSE4, 5), (MOD_MOUSE5, 6)].into_iter().filter(|(bit, _)| mods & bit != 0).map(|(_, vk)| crate::hotkey::name(vk).to_uppercase()));

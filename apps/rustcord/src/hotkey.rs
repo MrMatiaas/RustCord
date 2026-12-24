@@ -2,10 +2,11 @@
 //! Push-to-Talk's shortcut, the Toggle Mute / Toggle Deafen / Toggle
 //! Screen Share / Toggle Streamer Mode keybinds, and the game overlay's
 //! Toggle Overlay Lock while the overlay is over a game.
-//! Windows only; elsewhere nothing is ever pressed.
+//! Windows and Linux; on macOS nothing is ever pressed.
 //!
-//! One small thread looks at the keys (GetAsyncKeyState, which only reads
-//! them: every app still gets them, as with Discord's keybinds). While Push
+//! One small thread looks at the keys (GetAsyncKeyState on Windows, the input
+//! devices on Linux: see `evdev_keys`; both only read them, so every app still
+//! gets them, as with Discord's keybinds). While Push
 //! to Talk is on it looks every 8 ms and tells the voice engine whether to
 //! send; with only shortcuts to watch, every 20 ms. With nothing to watch,
 //! it is parked until something is set.
@@ -116,7 +117,7 @@ fn push_edge(on: bool) {
 /// System → Custom Keybinds: the toggle shortcuts, in [`Toggle::ALL`]'s
 /// order, as (virtual key, `overlay::MOD_*` modifier bits); `None` for one
 /// not set. Cheap when nothing changed (it's called with every settings change).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub fn set_toggle_keys(keys: [Option<(u32, u32)>; 4]) {
     let mut changed = false;
     for (slot, combo) in TOGGLE_KEYS.iter().zip(keys) {
@@ -127,7 +128,7 @@ pub fn set_toggle_keys(keys: [Option<(u32, u32)>; 4]) {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn set_toggle_keys(_: [Option<(u32, u32)>; 4]) {}
 
 /// The game overlay's Toggle Overlay Lock, as (virtual key, `overlay::MOD_*`
@@ -144,7 +145,7 @@ pub fn set_overlay_lock_key(combo: Option<(u32, u32)>) {
 #[cfg(not(windows))]
 pub fn set_overlay_lock_key(_: Option<(u32, u32)>) {}
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn pack(combo: Option<(u32, u32)>) -> u32 {
     combo.map_or(0, |(key, mods)| (key & 0xffff) | mods << 16)
 }
@@ -160,14 +161,16 @@ fn watched_keys() -> [(u8, Option<(u32, u32)>); 5] {
     [mute, deafen, share, streamer, (OVERLAY_LOCK, unpack(&OVERLAY_LOCK_KEY))]
 }
 
-/// The modifiers held right now, as `overlay::MOD_*` bits (Alt, Ctrl, Shift).
-#[cfg(windows)]
+/// The modifiers held right now, as `overlay::MOD_*` bits (Alt, Ctrl, Shift,
+/// and on Linux Super, which its window managers build their shortcuts on).
+#[cfg(any(windows, target_os = "linux"))]
 fn held_modifiers() -> u32 {
-    use crate::overlay::{MOD_ALT, MOD_CONTROL, MOD_SHIFT};
-    [(0x12, MOD_ALT), (0x11, MOD_CONTROL), (0x10, MOD_SHIFT)].into_iter().filter(|(vk, _)| pressed(*vk)).fold(0, |m, (_, bit)| m | bit)
+    use crate::overlay::{MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_SUPER};
+    let super_key: &[(u32, u32)] = if cfg!(target_os = "linux") { &[(0x5b, MOD_SUPER), (0x5c, MOD_SUPER)] } else { &[] };
+    [(0x12, MOD_ALT), (0x11, MOD_CONTROL), (0x10, MOD_SHIFT)].iter().chain(super_key).filter(|(vk, _)| pressed(*vk)).fold(0, |m, (_, bit)| m | bit)
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 fn held_modifiers() -> u32 {
     0
 }
@@ -185,7 +188,12 @@ pub fn pressed(vk: u32) -> bool {
     vk != 0 && unsafe { GetAsyncKeyState(vk as i32) } as u16 & 0x8000 != 0
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub fn pressed(vk: u32) -> bool {
+    crate::evdev_keys::pressed(vk)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn pressed(_: u32) -> bool {
     false
 }
@@ -244,7 +252,7 @@ fn is_modifier_key(vk: u32) -> bool {
 
 /// The one left or right Shift, Ctrl or Alt pressed since recording began (for
 /// recording it as a shortcut on its own): `Some(0)` while more than one is.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub fn modifier_key_down(before: &Before) -> Option<u32> {
     // AltGr is Right Alt with a Left Ctrl that Windows adds.
     let right_alt = pressed(0xa5);
@@ -303,15 +311,14 @@ pub fn is_toggle(vk: u32, mods: u32) -> bool {
 }
 
 /// The mouse buttons of a shortcut, its key's and the ones held with it, as bits.
-/// (Toggle shortcuts are recorded on Windows only.)
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 fn buttons((key, mods): (u32, u32)) -> u32 {
     button_bit(key) | mods & MOUSE_MODS
 }
 
 /// The mouse buttons down, as a shortcut with `keyboard` modifiers: the
 /// highest one is the key, the others modifiers.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 fn mouse_combo(down: impl Fn(u32) -> bool, keyboard: u32) -> Option<(u32, u32)> {
     MOUSE_BUTTONS.into_iter().filter(|vk| down(*vk)).fold(None, |combo, vk| Some((vk, combo.map_or(keyboard, |(key, mods)| mods | button_bit(key)))))
 }
@@ -320,7 +327,7 @@ fn mouse_combo(down: impl Fn(u32) -> bool, keyboard: u32) -> Option<(u32, u32)> 
 /// [`toggle_combo_pressed`]): the shortcut once it is complete. Mouse
 /// buttons are kept until they are all let go, so a second one can join the
 /// first; `best` holds the most of them pressed together so far.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 pub fn record_step(best: &mut Option<(u32, u32)>, now: Option<(u32, u32)>) -> Option<(u32, u32)> {
     match now {
         Some(c) if is_mouse_button(c.0) => {
@@ -338,7 +345,7 @@ pub fn record_step(best: &mut Option<(u32, u32)>, now: Option<(u32, u32)>) -> Op
 /// or without Shift, Ctrl and Alt, as in Discord, or middle and side mouse
 /// buttons. (Shift, Ctrl or Alt on its own is recorded when it's let go: see
 /// [`modifier_key_down`].)
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub fn toggle_combo_pressed(before: &mut Before) -> Option<(u32, u32)> {
     before.look(others_down(0));
     let fresh = |vk| pressed(vk) && !before.has(vk);
@@ -349,7 +356,7 @@ pub fn toggle_combo_pressed(before: &mut Before) -> Option<(u32, u32)> {
 /// same key with the same modifiers, or mouse buttons that are all part of
 /// the other's, either with the same Shift, Ctrl and Alt or with none (which
 /// counts with any held).
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 pub fn combos_overlap(a: (u32, u32), b: (u32, u32)) -> bool {
     let keyboard = |c: (u32, u32)| c.1 & !MOUSE_MODS;
     let fires = |x: (u32, u32), y: (u32, u32)| match buttons(x) {
@@ -400,6 +407,11 @@ pub fn name(vk: u32) -> String {
         0x09 => "Tab".into(),
         0x0d => "Enter".into(),
         0x13 => "Pause".into(),
+        0x2c => "Print Screen".into(),
+        0x5b => "Super".into(),
+        0x5c => "Right Super".into(),
+        0x5d => "Menu".into(),
+        0xe2 => "<".into(),
         0x14 => "Caps Lock".into(),
         0x1b => "Esc".into(),
         0x20 => crate::i18n::tr("Space").into(),
@@ -507,6 +519,8 @@ fn watch() {
             (released_at, held) = (None, Held::default());
             // (Unparked by set_push_to_talk / set_toggle_keys /
             // set_overlay_lock_key; a wake-up with nothing set parks again.)
+            #[cfg(target_os = "linux")]
+            crate::evdev_keys::release();
             std::thread::park();
             continue;
         }

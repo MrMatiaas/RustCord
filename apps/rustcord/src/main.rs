@@ -56,6 +56,8 @@ mod highlight;
 mod invites;
 mod hotkey;
 #[cfg(target_os = "linux")]
+mod evdev_keys;
+#[cfg(target_os = "linux")]
 mod linux;
 mod markdown;
 mod media_copy;
