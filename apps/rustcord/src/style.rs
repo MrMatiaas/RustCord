@@ -2659,6 +2659,7 @@ mod tests {
         assert_eq!(names, ["/f/NotoSansEgyptianHieroglyphs-Regular.ttf", "/f/NotoSansRunic-Regular.ttf"]);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn fontconfig_fallbacks_are_installed_fonts() {
         for (path, _) in super::fontconfig_fallbacks().0.iter().chain(super::fontconfig_fallbacks().1) {

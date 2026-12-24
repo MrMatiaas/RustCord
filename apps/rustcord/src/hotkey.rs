@@ -795,3 +795,58 @@ mod tests {
         assert_eq!(look(false, &[W]), 0);
     }
 }
+
+/// The whole Windows path with a plain key, which the recorder once ignored.
+/// It presses that key (M), so it is run by hand, or under Wine, where the
+/// presses stay inside Wine:
+/// `cargo xwin test -p rustcord --target x86_64-pc-windows-msvc windows_keys -- --ignored`
+#[cfg(all(test, windows))]
+mod windows_keys {
+    use super::*;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{keybd_event, KEYEVENTF_KEYUP};
+
+    const M: u32 = 0x4d;
+
+    fn key(down: bool) {
+        // SAFETY: plain values, no pointers.
+        unsafe { keybd_event(M as u8, 0, if down { 0 } else { KEYEVENTF_KEYUP }, 0) };
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    #[test]
+    #[ignore = "presses a key"]
+    fn a_plain_key_records_and_fires_the_shortcuts() {
+        let mut before = Before::default();
+        assert_eq!(any_pressed(&mut before), None);
+        key(true);
+        assert_eq!(any_pressed(&mut before), Some(M), "the Push to Talk recorder");
+        key(false);
+        println!("ok: the Push to Talk recorder");
+
+        let (mut before, mut best) = (Before::default(), None);
+        assert_eq!(record_step(&mut best, toggle_combo_pressed(&mut before)), None);
+        key(true);
+        assert_eq!(record_step(&mut best, toggle_combo_pressed(&mut before)), Some((M, 0)), "the toggle recorder");
+        key(false);
+        println!("ok: the toggle recorder");
+
+        set_push_to_talk(Some(M));
+        std::thread::sleep(Duration::from_millis(100));
+        take_push_to_talk_changes();
+        key(true);
+        assert!(take_push_to_talk_changes().into_iter().any(|on| on), "Push to Talk held");
+        key(false);
+        assert!(take_push_to_talk_changes().into_iter().any(|on| !on), "Push to Talk let go");
+        set_push_to_talk(None);
+        println!("ok: Push to Talk held and let go");
+
+        set_toggle_keys([Some((M, 0)), None, None, None]);
+        std::thread::sleep(Duration::from_millis(100));
+        take_toggles();
+        key(true);
+        key(false);
+        assert!(take_toggles().has(Toggle::Mute), "Toggle Mute");
+        set_toggle_keys([None; 4]);
+        println!("ok: Toggle Mute");
+    }
+}
