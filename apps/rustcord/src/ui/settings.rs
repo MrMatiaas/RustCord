@@ -3083,22 +3083,34 @@ impl RustCord {
                     self.keybind_row(ui, t, s);
                     continue;
                 }
-                ui.horizontal(|ui| {
-                    ui.set_height(36.0);
-                    ui.label(RichText::new(crate::i18n::tr(s.label)).size(16.0).color(t.text_normal));
-                    let combos = shortcut_combos(s, MAC, &self.prefs.keybinds);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        for (i, combo) in combos.iter().rev().enumerate() {
-                            if i > 0 {
-                                ui.add_space(8.0);
-                            }
-                            for &k in combo.iter().rev() {
-                                keycap(ui, t, key_text(k, MAC));
-                            }
+                let combos = shortcut_combos(s, MAC, &self.prefs.keybinds);
+                let keys_w: f32 = combos.iter().map(|c| c.iter().map(|&k| keycap_w(ui, key_text(k, MAC)) + 4.0).sum::<f32>() + 8.0).sum();
+                let label = crate::i18n::tr(s.label);
+                let fits = text_w(ui, label, FontId::proportional(16.0)) + keys_w + 24.0 <= ui.available_width();
+                let label = RichText::new(label).size(16.0).color(t.text_normal);
+                let keys = |ui: &mut Ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    for (i, combo) in combos.iter().rev().enumerate() {
+                        if i > 0 {
+                            ui.add_space(8.0);
                         }
+                        for &k in combo.iter().rev() {
+                            keycap(ui, t, key_text(k, MAC));
+                        }
+                    }
+                };
+                // (On a page too narrow for both, the keys go under the label.)
+                if fits {
+                    ui.horizontal(|ui| {
+                        ui.set_height(36.0);
+                        ui.label(label);
+                        ui.with_layout(Layout::right_to_left(Align::Center), keys);
                     });
-                });
+                } else {
+                    ui.add(egui::Label::new(label).wrap());
+                    let w = ui.available_width();
+                    ui.allocate_ui_with_layout(vec2(w, 36.0), Layout::right_to_left(Align::Center).with_main_wrap(true), keys);
+                }
             }
         }
         self.capture_keybind(ui);
