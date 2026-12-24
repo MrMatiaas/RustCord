@@ -181,6 +181,10 @@ impl EmbedView {
             builder.with_https_scheme(true)
         };
         let view = builder.build_as_child(parent).map_err(|e| crate::i18n::trf("Couldn't open the player: {e}", &[("e", &e)]))?;
+        // (On X11 wry hides a webview built hidden before it has noted its
+        // window, which then stays on screen as a black box: hide it again.)
+        #[cfg(target_os = "linux")]
+        let _ = view.set_visible(false);
         Ok(Self { view, _context: context, html, loads: 0, playing: None, channel, idle_since: Instant::now(), events, fullscreen: false, visible: false, placed: None })
     }
 
