@@ -1,7 +1,7 @@
 //! Port of Vencord's MessageLogger: keeps deleted messages (drawn in red) and
 //! the edit history of messages visible.
 
-use crate::{ActionOutcome, Cx, DeleteAction, MessageAction, Plugin, PluginMeta, SettingDef};
+use crate::{ActionOutcome, Category, Cx, DeleteAction, MessageAction, Plugin, PluginMeta, SettingDef};
 use discord::model::{DeletedStyle, Id, Message, PastEdit};
 
 pub struct MessageLogger;
@@ -35,6 +35,7 @@ impl Plugin for MessageLogger {
             authors: &["RustCord"],
             vencord_equivalent: Some("MessageLogger"),
             default_enabled: true,
+            category: Category::Chat,
         }
     }
 
@@ -45,7 +46,7 @@ impl Plugin for MessageLogger {
             SettingDef::bool("logEdits", "Log edits", "Remember the previous versions of edited messages.", true),
             SettingDef::bool("inlineEdits", "Show edits inline", "Show old versions above the message. When off, hover \"(edited)\" to see them.", true),
             SettingDef::bool("ignoreBots", "Ignore bots", "Don't log messages from bots.", false),
-            SettingDef::bool("ignoreSelf", "Ignore yourself", "Don't log your own messages.", false),
+            SettingDef::bool("ignoreSelf", "Ignore yourself", "Don't log your own messages.", true),
             SettingDef::text("ignoreUsers", "Ignored users", "User IDs to ignore, comma separated.", "123456789012345678, …", false),
             SettingDef::text("ignoreChannels", "Ignored channels", "Channel IDs to ignore, comma separated.", "", false),
             SettingDef::text("ignoreGuilds", "Ignored servers", "Server IDs to ignore, comma separated.", "", false),
@@ -79,10 +80,10 @@ impl Plugin for MessageLogger {
     fn message_actions(&self, _cx: &Cx, msg: &Message) -> Vec<MessageAction> {
         let mut actions = Vec::new();
         if msg.meta.deleted {
-            actions.push(MessageAction { id: "remove", label: "Remove deleted message".into(), danger: true });
+            actions.push(MessageAction { id: "remove", label: "Remove deleted message".into(), danger: true, hover_bar: None });
         }
         if !msg.meta.edit_history.is_empty() {
-            actions.push(MessageAction { id: "clear-history", label: "Clear edit history".into(), danger: false });
+            actions.push(MessageAction { id: "clear-history", label: "Clear edit history".into(), danger: false, hover_bar: None });
         }
         actions
     }
@@ -133,6 +134,21 @@ mod tests {
         MessageLogger.message_update(&cx, &old, &mut new);
         assert_eq!(new.meta.edit_history.len(), 1);
         assert_eq!(new.meta.edit_history[0].content, "teh");
+    }
+
+    /// #498: your own edit looked like the message sent twice.
+    #[test]
+    fn your_own_edits_leave_no_old_version_unless_you_ask() {
+        let mut s = settings();
+        let edit = |s: &PluginSettings| {
+            let old = msg(9, "teh");
+            let mut new = Message { content: "the".into(), ..old.clone() };
+            MessageLogger.message_update(&Cx { me: Some(Id(9)), settings: s }, &old, &mut new);
+            new.meta.edit_history.len()
+        };
+        assert_eq!(edit(&s), 0);
+        s.set("ignoreSelf", SettingValue::Bool(false));
+        assert_eq!(edit(&s), 1);
     }
 
     #[test]

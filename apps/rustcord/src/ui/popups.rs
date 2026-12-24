@@ -7,10 +7,28 @@ use crate::style::{bold, bold_font, icon_font};
 use discord::model::{channel_kind, Id};
 use eframe::egui::{
     self, epaint::Shadow, pos2, vec2, Align, Align2, Color32, FontId, Frame, Key, Label, Layout, Margin,
-    Order, Rect, RichText, ScrollArea, Sense, Stroke, TextEdit, Ui,
+    Order, Rect, RichText, Sense, Stroke, TextEdit, Ui,
 };
 
-fn popup_shadow() -> Shadow {
+// Keep expensive layout and image lookup results only while the card or
+// game grid is on screen. Initialise outside the egui memory lock because
+// font layout and image loaders need the context themselves.
+#[derive(Default)]
+struct CardCache;
+
+impl<T: Send + Sync + 'static> egui::util::cache::ComputerMut<egui::Id, std::sync::Arc<std::sync::OnceLock<T>>> for CardCache {
+    fn compute(&mut self, _: egui::Id) -> std::sync::Arc<std::sync::OnceLock<T>> {
+        Default::default()
+    }
+}
+
+pub(super) fn card_cache<T: Send + Sync + 'static>(ui: &Ui, key: impl std::hash::Hash) -> std::sync::Arc<std::sync::OnceLock<T>> {
+    type Cache<T> = egui::util::cache::FrameCache<std::sync::Arc<std::sync::OnceLock<T>>, CardCache>;
+    let id = egui::Id::new((key, ui.ctx().pixels_per_point().to_bits(), crate::i18n::locale()));
+    ui.memory_mut(|memory| memory.caches.cache::<Cache<T>>().get(id))
+}
+
+pub(super) fn popup_shadow() -> Shadow {
     Shadow { offset: vec2(0.0, 4.0), blur: 16.0, spread: 0.0, color: Color32::from_black_alpha(110) }
 }
 
@@ -20,133 +38,6 @@ pub fn long_date(ms: u64) -> String {
 }
 
 impl RustCord {
-    // ---- media viewer -------------------------------------------------------
-
-    /// Discord's image viewer: the picture over a dark backdrop, fitted to the
-    /// window, with "Open in Browser" below. Click outside or Esc closes.
-    /// Clicking the picture zooms in, like Discord: it then follows the
-    /// pointer, the wheel zooms further, and another click zooms back out.
-    pub fn media_viewer_ui(&mut self, ctx: &egui::Context) {
-        let Some(v) = self.viewer.clone() else { return };
-        let t = self.theme.clone();
-        let screen = ctx.screen_rect();
-        let esc = ctx.input(|i| i.key_pressed(Key::Escape));
-        // How far in (0: not zoomed), for this picture.
-        let zoom_id = egui::Id::new("media_viewer_zoom");
-        let mut zoom = ctx.data(|d| d.get_temp::<(String, f32)>(zoom_id)).filter(|(link, _)| *link == v.link).map_or(0.0, |z| z.1);
-        let was_zoomed = zoom > 0.0;
-        let mut close = esc && !was_zoomed;
-        let mut copied = false;
-        let max = vec2(screen.width() * 0.86, screen.height() * 0.8);
-        let uri = v
-            .video
-            .as_deref()
-            .and_then(|clip| crate::video::current_frame(ctx, clip, super::animating()))
-            .unwrap_or_else(|| super::anim(&v.image));
-        let natural = match egui::Image::new(uri.clone()).load_for_size(ctx, max) {
-            Ok(egui::load::TexturePoll::Ready { texture }) => Some(texture.size),
-            _ => v.size.map(|(w, h)| vec2(w, h)),
-        };
-        // The picture as the viewer shows it before zooming.
-        let fitted = natural.map(|n| n * (max.x / n.x).min(max.y / n.y).min(1.0));
-        egui::Area::new(egui::Id::new("media_viewer_bg")).order(Order::Tooltip).fixed_pos(screen.min).show(ctx, |ui| {
-            let (r, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
-            ui.painter().rect_filled(r, 0.0, Color32::from_black_alpha(220));
-            let Some(fitted) = fitted.filter(|_| was_zoomed) else {
-                close |= resp.clicked();
-                return;
-            };
-            // Zoomed: the picture fills this layer and slides under the
-            // pointer, so every corner can be reached without dragging.
-            ui.ctx().move_to_top(ui.layer_id());
-            let wheel = ui.input(|i| i.smooth_scroll_delta.y);
-            if wheel != 0.0 {
-                // About ×1.13 per wheel notch, however far a notch scrolls.
-                let notch = ui.ctx().options(|o| o.line_scroll_speed);
-                zoom = (zoom * (wheel / notch * 0.12).exp()).clamp(1.25, 12.0);
-            }
-            let size = fitted * zoom;
-            let at = ui.input(|i| i.pointer.hover_pos()).unwrap_or(screen.center());
-            let place = |size: f32, lo: f32, hi: f32, p: f32| {
-                if size <= hi - lo {
-                    (lo + hi - size) / 2.0
-                } else {
-                    lo - (size - (hi - lo)) * ((p - lo) / (hi - lo)).clamp(0.0, 1.0)
-                }
-            };
-            let min = pos2(place(size.x, screen.left(), screen.right(), at.x), place(size.y, screen.top(), screen.bottom(), at.y));
-            egui::Image::new(uri.clone()).paint_at(ui, Rect::from_min_size(min, size));
-            if resp.clicked() || esc {
-                zoom = 0.0;
-            }
-            resp.on_hover_cursor(egui::CursorIcon::ZoomOut);
-        });
-        if was_zoomed {
-            ctx.data_mut(|d| d.insert_temp(zoom_id, (v.link.clone(), zoom)));
-            return;
-        }
-        egui::Area::new(egui::Id::new("media_viewer")).order(Order::Tooltip).anchor(Align2::CENTER_CENTER, vec2(0.0, -10.0)).show(ctx, |ui| {
-            ui.vertical(|ui| {
-                let width = match natural {
-                    Some(n) => {
-                        // Natural size, shrunk to fit the window (never blown up:
-                        // a 256px default avatar shouldn't fill the screen).
-                        let scale = (max.x / n.x).min(max.y / n.y).min(1.0);
-                        let size = n * scale;
-                        let picture = ui.add(egui::Image::new(uri.clone()).fit_to_exact_size(size).rounding(6.0).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::ZoomIn);
-                        if picture.clicked() {
-                            // To its real size when that's a good deal bigger, else twice as big.
-                            zoom = (1.0 / scale).clamp(2.0, 6.0);
-                        }
-                        size.x
-                    }
-                    None => {
-                        // A stand-in picture until it arrives.
-                        super::chat_placeholder::block(ui, vec2(320.0, 240.0), t.text_normal, 6.0);
-                        320.0
-                    }
-                };
-                ui.add_space(8.0);
-                // Links under the picture's left edge, like Discord's viewer.
-                // (The dimmer is its own layer; keep the picture above it, or
-                // a click on the backdrop raises it over the picture.)
-                ui.ctx().move_to_top(ui.layer_id());
-                ui.allocate_ui_with_layout(vec2(width, 20.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 16.0;
-                    let open = ui.add(Label::new(RichText::new(crate::i18n::tr("Open in Browser")).size(14.0).color(t.header_primary)).selectable(false).sense(Sense::click()));
-                    if open.hovered() {
-                        ui.painter().hline(open.rect.x_range(), open.rect.bottom(), Stroke::new(1.0_f32, t.header_primary));
-                    }
-                    if super::leaving::link_clicked(&open.on_hover_cursor(egui::CursorIcon::PointingHand), &v.link) {
-                        ui.ctx().open_url(egui::OpenUrl::new_tab(&v.link));
-                    }
-                    let copy = ui.add(Label::new(RichText::new(crate::i18n::tr("Copy Link")).size(14.0).color(t.header_primary)).selectable(false).sense(Sense::click()));
-                    if copy.hovered() {
-                        ui.painter().hline(copy.rect.x_range(), copy.rect.bottom(), Stroke::new(1.0_f32, t.header_primary));
-                    }
-                    if copy.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                        ui.ctx().copy_text(v.link.clone());
-                        copied = true;
-                    }
-                    let image = ui.add(Label::new(RichText::new(crate::i18n::tr("Copy Image")).size(14.0).color(t.header_primary)).selectable(false).sense(Sense::click()));
-                    if image.hovered() {
-                        ui.painter().hline(image.rect.x_range(), image.rect.bottom(), Stroke::new(1.0_f32, t.header_primary));
-                    }
-                    if image.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                        crate::media_copy::request(&v.image, crate::media_copy::Kind::Copy);
-                    }
-                });
-            });
-        });
-        ctx.data_mut(|d| d.insert_temp(zoom_id, (v.link.clone(), zoom)));
-        if copied {
-            self.toast(crate::i18n::tr("Link copied."), false);
-        }
-        if close {
-            self.viewer = None;
-        }
-    }
-
     // ---- emoji picker -------------------------------------------------------
 
     /// The emoji picker for reactions and poll answers: the expression
@@ -158,7 +49,7 @@ impl RustCord {
         let reacting = matches!(picker.target, PickerTarget::React { .. });
         // Over Channel Settings and its dialogs (`server_settings_ui` keeps it
         // just above the tag dialog).
-        let order = if matches!(picker.target, PickerTarget::Settings { .. } | PickerTarget::ProfileBio) { Order::Tooltip } else { Order::Foreground };
+        let order = if matches!(picker.target, PickerTarget::Settings { .. } | PickerTarget::ProfileBio | PickerTarget::NewChannelName) { Order::Tooltip } else { Order::Foreground };
         let channel = picker.target.channel(self.compose.poll.as_ref());
         // (FakeNitro unlocks what goes into a message, not reactions. A
         // forum's settings take Unicode emoji and the server's own, animated
@@ -166,6 +57,10 @@ impl RustCord {
         // community content.)
         let rules = match picker.target {
             PickerTarget::Insert { .. } => self.message_emoji_rules(channel),
+            PickerTarget::NewChannelName => crate::features::EmojiRules { here: None, nitro: false, external: false, fake: false },
+            PickerTarget::Settings { slot, .. } if slot.unicode_only() => {
+                crate::features::EmojiRules { here: None, nitro: false, external: false, fake: false }
+            }
             PickerTarget::Settings { .. } => crate::features::EmojiRules { nitro: true, external: false, ..self.emoji_rules(channel) },
             _ => self.emoji_rules(channel),
         };
@@ -178,6 +73,7 @@ impl RustCord {
         let Some(picker) = self.emoji_picker.as_mut() else { return };
         let mut search = std::mem::take(&mut picker.search);
         let mut shown = picker.hovered.take();
+        let mut burst = picker.burst;
         let first_frame = ctx.cumulative_pass_nr() <= opened + 1;
         let (w, h) = (expression::REACT_W, expression::REACT_H);
         let mut picked = None;
@@ -186,10 +82,12 @@ impl RustCord {
             .fixed_pos(pos)
             .constrain(true)
             .show(ctx, |ui| {
+                // A Super Reaction picker: Discord's 2 px brand ring.
+                let ring = if reacting && burst { Stroke::new(2.0_f32, t.accent) } else { Stroke::new(1.0_f32, t.border_subtle) };
                 Frame::none()
                     .fill(t.bg_secondary)
                     .rounding(8.0)
-                    .stroke(Stroke::new(1.0_f32, t.border_subtle))
+                    .stroke(ring)
                     .shadow(popup_shadow())
                     .show(ui, |ui| {
                         ui.set_width(w);
@@ -197,8 +95,12 @@ impl RustCord {
                         let full = Rect::from_min_size(ui.max_rect().min, vec2(w, h));
                         let rects = expression::panel_rects(full, false, true);
                         ui.painter().hline(full.x_range(), rects.body().top(), Stroke::new(1.0_f32, t.border_subtle));
-                        let hint = if reacting { crate::i18n::tr("Find the perfect reaction") } else { crate::i18n::tr("Find the perfect emoji") };
-                        picked = self.emoji_panel(ui, &t, &rects, "react", rules, reacting, &mut search, &mut shown, hint, first_frame);
+                        let hint = match (reacting, burst) {
+                            (true, true) => crate::i18n::tr("Find the perfect Super Reaction"),
+                            (true, false) => crate::i18n::tr("Find the perfect reaction"),
+                            _ => crate::i18n::tr("Find the perfect emoji"),
+                        };
+                        picked = self.emoji_panel(ui, &t, &rects, "react", rules, reacting, &mut search, &mut shown, hint, first_frame, reacting.then_some(&mut burst));
                     });
             });
         // (Enter belongs to the picker's search box while it's open: a
@@ -208,9 +110,13 @@ impl RustCord {
         if let Some(p) = self.emoji_picker.as_mut() {
             p.search = search;
             p.hovered = shown;
+            p.burst = burst;
         }
+        let menu = super::expression_favorites::menu_open(ctx);
         if let Some((value, keep)) = picked {
             self.pick_emoji(value, keep);
+        } else if menu {
+            // (Its right-click menu takes the click or Esc.)
         } else if area.response.clicked_elsewhere() && ctx.cumulative_pass_nr() > opened + 1 {
             self.emoji_picker = None;
             // (So a dialog underneath doesn't take the same click as its own.)
@@ -274,7 +180,7 @@ impl RustCord {
                 ui.add_space(8.0);
                 ui.add(TextEdit::singleline(&mut f.search).hint_text(crate::i18n::tr("Search")).desired_width(f32::INFINITY).margin(vec2(8.0, 7.0)));
                 ui.add_space(8.0);
-                ScrollArea::vertical().max_height(300.0).auto_shrink([false, true]).show(ui, |ui| {
+                crate::ui::scroll::vertical().max_height(300.0).auto_shrink([false, true]).show(ui, |ui| {
                     for (id, label, sub, avatar, dm) in &dests {
                         let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::click());
                         let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -309,7 +215,7 @@ impl RustCord {
                     ui.add_space(8.0);
                     Frame::none().fill(t.bg_secondary).rounding(6.0).inner_margin(10.0).show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.label(bold(m.display_name()).size(13.0).color(t.header_secondary));
+                        ui.label(bold(crate::streamer::author(m)).size(13.0).color(t.header_secondary));
                         let snippet: String = m.content.chars().take(200).collect();
                         let snippet = if snippet.is_empty() { crate::i18n::trf("{n} attachment(s)", &[("n", &m.attachments.len())]) } else { snippet };
                         ui.add(Label::new(RichText::new(snippet).color(t.text_normal)).wrap());
@@ -391,7 +297,7 @@ impl RustCord {
         // otherwise come back at its old place in the stack).
         ctx.move_to_top(egui::LayerId::new(Order::Foreground, egui::Id::new("tag_popout")));
         let t = self.theme.clone();
-        let data = self.guild_profiles.get(&guild).cloned();
+        let data = self.guild_profiles.get(&guild);
         let member = self.store.guilds.contains_key(&guild);
         let mut go = false;
         const W: f32 = 300.0;
@@ -407,8 +313,8 @@ impl RustCord {
                     .shadow(popup_shadow())
                     .show(ui, |ui| {
                         ui.set_width(W);
-                        let p = match &data {
-                            Some(Ok(p)) => p.clone(),
+                        let p = match data {
+                            Some(Ok(p)) => p,
                             Some(Err(e)) => {
                                 Frame::none().inner_margin(16.0).show(ui, |ui| {
                                     ui.label(RichText::new(crate::i18n::trf("Couldn't load this server: {error}", &[("error", &e)])).color(t.text_muted));
@@ -420,109 +326,8 @@ impl RustCord {
                                 return;
                             }
                         };
-                        // Banner: the server's splash, else its brand colour.
-                        let (banner, _) = ui.allocate_exact_size(vec2(W, 96.0), Sense::hover());
-                        let top = egui::Rounding { nw: 12.0, ne: 12.0, sw: 0.0, se: 0.0 };
-                        let brand = p.brand_color().map(|c| Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8)).unwrap_or(t.accent);
-                        // Like Discord: the brand colour fading lighter downwards.
-                        let light = brand.lerp_to_gamma(Color32::WHITE, 0.35);
-                        ui.painter().rect_filled(banner, top, brand);
-                        let mut mesh = egui::Mesh::default();
-                        for (y, c) in [(banner.top() + 12.0, brand), (banner.bottom(), light)] {
-                            mesh.colored_vertex(pos2(banner.left(), y), c);
-                            mesh.colored_vertex(pos2(banner.right(), y), c);
-                        }
-                        mesh.add_triangle(0, 1, 2);
-                        mesh.add_triangle(1, 2, 3);
-                        ui.painter().add(egui::Shape::mesh(mesh));
-                        if let Some(url) = p.banner_url() {
-                            super::paint_cover(ui, banner, &url, top);
-                        }
-                        // Icon: rounded square with a ring, over the banner's edge.
-                        let icon = Rect::from_min_size(pos2(banner.left() + 16.0, banner.bottom() - 36.0), vec2(64.0, 64.0));
-                        ui.painter().rect_filled(icon.expand(4.0), 20.0, t.bg_floating);
-                        match p.icon_url() {
-                            Some(u) => {
-                                egui::Image::new(super::anim(&u)).rounding(16.0).paint_at(ui, icon);
-                            }
-                            None => {
-                                ui.painter().rect_filled(icon, 16.0, t.accent);
-                                ui.painter().text(icon.center(), Align2::CENTER_CENTER, super::acronym(&p.name), FontId::proportional(20.0), Color32::WHITE);
-                            }
-                        }
-                        ui.add_space(36.0);
-                        Frame::none().inner_margin(Margin { left: 16.0, right: 16.0, top: 0.0, bottom: 16.0 }).show(ui, |ui| {
-                            ui.set_width(W - 32.0);
-                            ui.spacing_mut().item_spacing.y = 6.0;
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                ui.label(bold(&p.name).size(16.0).color(t.header_primary));
-                                if let Some(tag) = p.tag.as_deref() {
-                                    self.tag_chip(ui, tag, p.badge_url());
-                                }
-                            });
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 4.0;
-                                let dot = |ui: &mut Ui, c: Color32| {
-                                    let (r, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
-                                    ui.painter().circle_filled(r.center(), 4.0, c);
-                                };
-                                dot(ui, Color32::from_rgb(0x23, 0xa5, 0x59));
-                                ui.label(RichText::new(crate::i18n::trf("{n} Online", &[("n", &group_digits(p.online_count))])).size(13.0).color(t.text_muted));
-                                ui.add_space(6.0);
-                                dot(ui, t.text_muted);
-                                ui.label(RichText::new(crate::i18n::trf("{n} Members", &[("n", &group_digits(p.member_count))])).size(13.0).color(t.text_muted));
-                            });
-                            let est = chrono::DateTime::from_timestamp_millis(p.id.timestamp_ms() as i64)
-                                .map(|d| crate::i18n::trf("Est. {date}", &[("date", &crate::dates::format(&d.with_timezone(&chrono::Local), crate::dates::Format::ShortMonthYear))]))
-                                .unwrap_or_default();
-                            ui.label(RichText::new(est).size(13.0).color(t.text_muted));
-                            if !p.description.is_empty() {
-                                ui.label(RichText::new(&p.description).size(14.0).color(t.text_normal));
-                            }
-                            // Traits: three, then "+ N more" (hover shows the rest as chips).
-                            if !p.traits.is_empty() {
-                                let trait_chip = |ui: &mut Ui, tr: &discord::model::GuildTrait| {
-                                    Frame::none().stroke(Stroke::new(1.0_f32, t.border_subtle)).rounding(14.0).inner_margin(Margin::symmetric(10.0, 4.0)).show(ui, |ui| {
-                                        ui.horizontal(|ui| {
-                                            ui.spacing_mut().item_spacing.x = 5.0;
-                                            if let Some(u) = super::emoji_image(tr.emoji_id, tr.emoji_name.as_deref(), tr.emoji_animated) {
-                                                ui.add(egui::Image::new(u).fit_to_exact_size(vec2(16.0, 16.0)));
-                                            }
-                                            ui.add(Label::new(RichText::new(&tr.label).size(13.0).color(t.text_normal)).extend());
-                                        });
-                                    });
-                                };
-                                // Chip width up front, so a chip that won't fit starts a new row.
-                                let chip_w = |ui: &Ui, label: &str, emoji: bool| {
-                                    let text = ui.fonts(|f| f.layout_no_wrap(label.to_string(), FontId::proportional(13.0), Color32::WHITE).size().x);
-                                    text + 22.0 + if emoji { 21.0 } else { 0.0 }
-                                };
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                                    for tr in p.traits.iter().take(3) {
-                                        if ui.available_size_before_wrap().x < chip_w(ui, &tr.label, true) {
-                                            ui.end_row();
-                                        }
-                                        trait_chip(ui, tr);
-                                    }
-                                    if p.traits.len() > 3 && ui.available_size_before_wrap().x < chip_w(ui, "+ 2 more", false) {
-                                        ui.end_row();
-                                    }
-                                    if p.traits.len() > 3 {
-                                        let more = Frame::none().stroke(Stroke::new(1.0_f32, t.border_subtle)).rounding(14.0).inner_margin(Margin::symmetric(10.0, 4.0)).show(ui, |ui| {
-                                            ui.add(Label::new(RichText::new(crate::i18n::trf("+ {n} more", &[("n", &(p.traits.len() - 3))])).size(13.0).color(t.text_normal)).extend());
-                                        });
-                                        let rest = &p.traits[3..];
-                                        more.response.on_hover_ui(|ui| {
-                                            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                                            for tr in rest {
-                                                trait_chip(ui, tr);
-                                            }
-                                        });
-                                    }
-                                });
-                            }
+                        let icon = p.icon_url().map(|u| egui::ImageSource::from(super::anim(&u)));
+                        self.guild_card(ui, &t, p, W, icon, 3, |ui| {
                             if member {
                                 ui.add_space(4.0);
                                 go = super::button::Button::new(super::button::Look::Positive, "Go to Server").width(ui.available_width()).show(ui, &t).clicked();
@@ -536,6 +341,155 @@ impl RustCord {
         } else if (area.response.clicked_elsewhere() && ctx.cumulative_pass_nr() > opened + 1) || ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.tag_popout = None;
         }
+    }
+
+    /// A server's card (Discord's guild profile popout and the Server
+    /// Profile preview): banner, icon, name and tag, counts, description,
+    /// games and traits (`max_traits` of them, then "+ N more"); `footer`
+    /// adds what goes under them.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn guild_card(&self, ui: &mut Ui, t: &crate::style::Theme, p: &discord::model::GuildProfile, w: f32, icon_src: Option<egui::ImageSource<'_>>, max_traits: usize, footer: impl FnOnce(&mut Ui)) {
+        let cached = card_cache(ui, ("guild_card", p.id, &p.name, &p.description, p.online_count, p.member_count,
+            w.to_bits(), t.header_primary, t.text_muted, t.text_normal));
+        let (name, description, online, members, established) = cached.get_or_init(|| {
+            let est = chrono::DateTime::from_timestamp_millis(p.id.timestamp_ms() as i64)
+                .map(|d| crate::i18n::trf("Est. {date}", &[("date", &crate::dates::format(&d.with_timezone(&chrono::Local), crate::dates::Format::ShortMonthYear))]))
+                .unwrap_or_default();
+            let muted = |text| ui.painter().layout_no_wrap(text, FontId::proportional(13.0), t.text_muted);
+            (
+                ui.painter().layout(p.name.clone(), bold_font(16.0), t.header_primary, w - 32.0),
+                ui.painter().layout(p.description.clone(), FontId::proportional(14.0), t.text_normal, w - 32.0),
+                muted(crate::i18n::trf("{n} Online", &[("n", &group_digits(p.online_count))])),
+                muted(crate::i18n::trf("{n} Members", &[("n", &group_digits(p.member_count))])),
+                muted(est),
+            )
+        });
+        // Banner: the server's splash, else its brand colour.
+        let (banner, _) = ui.allocate_exact_size(vec2(w, 96.0), Sense::hover());
+        let top = egui::Rounding { nw: 12.0, ne: 12.0, sw: 0.0, se: 0.0 };
+        let brand = p.brand_color().map(|c| Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8)).unwrap_or(t.accent);
+        // Like Discord: the brand colour fading lighter downwards.
+        let light = brand.lerp_to_gamma(Color32::WHITE, 0.35);
+        ui.painter().rect_filled(banner, top, brand);
+        let mut mesh = egui::Mesh::default();
+        for (y, c) in [(banner.top() + 12.0, brand), (banner.bottom(), light)] {
+            mesh.colored_vertex(pos2(banner.left(), y), c);
+            mesh.colored_vertex(pos2(banner.right(), y), c);
+        }
+        mesh.add_triangle(0, 1, 2);
+        mesh.add_triangle(1, 2, 3);
+        ui.painter().add(egui::Shape::mesh(mesh));
+        if let Some(url) = p.banner_url() {
+            super::paint_cover(ui, banner, &url, top);
+        }
+        // Icon: rounded square with a ring, over the banner's edge.
+        let icon = Rect::from_min_size(pos2(banner.left() + 16.0, banner.bottom() - 36.0), vec2(64.0, 64.0));
+        ui.painter().rect_filled(icon.expand(4.0), 20.0, t.bg_floating);
+        match icon_src {
+            Some(src) => {
+                egui::Image::new(src).rounding(16.0).paint_at(ui, icon);
+            }
+            None => {
+                ui.painter().rect_filled(icon, 16.0, t.accent);
+                ui.painter().with_clip_rect(icon).text(icon.center(), Align2::CENTER_CENTER, super::acronym(&p.name), FontId::proportional(20.0), Color32::WHITE);
+            }
+        }
+        ui.add_space(36.0);
+        Frame::none().inner_margin(Margin { left: 16.0, right: 16.0, top: 0.0, bottom: 16.0 }).show(ui, |ui| {
+            ui.set_width(w - 32.0);
+            ui.spacing_mut().item_spacing.y = 6.0;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(name.clone());
+                if let Some(tag) = p.tag.as_deref() {
+                    self.tag_chip(ui, tag, p.badge_url());
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let dot = |ui: &mut Ui, c: Color32| {
+                    let (r, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
+                    ui.painter().circle_filled(r.center(), 4.0, c);
+                };
+                dot(ui, Color32::from_rgb(0x23, 0xa5, 0x59));
+                ui.label(online.clone());
+                ui.add_space(6.0);
+                dot(ui, t.text_muted);
+                ui.label(members.clone());
+            });
+            ui.label(established.clone());
+            if !p.description.is_empty() {
+                ui.label(description.clone());
+            }
+            // The games it plays: their icons in a row.
+            if !p.game_application_ids.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                    for id in p.game_application_ids.iter().take(20) {
+                        let (r, resp) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
+                        match self.apps.get(id) {
+                            Some(app) => {
+                                let image = card_cache(ui, ("card_icon", id, &app.icon));
+                                if let Some(u) = image.get_or_init(|| app.icon_url()) {
+                                    egui::Image::new(u.as_str()).rounding(6.0).paint_at(ui, r);
+                                } else {
+                                    ui.painter().rect_filled(r, 6.0, crate::style::overlay(0.16));
+                                }
+                                resp.on_hover_text(&app.name);
+                            }
+                            None => {
+                                self.apps_wanted.borrow_mut().insert(*id);
+                                ui.painter().rect_filled(r, 6.0, crate::style::overlay(0.16));
+                            }
+                        }
+                    }
+                });
+            }
+            // Traits: `max_traits`, then "+ N more" (hover shows the rest as chips).
+            if !p.traits.is_empty() {
+                let trait_chip = |ui: &mut Ui, tr: &discord::model::GuildTrait| {
+                    let chip = card_cache(ui, ("trait", &tr.label, tr.emoji_id, &tr.emoji_name, tr.emoji_animated, t.text_normal));
+                    let (label, image) = chip.get_or_init(|| (
+                        ui.painter().layout_no_wrap(tr.label.clone(), FontId::proportional(13.0), t.text_normal),
+                        super::emoji_image(tr.emoji_id, tr.emoji_name.as_deref(), tr.emoji_animated),
+                    ));
+                    let width = label.size().x + 22.0 + if image.is_some() { 21.0 } else { 0.0 };
+                    if ui.available_size_before_wrap().x < width {
+                        ui.end_row();
+                    }
+                    Frame::none().stroke(Stroke::new(1.0_f32, t.border_subtle)).rounding(14.0).inner_margin(Margin::symmetric(10.0, 4.0)).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            if let Some(u) = image {
+                                ui.add(egui::Image::new(u.as_str()).fit_to_exact_size(vec2(16.0, 16.0)));
+                            }
+                            ui.add(Label::new(label.clone()).extend());
+                        });
+                    });
+                };
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                    for tr in p.traits.iter().take(max_traits) {
+                        trait_chip(ui, tr);
+                    }
+                    if p.traits.len() > max_traits {
+                        let more = Frame::none().stroke(Stroke::new(1.0_f32, t.border_subtle)).rounding(14.0).inner_margin(Margin::symmetric(10.0, 4.0)).show(ui, |ui| {
+                            ui.add(Label::new(RichText::new(crate::i18n::trf("+ {n} more", &[("n", &(p.traits.len() - max_traits))])).size(13.0).color(t.text_normal)).extend());
+                        });
+                        let rest = &p.traits[max_traits..];
+                        more.response.on_hover_ui(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                for tr in rest.iter().take(5) {
+                                    trait_chip(ui, tr);
+                                }
+                            });
+                        });
+                    }
+                });
+            }
+            footer(ui);
+        });
     }
 }
 
@@ -582,8 +536,7 @@ impl RustCord {
     /// it, then the server on the darker strip ("This sticker is from" / "Get
     /// this sticker from": 32 px icon, name, "N Online • Discoverable Server"
     /// or "Invite-Only Server"), with "Show More Stickers" for servers you
-    /// aren't in. "Join Server" isn't offered (RustCord doesn't join servers
-    /// from discovery).
+    /// aren't in; "Join Server" previews a public one.
     pub fn sticker_popout_ui(&mut self, ctx: &egui::Context) {
         let Some(p) = self.sticker_popout.as_ref() else { return };
         let (item, channel, opened, show_more, fake) = (p.sticker.clone(), p.channel, p.opened, p.show_more, p.fake);
@@ -612,11 +565,11 @@ impl RustCord {
             Some(Err(_)) => StickerKind::Unavailable,
             Some(Ok(v)) => {
                 if let Some(pack_id) = v["pack_id"].as_str() {
-                    self.api_get_once("sticker-packs", "/sticker-packs");
+                    self.ask_sticker_packs();
                     match self.api_result("sticker-packs") {
                         None => StickerKind::Loading,
                         Some(Err(_)) => StickerKind::Pack(None),
-                        Some(Ok(list)) => StickerKind::Pack(list["sticker_packs"].as_array().and_then(|a| a.iter().find(|p| p["id"].as_str() == Some(pack_id)).cloned())),
+                        Some(Ok(_)) => StickerKind::Pack(self.sticker_packs().iter().find(|p| p["id"].as_str() == Some(pack_id)).cloned()),
                     }
                 } else if let Ok(guild) = serde_json::from_value::<Id>(v["guild_id"].clone()) {
                     let mine = self.store.guilds.get(&guild);
@@ -646,7 +599,7 @@ impl RustCord {
         const W: f32 = 288.0;
         const PAD: f32 = 16.0;
         const INNER: f32 = W - 2.0 * PAD;
-        let (mut view_pack, mut get_nitro, mut go_guild, mut toggle_more) = (false, false, None, false);
+        let (mut view_pack, mut get_nitro, mut go_guild, mut toggle_more, mut preview_guild) = (false, false, None, false, None);
         // Discord's 48 px row: the sticker, then its name over a line of text
         // (FakeNitro's notice after it, as Vencord adds it).
         let header = |ui: &mut Ui, text: &str| {
@@ -764,7 +717,7 @@ impl RustCord {
                                         Some(u) => egui::Image::new(u.as_str()).rounding(10.0).paint_at(ui, r),
                                         None => {
                                             ui.painter().rect_filled(r, 10.0, t.bg_primary);
-                                            ui.painter().text(r.center(), Align2::CENTER_CENTER, super::acronym(&name), FontId::proportional(12.0), t.header_primary);
+                                            ui.painter().with_clip_rect(r).text(r.center(), Align2::CENTER_CENTER, super::acronym(&name), FontId::proportional(12.0), t.header_primary);
                                         }
                                     }
                                     ui.vertical(|ui| {
@@ -785,7 +738,18 @@ impl RustCord {
                                                     ui.label(RichText::new(crate::i18n::trf("{n} Online", &[("n", &group_digits(n))])).size(12.0).color(t.text_normal));
                                                     let (d, _) = ui.allocate_exact_size(vec2(20.0, 12.0), Sense::hover());
                                                     ui.painter().circle_filled(d.center(), 2.0, t.text_muted.gamma_multiply(0.5));
-                                                    ui.label(RichText::new(crate::i18n::tr("Discoverable Server")).size(12.0).color(t.text_normal));
+                                                    // Not one of yours: Discord's "Join Server" previews it.
+                                                    if *joined {
+                                                        ui.label(RichText::new(crate::i18n::tr("Discoverable Server")).size(12.0).color(t.text_normal));
+                                                    } else {
+                                                        let l = ui.add(Label::new(RichText::new(crate::i18n::tr("Join Server")).size(12.0).color(t.text_link)).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand);
+                                                        if l.hovered() {
+                                                            ui.painter().hline(l.rect.x_range(), l.rect.bottom() - 1.0, Stroke::new(1.0_f32, t.text_link));
+                                                        }
+                                                        if l.clicked() {
+                                                            preview_guild = Some(*guild);
+                                                        }
+                                                    }
                                                 }
                                                 None => {
                                                     ui.label(RichText::new(crate::i18n::tr("Invite-Only Server")).size(12.0).color(t.text_normal));
@@ -850,6 +814,10 @@ impl RustCord {
         if let Some(g) = go_guild {
             close = true;
             self.select_guild(Some(g));
+        }
+        if let Some(g) = preview_guild {
+            close = true;
+            self.preview_guild(g);
         }
         if close || (area.response.clicked_elsewhere() && frame > opened + 1) || ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.sticker_popout = None;

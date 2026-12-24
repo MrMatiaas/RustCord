@@ -460,15 +460,15 @@ impl RustCord {
             }
             let date = super::super::popups::long_date(id.timestamp_ms());
             let sub = match i.get("user").and_then(|u| User::deserialize(u).ok()) {
-                Some(u) => trf("Added on {date} by {name}", &[("date", &date), ("name", &u.username)]),
+                Some(u) => trf("Added on {date} by {name}", &[("date", &date), ("name", &crate::streamer::username(&u))]),
                 None => trf("Added on {date}", &[("date", &date)]),
             };
             p.text(pos2(x, r.center().y + 11.0), Align2::LEFT_CENTER, sub, FontId::proportional(13.0), t.text_muted);
 
             let button = Rect::from_min_max(pos2(r.right() - 100.0, r.center().y - 18.0), pos2(r.right(), r.center().y + 18.0));
             if s.calls.busy(|c| matches!(c, Call::RemoveApp(_, a) if *a == id)) {
-                ui.put(button, egui::Spinner::new().size(16.0));
-            } else if ui.put(button, |ui: &mut Ui| super::btn(ui, t, Btn::Critical, "Remove", true)).clicked() {
+                super::super::put_over(ui, button, egui::Spinner::new().size(16.0));
+            } else if super::super::put_over(ui, button, |ui: &mut Ui| super::btn(ui, t, Btn::Critical, "Remove", true)).clicked() {
                 s.confirm = Some(Confirm::RemoveApp { id, name: name.to_string() });
             }
             ui.painter().hline(r.x_range(), r.bottom(), egui::Stroke::new(1.0_f32, t.border_subtle));

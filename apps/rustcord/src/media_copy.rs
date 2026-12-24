@@ -1,4 +1,5 @@
-//! "Copy Image" and "Save Image" from a picture's right-click menu. The file
+//! "Copy Image" and "Save Image" from a picture's right-click menu (and
+//! "Save Video" from a video's, see `save_video`). The picture
 //! comes from egui's byte loaders (already in memory when it's on screen at
 //! full size, otherwise downloaded once); decoding, the clipboard and the
 //! save dialog run on their own thread so the window never stalls.
@@ -10,6 +11,8 @@ use std::sync::Mutex;
 pub enum Kind {
     Copy,
     Save,
+    /// A voice message's recording (Discord's "Save File").
+    SaveVoice,
 }
 
 /// The picture being fetched for the clipboard / a file.
@@ -33,12 +36,18 @@ pub fn poll(ctx: &egui::Context) -> Vec<(String, bool)> {
                     *pending = None;
                     let (bytes, ctx) = (bytes.to_vec(), ctx.clone());
                     let _ = std::thread::Builder::new().name("rustcord-media-copy".into()).spawn(move || {
+                        // (Discord's media viewer toasts, in its words; why it
+                        // failed goes to the log.)
                         let done = match kind {
                             Kind::Copy => Some(match copy(&bytes) {
-                                Ok(()) => (crate::i18n::tr("Image copied.").to_string(), false),
-                                Err(e) => (crate::i18n::trf("Couldn't copy that image: {e}", &[("e", &e)]), true),
+                                Ok(()) => (crate::i18n::tr("Image Copied!").to_string(), false),
+                                Err(e) => {
+                                    log::warn!("media copy: couldn't copy the image: {e}");
+                                    (crate::i18n::tr("Unable to copy image").to_string(), true)
+                                }
                             }),
                             Kind::Save => save(&uri, &bytes),
+                            Kind::SaveVoice => save_voice(&uri, &bytes),
                         };
                         if let (Some(d), Ok(mut list)) = (done, DONE.lock()) {
                             list.push(d);
@@ -49,9 +58,10 @@ pub fn poll(ctx: &egui::Context) -> Vec<(String, bool)> {
                 Ok(egui::load::BytesPoll::Pending { .. }) => ctx.request_repaint_after(std::time::Duration::from_millis(100)),
                 Err(e) => {
                     *pending = None;
-                    log::debug!("media copy: {}: {e}", crate::net_images::log_url(&uri));
+                    log::warn!("media copy: {}: {e}", crate::net_images::log_url(&uri));
+                    let text = if matches!(kind, Kind::Copy) { "Unable to copy image" } else { "Unable to save image" };
                     if let Ok(mut list) = DONE.lock() {
-                        list.push((crate::i18n::tr("Couldn't load that image.").into(), true));
+                        list.push((crate::i18n::tr(text).into(), true));
                     }
                 }
             }
@@ -73,8 +83,69 @@ fn copy(bytes: &[u8]) -> Result<(), String> {
 fn save(uri: &str, bytes: &[u8]) -> Option<(String, bool)> {
     let path = rfd::FileDialog::new().set_title(crate::i18n::tr("Save Image")).set_file_name(file_name(uri, bytes)).save_file()?;
     Some(match std::fs::write(&path, bytes) {
-        Ok(()) => (crate::i18n::tr("Image saved.").to_string(), false),
-        Err(e) => (crate::i18n::trf("Couldn't save that image: {e}", &[("e", &e)]), true),
+        Ok(()) => (crate::i18n::tr("Image Saved").to_string(), false),
+        Err(e) => {
+            log::warn!("media copy: couldn't save the image: {e}");
+            (crate::i18n::tr("Unable to save image").to_string(), true)
+        }
+    })
+}
+
+/// A video's file, wherever the save dialog says: downloaded straight to
+/// the file in pieces (a video can be hundreds of MB, so it never passes
+/// through memory or egui's loaders), on its own thread.
+pub fn save_video(ctx: &egui::Context, url: &str) {
+    let (url, ctx) = (url.split('#').next().unwrap_or(url).to_string(), ctx.clone());
+    let _ = std::thread::Builder::new().name("rustcord-save-video".into()).spawn(move || {
+        let path = url.split(['?', '#']).next().unwrap_or(&url);
+        let name = path.rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or("video");
+        let stem = name.rsplit_once('.').map_or(name, |(s, _)| s);
+        // (Only a video's extension, as `file_name` does for pictures.)
+        let file = format!("{stem}.{}", crate::video_player::video_extension(&url));
+        let Some(path) = rfd::FileDialog::new().set_title(crate::i18n::tr("Save Video")).set_file_name(file).save_file() else { return };
+        let done = match download(&url, &path) {
+            Ok(()) => (crate::i18n::tr("Video Saved").to_string(), false),
+            Err(e) => {
+                log::warn!("media copy: couldn't save the video: {e}");
+                let _ = std::fs::remove_file(&path);
+                (crate::i18n::tr("Unable to save video").to_string(), true)
+            }
+        };
+        if let Ok(mut list) = DONE.lock() {
+            list.push(done);
+        }
+        ctx.request_repaint();
+    });
+}
+
+/// `url` into the file at `path`, piece by piece.
+fn download(url: &str, path: &std::path::Path) -> Result<(), String> {
+    use std::io::Write;
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
+    // (Errors without the address: attachment links are signed.)
+    rt.block_on(async {
+        let mut r = reqwest::get(url).await.and_then(|r| r.error_for_status()).map_err(|e| e.without_url().to_string())?;
+        let mut file = std::io::BufWriter::new(std::fs::File::create(path).map_err(|e| e.to_string())?);
+        while let Some(piece) = r.chunk().await.map_err(|e| e.without_url().to_string())? {
+            file.write_all(&piece).map_err(|e| e.to_string())?;
+        }
+        file.flush().map_err(|e| e.to_string())
+    })
+}
+
+/// A voice message as the Ogg Opus file Discord keeps; anything else in its
+/// place isn't saved.
+fn save_voice(uri: &str, bytes: &[u8]) -> Option<(String, bool)> {
+    if !bytes.starts_with(b"OggS") {
+        return Some((crate::i18n::tr("Couldn't save that file.").into(), true));
+    }
+    let path = uri.split(['?', '#']).next().unwrap_or(uri);
+    let name = path.rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or("voice-message");
+    let stem = name.rsplit_once('.').map_or(name, |(s, _)| s);
+    let path = rfd::FileDialog::new().set_title(crate::i18n::tr("Save File")).set_file_name(format!("{stem}.ogg")).save_file()?;
+    Some(match std::fs::write(&path, bytes) {
+        Ok(()) => (crate::i18n::tr("File saved.").to_string(), false),
+        Err(e) => (crate::i18n::trf("Couldn't save that file: {e}", &[("e", &e)]), true),
     })
 }
 

@@ -39,6 +39,8 @@ pub enum VoiceMenuKind {
     User(Id, Id),
     /// Right-click on the stream you're watching (its streamer).
     Stream(Id),
+    /// Right-click on your own stream, in its tile or on the stage.
+    OwnStream,
     /// The channel header's bell: mute the channel, its notification level.
     Notify(Id),
     /// The user panel's Share Your Screen while you watch streams: Discord's
@@ -62,6 +64,8 @@ pub enum Sub {
     MuteFor,
     /// "Move To" voice channels.
     MoveTo,
+    /// Your stream's frame rate and resolution.
+    StreamQuality,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -98,12 +102,18 @@ enum Act {
     AttenuationStrength(f32, bool),
     ShareScreen,
     StopStreaming,
+    StreamQuality(voice::StreamQuality),
+    StreamAudio,
     StreamFullscreen(Id),
+    /// Stream Zoom and Fit stream to container: (streamer, zoom, cover).
+    StreamView(Id, f32, bool),
     WatchStream(Id),
     StopWatching(Id),
     LocalMute(Id),
     SoundboardMute(Id),
     DisableVideo(Id),
+    /// "Focus This Person" / "Unfocus This Person".
+    Focus(Id),
     MoveTo(Id, Id),
     Profile(Id),
     Mention(Id),
@@ -116,6 +126,7 @@ enum Act {
     MuteChannel(Id, Option<i64>),
     /// A channel's notification level (3: use the category / server default).
     ChannelNotify(Id, u8),
+    Stage(crate::ui::stage::StageAct),
 }
 
 fn label_font() -> FontId {
@@ -385,6 +396,7 @@ impl RustCord {
         let frame = ctx.cumulative_pass_nr();
         // A stream's menu goes with the stream.
         if matches!(menu.kind, VoiceMenuKind::Stream(streamer) if self.watched_stream_volume(streamer).is_none())
+            || (menu.kind == VoiceMenuKind::OwnStream && self.go_live.is_none())
             || (menu.kind == VoiceMenuKind::ManageStreams && !self.offers_stop_watching())
         {
             self.voice_ui.menu = None;
@@ -437,12 +449,23 @@ impl RustCord {
             }
             _ => (None, (false, false, false)),
         };
+        // A Stage's own rows (Speak on Stage, Invite to Speak, Move to Audience…).
+        let stage_rows = match kind {
+            VoiceMenuKind::User(uid, channel) => self.stage_user_items(uid, channel),
+            _ => Vec::new(),
+        };
         let (soundboard_mute, video_disabled) = match kind {
             VoiceMenuKind::User(uid, _) => (self.voice_ui.soundboard_muted(uid), self.voice_ui.video_disabled(uid)),
             _ => (false, false),
         };
         // "Disable Video" is for someone in the call with you.
         let with_you = matches!(kind, VoiceMenuKind::User(uid, channel) if in_call && call_channel == Some(channel) && self.store.voice.get(&channel).is_some_and(|users| users.contains(&uid)));
+        // "Focus This Person" (or "Unfocus"): someone in your call (you too)
+        // while anyone in it has their camera on, as in Discord.
+        let focus = match kind {
+            VoiceMenuKind::User(uid, channel) if in_call && call_channel == Some(channel) && self.store.voice.get(&channel).is_some_and(|users| users.contains(&uid)) && self.call_has_camera(channel) => Some(self.camera.focused == Some(uid)),
+            _ => None,
+        };
         let move_rows: Vec<(Id, String)> = match kind {
             VoiceMenuKind::User(_, channel) => crate::ui::moderation::move_targets(&self.store, channel).into_iter().map(|c| (c, self.store.channel_name(c))).collect(),
             _ => Vec::new(),
@@ -452,6 +475,10 @@ impl RustCord {
             _ => None,
         };
         let fullscreen = matches!(kind, VoiceMenuKind::Stream(s) if self.watch_is_fullscreen(s));
+        let view = match kind {
+            VoiceMenuKind::Stream(s) => self.watch_view(s),
+            _ => None,
+        };
         let stream_muted = matches!(kind, VoiceMenuKind::Stream(s) if self.watch_muted(s));
         let (attenuate, mut strength) = (self.voice_ui.prefs.stream_attenuation, self.voice_ui.prefs.stream_attenuation_strength);
         let own_camera_shown = self.store.me_id().is_some_and(|me| !self.voice_ui.video_disabled(me));
@@ -465,17 +492,22 @@ impl RustCord {
             _ => Vec::new(),
         };
         let live = self.go_live.is_some();
+        let own_stream = self.own_stream().filter(|_| kind == VoiceMenuKind::OwnStream);
 
         let (pivot, pos) = match kind {
             VoiceMenuKind::Input | VoiceMenuKind::Output => (Align2::LEFT_BOTTOM, pos2(menu.anchor.left(), menu.anchor.top() - 4.0)),
             VoiceMenuKind::CallMic => (Align2::CENTER_BOTTOM, pos2(menu.anchor.center().x, menu.anchor.top() - 8.0)),
             VoiceMenuKind::CallMore => (Align2::RIGHT_BOTTOM, pos2(menu.anchor.right(), menu.anchor.top() - 8.0)),
-            VoiceMenuKind::User(..) | VoiceMenuKind::Stream(_) => (Align2::LEFT_TOP, menu.anchor.min),
+            VoiceMenuKind::User(..) | VoiceMenuKind::Stream(_) | VoiceMenuKind::OwnStream => (Align2::LEFT_TOP, menu.anchor.min),
             VoiceMenuKind::Notify(_) => (Align2::RIGHT_TOP, pos2(menu.anchor.right(), menu.anchor.bottom() + 8.0)),
             VoiceMenuKind::ManageStreams => (Align2::CENTER_BOTTOM, pos2(menu.anchor.center().x, menu.anchor.top() - 8.0)),
         };
         let notify_state = match kind {
-            VoiceMenuKind::Notify(ch) => Some((ch, self.store.muted_channels.contains(&ch), self.store.channel_notify.get(&ch).copied().unwrap_or(3))),
+            VoiceMenuKind::Notify(ch) => {
+                let level = if self.is_thread(ch) { self.thread_level(ch) } else { self.store.channel_notify.get(&ch).copied().unwrap_or(3) };
+                let muted = if self.is_thread(ch) { self.store.thread_muted(ch) } else { self.store.muted_channels.contains(&ch) };
+                Some((ch, muted, level))
+            }
             _ => None,
         };
         let mut acts: Vec<Act> = Vec::new();
@@ -516,7 +548,8 @@ impl RustCord {
                         VoiceMenuKind::Notify(_) => {
                             if let Some((ch, muted, _)) = notify_state {
                                 if muted {
-                                    let r = item_row(ui, &t, None, "Unmute Channel", false);
+                                    let label = if self.is_post(ch) { "Unmute Post" } else if self.is_thread(ch) { "Unmute Thread" } else { "Unmute Channel" };
+                                    let r = item_row(ui, &t, None, label, false);
                                     if r.hovered() {
                                         clear_sub = true;
                                     }
@@ -524,7 +557,8 @@ impl RustCord {
                                         acts.push(Act::MuteChannel(ch, None));
                                     }
                                 } else {
-                                    sub(ui, Sub::MuteFor, "Mute Channel", "Stop notifications and unreads");
+                                    let label = if self.is_post(ch) { "Mute Post" } else if self.is_thread(ch) { "Mute Thread" } else { "Mute Channel" };
+                                    sub(ui, Sub::MuteFor, label, "Stop notifications and unreads");
                                 }
                             }
                         }
@@ -646,6 +680,45 @@ impl RustCord {
                             if item_row(ui, &t, None, if fullscreen { "Exit Full Screen" } else { "Full Screen" }, false).clicked() {
                                 acts.push(Act::StreamFullscreen(streamer));
                             }
+                            // Discord's Stream Zoom (100-300 %) and Fit stream to container.
+                            if let Some((zoom, cover)) = view {
+                                separator(ui, &t);
+                                let mut v = (zoom - 1.0) * 100.0;
+                                let (changed, _) = slider_row_fmt(ui, &t, egui::Id::new(("vm_stream_zoom", streamer.0)), "Stream Zoom", &mut v, 200.0, |v| format!("{:.0}%", v + 100.0));
+                                if changed {
+                                    acts.push(Act::StreamView(streamer, 1.0 + v / 100.0, cover));
+                                }
+                                if check_row(ui, &t, "Fit stream to container", cover).clicked() {
+                                    acts.push(Act::StreamView(streamer, zoom, !cover));
+                                }
+                            }
+                        }
+                        VoiceMenuKind::OwnStream => {
+                            // Discord's order. Its Pop Out Stream, More Options and View
+                            // Stream Preview have nothing to open here.
+                            let Some(own) = &own_stream else { return };
+                            if item_row(ui, &t, Some(crate::golive::SCREEN), "Stop Streaming", true).clicked() {
+                                acts.push(Act::StopStreaming);
+                            }
+                            // (Nothing to change until it has started.)
+                            let mut on_quality = false;
+                            ui.add_enabled_ui(own.up, |ui| {
+                                if item_row(ui, &t, Some(crate::golive::SCREEN), "Change Stream", false).clicked() {
+                                    acts.push(Act::StreamSettings);
+                                }
+                                let r = item_row(ui, &t, None, "Stream Quality", false);
+                                ui.painter().text(pos2(r.rect.right() - 14.0, r.rect.center().y), Align2::CENTER_CENTER, icon::CHEVRON, icon_font(10.0), t.text_muted);
+                                on_quality = r.hovered() || r.clicked();
+                                if on_quality {
+                                    new_sub = Some((Sub::StreamQuality, r.rect.top()));
+                                }
+                                if check_row(ui, &t, "Share Stream Audio", own.audio).clicked() {
+                                    acts.push(Act::StreamAudio);
+                                }
+                            });
+                            if !on_quality && ui.rect_contains_pointer(ui.min_rect()) {
+                                clear_sub = true;
+                            }
                         }
                         VoiceMenuKind::ManageStreams => {
                             for (streamer, name) in &manage_rows {
@@ -667,6 +740,9 @@ impl RustCord {
                             let Some((ch, _, level)) = notify_state else { return };
                             separator(ui, &t);
                             for (n, label) in [(3u8, "Use Category Default"), (0, "All Messages"), (1, "Only @mentions"), (2, "Nothing")] {
+                                if n == 3 && self.is_thread(ch) {
+                                    continue;
+                                }
                                 let r = radio_row(ui, &t, label, level == n);
                                 if r.hovered() {
                                     clear_sub = true;
@@ -716,6 +792,11 @@ impl RustCord {
                                 if with_you && check_row(ui, &t, "Disable Video", video_disabled).clicked() {
                                     acts.push(Act::DisableVideo(uid));
                                 }
+                                if let Some(focused) = focus {
+                                    if item_row(ui, &t, None, if focused { "Unfocus This Person" } else { "Focus This Person" }, false).clicked() {
+                                        acts.push(Act::Focus(uid));
+                                    }
+                                }
                             } else {
                                 separator(ui, &t);
                                 if can_change_stream && item_row(ui, &t, Some(crate::golive::SCREEN), "Stream Settings", false).clicked() {
@@ -723,6 +804,19 @@ impl RustCord {
                                 }
                                 if check_row(ui, &t, "Deafen", deaf).clicked() {
                                     acts.push(Act::ToggleDeafen);
+                                }
+                                if let Some(focused) = focus {
+                                    if item_row(ui, &t, None, if focused { "Unfocus This Person" } else { "Focus This Person" }, false).clicked() {
+                                        acts.push(Act::Focus(uid));
+                                    }
+                                }
+                            }
+                            if !stage_rows.is_empty() {
+                                separator(ui, &t);
+                                for (label, act) in &stage_rows {
+                                    if item_row(ui, &t, None, label, false).clicked() {
+                                        acts.push(Act::Stage(*act));
+                                    }
                                 }
                             }
                             let (can_mute, can_deafen, can_move) = mod_perms;
@@ -775,7 +869,7 @@ impl RustCord {
             let choices = match which {
                 Sub::InputDevice => Some(self.voice_ui.device_choices(true)),
                 Sub::OutputDevice => Some(self.voice_ui.device_choices(false)),
-                Sub::InputProfile | Sub::MuteFor | Sub::MoveTo => None,
+                Sub::InputProfile | Sub::MuteFor | Sub::MoveTo | Sub::StreamQuality => None,
             };
             let loading = self.voice_ui.devices.is_none();
             // The default device's row as Discord's: "Windows Default" over the device's name.
@@ -807,7 +901,7 @@ impl RustCord {
                         }
                         None if which == Sub::MuteFor => {
                             let ch = notify_state.map(|(c, _, _)| c);
-                            for (secs, label) in [(900i64, "For 15 Minutes"), (3600, "For 1 Hour"), (10800, "For 3 Hours"), (28800, "For 8 Hours"), (86400, "For 24 Hours"), (-1, "Until I turn it back on")] {
+                            for (secs, label) in super::guild_menu::MUTE_TIMES {
                                 if item_row(ui, &t, None, label, false).clicked() {
                                     if let Some(ch) = ch {
                                         acts.push(Act::MuteChannel(ch, Some(secs)));
@@ -822,6 +916,25 @@ impl RustCord {
                                         acts.push(Act::MoveTo(uid, *id));
                                     }
                                 }
+                            }
+                        }
+                        None if which == Sub::StreamQuality => {
+                            use crate::golive::{menu_heading, menu_radio, resolution_label};
+                            let Some(own) = &own_stream else { return };
+                            let mut row = |ui: &mut Ui, label: &str, on: bool, nitro: bool, quality: voice::StreamQuality| {
+                                let needs = own.needs(quality);
+                                if menu_radio(ui, &t, label, None, on, nitro, needs).clicked() && needs.is_none() && !on {
+                                    acts.push(Act::StreamQuality(quality));
+                                }
+                            };
+                            menu_heading(ui, &t, crate::i18n::tr("Frame Rate"));
+                            for fps in [15u32, 30, 60] {
+                                row(ui, &format!("{fps} FPS"), own.quality.fps == fps, fps == 60, voice::StreamQuality { fps, ..own.base });
+                            }
+                            separator(ui, &t);
+                            menu_heading(ui, &t, crate::i18n::tr("Screen Resolution"));
+                            for max_height in [720u32, 1080, 1440, 0] {
+                                row(ui, &resolution_label(max_height), own.quality.max_height == max_height, max_height != 720, voice::StreamQuality { max_height, ..own.base });
                             }
                         }
                         None => {
@@ -960,8 +1073,11 @@ impl RustCord {
                     self.stop_go_live();
                     close = true;
                 }
+                Act::StreamQuality(quality) => self.set_own_stream_quality(quality),
+                Act::StreamAudio => self.toggle_own_stream_audio(),
                 Act::UserVolume(uid, v, done) => self.set_user_volume(uid, v, done),
                 Act::StreamVolume(uid, v, done) => self.set_watch_volume(uid, v / 100.0, done),
+                Act::StreamView(uid, zoom, cover) => self.set_watch_view(uid, zoom, cover),
                 Act::StreamFullscreen(uid) => {
                     self.toggle_watch_fullscreen(uid);
                     close = true;
@@ -979,6 +1095,7 @@ impl RustCord {
                 Act::LocalMute(uid) => self.toggle_local_mute(uid),
                 Act::SoundboardMute(uid) => self.toggle_soundboard_mute(uid),
                 Act::DisableVideo(uid) => self.toggle_user_video(uid),
+                Act::Focus(uid) => self.focus_camera(uid),
                 Act::MoveTo(uid, to) => {
                     if let Some((Some(g), from)) = place {
                         self.move_member(g, uid, from, to);
@@ -995,7 +1112,7 @@ impl RustCord {
                 }
                 Act::Mention(uid) => {
                     // Into the chat you're looking at (the call's own chat in the call view).
-                    if let Some(ch) = self.current_channel {
+                    if let Some(ch) = self.viewport_channel() {
                         let draft = self.drafts.entry(ch).or_default();
                         if !draft.is_empty() && !draft.ends_with(' ') {
                             draft.push(' ');
@@ -1029,6 +1146,10 @@ impl RustCord {
                 }
                 Act::CopyId(uid) => {
                     ctx.copy_text(uid.to_string());
+                    close = true;
+                }
+                Act::Stage(act) => {
+                    self.stage_act(act);
                     close = true;
                 }
                 Act::MuteChannel(ch, until) => {

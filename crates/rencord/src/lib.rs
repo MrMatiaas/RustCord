@@ -11,6 +11,7 @@
 pub mod plugins;
 pub mod settings;
 pub mod theme;
+pub mod wasm;
 
 pub use settings::{PluginSettings, SettingDef, SettingKind, SettingValue};
 
@@ -29,6 +30,39 @@ pub struct PluginMeta {
     /// The Vencord plugin this recreates, if any.
     pub vencord_equivalent: Option<&'static str>,
     pub default_enabled: bool,
+    /// Where Settings > Plugins lists it.
+    pub category: Category,
+}
+
+/// The groups Settings > Plugins sorts plugins into.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Category {
+    /// Writing, reading and keeping messages.
+    Chat,
+    /// How RustCord looks.
+    Appearance,
+    ServersAndChannels,
+    FriendsAndProfiles,
+    VoiceAndVideo,
+    /// Pictures, files, GIFs, emojis and music.
+    Media,
+    PrivacyAndSafety,
+    /// Everything else.
+    Utility,
+}
+
+impl Category {
+    /// In the order Settings shows them.
+    pub const ALL: [Category; 8] = [
+        Category::Chat,
+        Category::Appearance,
+        Category::ServersAndChannels,
+        Category::FriendsAndProfiles,
+        Category::VoiceAndVideo,
+        Category::Media,
+        Category::PrivacyAndSafety,
+        Category::Utility,
+    ];
 }
 
 /// Context handed to every hook.
@@ -51,6 +85,15 @@ pub struct MessageAction {
     pub id: &'static str,
     pub label: String,
     pub danger: bool,
+    /// Also a button on the message's hover bar (Vencord's message popover
+    /// buttons), drawn with this icon.
+    pub hover_bar: Option<ActionIcon>,
+}
+
+/// The icons a plugin's message action can have on the hover bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActionIcon {
+    Translate,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,6 +102,10 @@ pub enum ActionOutcome {
     RemoveMessage,
     /// Open this address in the browser (the client opens https ones only).
     OpenUrl(String),
+    /// Translate the message's text on this PC: from a language tag ("pt")
+    /// or the one it's in (`None`), into one or RustCord's language
+    /// (`None`). It takes the text's place, or with `below` shows under it.
+    Translate { from: Option<String>, to: Option<String>, below: bool },
 }
 
 /// A Rencord plugin. Every hook has a no-op default, so a plugin only
@@ -77,6 +124,10 @@ pub trait Plugin: Send {
     fn before_send(&mut self, _cx: &Cx, _msg: &mut OutgoingMessage) -> bool {
         true
     }
+
+    /// Files are about to be uploaded: choose the names they get. (A
+    /// message's own files come with [`Plugin::before_send`].)
+    fn name_uploads(&mut self, _cx: &Cx, _uploads: &mut [discord::model::Upload]) {}
 
     /// Called before an edit is submitted. Return `false` to cancel.
     fn before_edit(&mut self, _cx: &Cx, _channel: Id, _content: &mut String) -> bool {
@@ -153,7 +204,25 @@ struct ConfigFile {
     theme: ThemeConfig,
 }
 
+impl ConfigFile {
+    /// This fork's FakeSoundboard became upstream's MicSoundboard: whoever had it
+    /// on keeps it on, with "All sounds" as "Always send through the mic".
+    fn adopt_fake_soundboard(&mut self) {
+        let Some(old) = self.plugins.remove("FakeSoundboard") else { return };
+        let new = plugins::mic_soundboard::ID;
+        if !old.enabled || self.plugins.contains_key(new) {
+            return;
+        }
+        let mut settings = BTreeMap::new();
+        if let Some(all) = old.settings.get("allSounds") {
+            settings.insert("alwaysMic".to_string(), all.clone());
+        }
+        self.plugins.insert(new.to_string(), PluginConfig { enabled: true, settings });
+    }
+}
+
 pub struct Rencord {
+    pub external: wasm::External,
     entries: Vec<Entry>,
     path: Option<PathBuf>,
     me: Option<Id>,
@@ -181,11 +250,12 @@ impl Entry {
 impl Rencord {
     /// Load built-in plugins and saved settings from `path` (if any).
     pub fn load(path: Option<PathBuf>) -> Self {
-        let file: ConfigFile = path
+        let mut file: ConfigFile = path
             .as_ref()
             .and_then(|p| std::fs::read_to_string(p).ok())
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
+        file.adopt_fake_soundboard();
 
         let entries = plugins::builtin()
             .into_iter()
@@ -205,7 +275,7 @@ impl Rencord {
             })
             .collect();
 
-        let mut r = Self { entries, path, me: None, theme: file.theme };
+        let mut r = Self { entries, path, me: None, theme: file.theme, external: Default::default() };
         let me = r.me;
         for e in r.entries.iter_mut().filter(|e| e.enabled) {
             e.guarded(me, (), |p, cx| p.start(cx));
@@ -242,6 +312,9 @@ impl Rencord {
     }
 
     pub fn set_me(&mut self, me: Option<Id>) {
+        if self.me != me {
+            self.external = Default::default();
+        }
         self.me = me;
     }
 
@@ -293,11 +366,28 @@ impl Rencord {
     }
 
     pub fn before_send(&mut self, msg: &mut OutgoingMessage) -> bool {
-        self.each(|p, cx| p.before_send(cx, msg))
+        let allowed = self.each(|p, cx| p.before_send(cx, msg));
+        if allowed && msg.voice.is_none() {
+            self.external.filter(false, &mut msg.content);
+        }
+        allowed
+    }
+
+    /// Files uploaded without a message of their own (a forum post's, a
+    /// command's or a bot form's) get their names.
+    pub fn name_uploads(&mut self, uploads: &mut [discord::model::Upload]) {
+        self.each(|p, cx| {
+            p.name_uploads(cx, uploads);
+            true
+        });
     }
 
     pub fn before_edit(&mut self, channel: Id, content: &mut String) -> bool {
-        self.each(|p, cx| p.before_edit(cx, channel, content))
+        let allowed = self.each(|p, cx| p.before_edit(cx, channel, content));
+        if allowed {
+            self.external.filter(true, content);
+        }
+        allowed
     }
 
     pub fn message_create(&mut self, msg: &mut Message) {

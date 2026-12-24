@@ -478,12 +478,12 @@ impl VideoPlayer {
         self.ctl.wake();
     }
 
-    /// What the sound plays at.
+    /// What the sound plays at: Discord's curve over the slider.
     fn gain(&self) -> f32 {
         if self.muted {
             0.0
         } else {
-            self.volume
+            crate::audio::amplitude(self.volume)
         }
     }
 
@@ -525,7 +525,7 @@ const MAX_VIDEO_DOWNLOAD: u64 = 1024 * 1024 * 1024;
 
 /// The temporary copy's extension: the link's, when it is a video format
 /// Windows plays (it picks the reader by it), else mp4. Never anything else.
-fn video_extension(url: &str) -> &'static str {
+pub(crate) fn video_extension(url: &str) -> &'static str {
     let ext = url.split(['?', '#']).next().and_then(|p| p.rsplit('.').next()).unwrap_or_default().to_ascii_lowercase();
     ["mp4", "m4v", "mov", "webm", "mkv", "avi"].into_iter().find(|e| *e == ext).unwrap_or("mp4")
 }

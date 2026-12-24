@@ -25,7 +25,7 @@ use eframe::egui::{
     epaint::{tessellator::path::rounded_rectangle, PathShape, PathStroke, RectShape, Shadow},
     pos2,
     text::LayoutJob,
-    vec2, Align, Align2, Color32, FontFamily, FontId, Galley, Id, Pos2, Rect, Response, Rounding, ScrollArea, Sense, Stroke, TextFormat, Ui, UiBuilder, Vec2,
+    vec2, Align, Align2, Color32, FontFamily, FontId, Galley, Id, Pos2, Rect, Response, Rounding, Sense, Stroke, TextFormat, Ui, UiBuilder, Vec2,
 };
 use std::sync::Arc;
 
@@ -322,7 +322,7 @@ impl RustCord {
         let mut hero = Rect::NOTHING;
         let mut plans = Rect::NOTHING;
         let mut rest = f32::INFINITY;
-        let out = ScrollArea::vertical().id_salt("nitro_home").auto_shrink([false, false]).show(ui, |ui| {
+        let out = crate::ui::scroll::vertical().id_salt("nitro_home").auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing = Vec2::ZERO;
             let w = ui.available_width();
             let cx = ui.max_rect().center().x;
@@ -546,7 +546,7 @@ fn heading(ui: &mut Ui, cx: f32, w: f32, english: &str) {
 
 /// A box's purple glow: Discord's gradient along it, showing at the top and
 /// fading towards the bottom's middle.
-fn glow(ui: &Ui, rect: Rect, r: f32, from: Color32, to: Color32) {
+pub(super) fn glow(ui: &Ui, rect: Rect, r: f32, from: Color32, to: Color32) {
     gradient::shaded(ui.painter(), rect, r, 24, 12, |q| {
         let x = ((q.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
         let y = ((q.y - rect.top()) / rect.height()).clamp(0.0, 1.0);

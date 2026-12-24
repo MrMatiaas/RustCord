@@ -24,9 +24,10 @@ use wry::{WebContext, WebView, WebViewBuilder};
 const ORIGIN: &str = "https://rustcord.localhost";
 /// The iframe's host page, as Twitch wants it named (`parent=`).
 pub const PARENT_HOST: &str = "rustcord.localhost";
-/// How long a webview nobody plays in is kept (hidden) for the next play:
-/// building one is the slow part of starting a player, but it holds memory.
-pub const KEEP_WARM: Duration = Duration::from_secs(120);
+/// How long a webview nobody plays in (or points at a play button for) is
+/// kept, hidden, for the next play: building one is the slow part of
+/// starting a player, but it holds memory and its WebView2 processes.
+pub const KEEP_WARM: Duration = Duration::from_secs(15);
 
 /// What the chat asked to play: (message, embed index).
 pub type Key = (Id, usize);
@@ -49,12 +50,26 @@ pub struct EmbedView {
     /// What is playing and in which channel; `None` while the webview only
     /// waits (hidden, on a blank page) for the next play.
     pub playing: Option<(Key, Id)>,
+    /// The channel it was made or last played in: it goes when you leave.
+    pub channel: Id,
     idle_since: Instant,
     events: Receiver<Event>,
     pub fullscreen: bool,
     visible: bool,
-    /// Last bounds + visible region applied (to skip no-op updates).
-    placed: Option<([i32; 4], Option<[i32; 4]>)>,
+    /// Last placement applied (to skip no-op updates).
+    placed: Option<Placed>,
+}
+
+/// Where and how a player was put: its bounds, the part of it that shows
+/// (see [`geometry`]), its corner radius in pixels, and the zoom.
+type Placed = ([i32; 4], Option<[i32; 4]>, i32, f32);
+
+/// The placement for a player box at `rect` with `rounding` corners, at
+/// RustCord's zoom (the page is zoomed as much, so a player lays out at the
+/// size of the box that stood in for it).
+fn placement(rect: egui::Rect, clip: egui::Rect, ppp: f32, zoom: f32, rounding: f32) -> Placed {
+    let (bounds, region) = geometry(rect, clip, ppp);
+    (bounds, region, (rounding * ppp).round() as i32, zoom)
 }
 
 fn esc(s: &str) -> String {
@@ -112,7 +127,7 @@ fn is_wrapper(url: &str) -> bool {
 
 impl EmbedView {
     /// A hidden webview showing `html`, at `b` (physical pixels).
-    fn create(parent: &impl HasWindowHandle, html: String, bg: egui::Color32, b: [i32; 4]) -> Result<Self, String> {
+    fn create(parent: &impl HasWindowHandle, channel: Id, html: String, bg: egui::Color32, b: [i32; 4]) -> Result<Self, String> {
         #[cfg(target_os = "linux")]
         crate::linux::web_pages_available()?;
         let (send, events) = sync_channel(8);
@@ -166,12 +181,20 @@ impl EmbedView {
             builder.with_https_scheme(true)
         };
         let view = builder.build_as_child(parent).map_err(|e| crate::i18n::trf("Couldn't open the player: {e}", &[("e", &e)]))?;
-        Ok(Self { view, _context: context, html, loads: 0, playing: None, idle_since: Instant::now(), events, fullscreen: false, visible: false, placed: None })
+        Ok(Self { view, _context: context, html, loads: 0, playing: None, channel, idle_since: Instant::now(), events, fullscreen: false, visible: false, placed: None })
     }
 
-    /// A hidden webview on the blank page, made ahead of a likely click.
-    pub fn warm(parent: &impl HasWindowHandle) -> Result<Self, String> {
-        Self::create(parent, blank(), egui::Color32::BLACK, [0, 0, 640, 360])
+    /// A hidden webview on the blank page, made ahead of a likely click in
+    /// `channel`.
+    pub fn warm(parent: &impl HasWindowHandle, channel: Id) -> Result<Self, String> {
+        Self::create(parent, channel, blank(), egui::Color32::BLACK, [0, 0, 640, 360])
+    }
+
+    /// The pointer is on a play button again: keep the idle webview longer.
+    pub fn keep_warm(&mut self) {
+        if self.playing.is_none() {
+            self.idle_since = Instant::now();
+        }
     }
 
     /// Open a player for `src` (an https iframe URL), to be put over `rect`.
@@ -179,7 +202,7 @@ impl EmbedView {
         if !src.starts_with("https://") {
             return Err("This player's address isn't secure (https).".into());
         }
-        let mut v = Self::create(parent, page(src, bg), bg, physical(rect, ppp))?;
+        let mut v = Self::create(parent, channel, page(src, bg), bg, physical(rect, ppp))?;
         v.playing = Some((key, channel));
         Ok(v)
     }
@@ -192,6 +215,7 @@ impl EmbedView {
         let _ = self.view.set_background_color((bg.r(), bg.g(), bg.b(), 255));
         self.load(page(src, bg));
         self.playing = Some((key, channel));
+        self.channel = channel;
         Ok(())
     }
 
@@ -243,21 +267,24 @@ impl EmbedView {
     }
 
     /// Would `place` with these have anything to do?
-    pub fn misplaced(&self, rect: egui::Rect, clip: egui::Rect, ppp: f32) -> bool {
-        !self.visible || self.placed != Some(geometry(rect, clip, ppp))
+    pub fn misplaced(&self, rect: egui::Rect, clip: egui::Rect, ppp: f32, zoom: f32, rounding: f32) -> bool {
+        !self.visible || self.placed != Some(placement(rect, clip, ppp, zoom, rounding))
     }
 
-    /// Put the player over `rect`, showing only the part inside `clip` (the
-    /// chat's visible area). The webview always keeps the box's full size and
-    /// is cut off with a window region: resizing it (and shifting the page
-    /// inside to make up for it) lags behind the scrolling chat.
-    pub fn place(&mut self, rect: egui::Rect, clip: egui::Rect, ppp: f32) {
+    /// Put the player over `rect` with the box's `rounding` corners, showing
+    /// only the part inside `clip` (the chat's visible area). The webview
+    /// always keeps the box's full size and is cut off with a window region:
+    /// resizing it (and shifting the page inside to make up for it) lags
+    /// behind the scrolling chat.
+    pub fn place(&mut self, rect: egui::Rect, clip: egui::Rect, ppp: f32, zoom: f32, rounding: f32) {
         if !Self::in_view(rect, clip) {
             return self.hide();
         }
-        let (bounds, region) = geometry(rect, clip, ppp);
-        if self.placed.map(|p| p.1) != Some(region) {
-            self.set_region(region);
+        let now = placement(rect, clip, ppp, zoom, rounding);
+        let (bounds, region, radius, zoom) = now;
+        let shape = |p: &Placed| (p.0[2], p.0[3], p.1, p.2);
+        if self.placed.as_ref().map(shape) != Some(shape(&now)) {
+            self.set_region([bounds[2], bounds[3]], region, radius, ppp / zoom);
         }
         if self.placed.map(|p| p.0) != Some(bounds) {
             let _ = self.view.set_bounds(wry::Rect {
@@ -265,7 +292,10 @@ impl EmbedView {
                 size: PhysicalSize::new(bounds[2].max(1) as u32, bounds[3].max(1) as u32).into(),
             });
         }
-        self.placed = Some((bounds, region));
+        if self.placed.map(|p| p.3) != Some(zoom) {
+            let _ = self.view.zoom(f64::from(zoom));
+        }
+        self.placed = Some(now);
         if !self.visible {
             self.visible = true;
             let _ = self.view.set_visible(true);
@@ -273,24 +303,58 @@ impl EmbedView {
     }
 
     /// Show only `region` (left, top, right, bottom in the webview's own
-    /// pixels) of the webview's window; all of it with `None`.
+    /// pixels; all of it with `None`) of the webview's `size` window, with
+    /// corners `radius` pixels round. (The box drawn under it has the same
+    /// corners, smoothed: the region's are a pixel rounder, so the box's
+    /// edge is what shows.)
     #[cfg(windows)]
-    fn set_region(&self, region: Option<[i32; 4]>) {
-        use windows_sys::Win32::Graphics::Gdi::{CreateRectRgn, SetWindowRgn};
+    fn set_region(&self, size: [i32; 2], region: Option<[i32; 4]>, radius: i32, _scale: f32) {
+        use windows_sys::Win32::Graphics::Gdi::{CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, SetWindowRgn, RGN_AND};
         use wry::WebViewExtWindows;
         // SAFETY: the window is `self.view`'s own; Windows takes over the
-        // region handle.
+        // region handle, and the other one is deleted here.
         unsafe {
-            let rgn = match region {
-                Some([l, t, r, b]) => CreateRectRgn(l, t, r, b),
-                None => std::ptr::null_mut(),
+            let rgn = if radius > 0 {
+                // (Its right and bottom edges are outside a round region: + 1.)
+                let d = 2 * (radius + 1);
+                let round = CreateRoundRectRgn(0, 0, size[0] + 1, size[1] + 1, d, d);
+                if let Some([l, t, r, b]) = region {
+                    let cut = CreateRectRgn(l, t, r, b);
+                    CombineRgn(round, round, cut, RGN_AND);
+                    DeleteObject(cut);
+                }
+                round
+            } else {
+                match region {
+                    Some([l, t, r, b]) => CreateRectRgn(l, t, r, b),
+                    None => std::ptr::null_mut(),
+                }
             };
             SetWindowRgn(self.view.hwnd().0 as _, rgn, 1);
         }
     }
 
-    #[cfg(not(windows))]
-    fn set_region(&self, _region: Option<[i32; 4]>) {}
+    /// The webview's corners, `radius` pixels round (`scale` pixels to a
+    /// point). (Cutting it off at the chat's edges isn't done here yet.)
+    #[cfg(target_os = "macos")]
+    fn set_region(&self, _size: [i32; 2], _region: Option<[i32; 4]>, radius: i32, scale: f32) {
+        use objc2::runtime::AnyObject;
+        use wry::WebViewExtMacOS;
+        let view = self.view.webview();
+        // SAFETY: plain NSView / CALayer property setters on the webview's
+        // own view, on the main thread (where RustCord's UI runs).
+        unsafe {
+            let _: () = objc2::msg_send![&*view, setWantsLayer: true];
+            let layer: *mut AnyObject = objc2::msg_send![&*view, layer];
+            if !layer.is_null() {
+                let _: () = objc2::msg_send![layer, setCornerRadius: f64::from(radius as f32 / scale.max(1.0))];
+                let _: () = objc2::msg_send![layer, setMasksToBounds: radius > 0];
+            }
+        }
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    fn set_region(&self, _size: [i32; 2], _region: Option<[i32; 4]>, _radius: i32, _scale: f32) {}
 }
 
 /// The hosts whose players open in RustCord, as in Discord. An embed's video

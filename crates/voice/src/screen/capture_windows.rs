@@ -5,8 +5,9 @@
 //
 // RustCord changes: RustCord's source list (cloaked and desktop windows skipped), frame
 // buffers recycled from the encoder, one-frame thumbnails, a failed system-audio loopback
-// no longer ends the share, the pointer is drawn into frames instead of by Windows, and
-// whole screens go through Desktop Duplication on Windows 10 (duplication_windows.rs).
+// no longer ends the share, the pointer is drawn into frames instead of by Windows, whole
+// screens go through Desktop Duplication on Windows 10 (duplication_windows.rs), and a game
+// whose exclusive fullscreen froze the picture is made capturable (fullscreen_windows.rs).
 //! Windows Graphics Capture of one monitor or window (via `windows-capture`).
 use super::{AudioChunk, NativeSource, RawFrame, Settings, SourceId};
 use std::sync::{
@@ -15,6 +16,7 @@ use std::sync::{
     mpsc::{Receiver, SyncSender},
 };
 use std::time::{Duration, Instant};
+use windows::Win32::Foundation::HWND;
 use windows_capture::{
     capture::{CaptureControl, Context, GraphicsCaptureApiHandler},
     frame::Frame,
@@ -39,6 +41,13 @@ mod audio;
 mod cursor;
 #[path = "duplication_windows.rs"]
 mod duplication;
+#[path = "follow_windows.rs"]
+mod follow;
+#[path = "fullscreen_windows.rs"]
+mod fullscreen;
+
+pub(crate) use follow::Followed;
+pub(crate) use fullscreen::Watch;
 
 const MAX_SOURCES: usize = 64;
 const MAX_NAME_BYTES: usize = 256;
@@ -71,10 +80,7 @@ fn window_id(window: &Window) -> u64 {
 /// Suspended Store apps and other cloaked windows are "visible" but never drawn.
 #[allow(unsafe_code)]
 fn cloaked(window: &Window) -> bool {
-    use windows::Win32::{
-        Foundation::HWND,
-        Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
-    };
+    use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
     let mut cloaked = 0u32;
     // SAFETY: DWM writes at most `size_of::<u32>()` bytes into the local it is given; an
     // invalid (already destroyed) window handle only returns an error.
@@ -89,11 +95,82 @@ fn cloaked(window: &Window) -> bool {
     result.is_ok() && cloaked != 0
 }
 
+/// The window's size, or for a minimized one the size it comes back at: a minimized window
+/// measures 160x28, and a fullscreen game picked from RustCord is minimized by the switch
+/// to RustCord, so a share sized from that would stay 160x28 once the game is back (#409).
 fn window_size(window: &Window) -> Option<(u32, u32)> {
+    if minimized(window) {
+        return restored_size(window);
+    }
     let (Ok(width), Ok(height)) = (window.width(), window.height()) else {
         return None;
     };
     u32::try_from(width).ok().zip(u32::try_from(height).ok())
+}
+
+#[allow(unsafe_code)]
+fn minimized(window: &Window) -> bool {
+    // SAFETY: a destroyed window's handle only makes the call return false.
+    unsafe { windows::Win32::UI::WindowsAndMessaging::IsIconic(HWND(window.as_raw_hwnd())) }
+        .as_bool()
+}
+
+/// A minimized window's restored size: its normal placement, or the work area of its
+/// monitor when it comes back maximized.
+#[allow(unsafe_code)]
+fn restored_size(window: &Window) -> Option<(u32, u32)> {
+    use windows::Win32::{
+        Graphics::Gdi::{
+            GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+        },
+        UI::WindowsAndMessaging::{GetWindowPlacement, WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED},
+    };
+    let hwnd = HWND(window.as_raw_hwnd());
+    let mut placement = WINDOWPLACEMENT {
+        length: size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `placement` is a correctly sized WINDOWPLACEMENT; a stale handle only fails.
+    unsafe { GetWindowPlacement(hwnd, &mut placement) }.ok()?;
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let normal = dimensions(placement.rcNormalPosition);
+    // SAFETY: the monitor query writes only to the sized local MONITORINFO.
+    if !unsafe { GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info) }
+        .as_bool()
+    {
+        return normal;
+    }
+    restored_dimensions(
+        normal,
+        placement.flags.contains(WPF_RESTORETOMAXIMIZED),
+        dimensions(info.rcMonitor),
+        dimensions(info.rcWork),
+    )
+}
+
+fn restored_dimensions(
+    normal: Option<(u32, u32)>,
+    maximised: bool,
+    monitor: Option<(u32, u32)>,
+    work: Option<(u32, u32)>,
+) -> Option<(u32, u32)> {
+    // Placement has no exclusive-mode flag. Recognise the full monitor, including
+    // the temporary extra row used to unfreeze capture, before estimating from work.
+    if let (Some((w, h)), Some((width, height))) = (normal, monitor)
+        && w == width && (h == height || h.checked_sub(1) == Some(height))
+    {
+        return monitor;
+    }
+    if maximised { work.or(normal) } else { normal }
+}
+
+fn dimensions(rect: windows::Win32::Foundation::RECT) -> Option<(u32, u32)> {
+    let width = rect.right.checked_sub(rect.left)?;
+    let height = rect.bottom.checked_sub(rect.top)?;
+    (width > 0 && height > 0).then_some((width as u32, height as u32))
 }
 
 /// Monitors first, then visible titled windows, as Windows enumerates them.
@@ -162,6 +239,17 @@ pub(crate) fn source_size(id: SourceId) -> Result<(u32, u32), &'static str> {
         .ok_or("Selected source dimensions are unavailable")
 }
 
+/// Whether the source is a minimized window, which Windows sends no frames for until it is
+/// restored.
+#[allow(unsafe_code)]
+pub(crate) fn source_minimized(id: SourceId) -> bool {
+    let SourceId::Window(id) = id else { return false };
+    let Ok(handle) = usize::try_from(id) else { return false };
+    // SAFETY: IsIconic returns false for a destroyed HWND. Query just this
+    // handle, without enumerating the desktop while waiting for the first frame.
+    unsafe { windows::Win32::UI::WindowsAndMessaging::IsIconic(HWND(handle as *mut _)) }.as_bool()
+}
+
 fn find_monitor(id: u64) -> Result<Monitor, &'static str> {
     Monitor::enumerate()
         .map_err(|_| "Displays could not be enumerated")?
@@ -190,6 +278,8 @@ struct Flags {
     once: bool,
     /// Draws the mouse pointer into frames, where Windows does not.
     pointer: Option<cursor::Pointer>,
+    /// When the shared picture last changed (not for thumbnails).
+    freshness: Option<Arc<fullscreen::Freshness>>,
 }
 
 impl Flags {
@@ -249,6 +339,10 @@ impl Flags {
         for row in source[..source_len].chunks_exact(stride) {
             data.extend_from_slice(&row[..row_bytes]);
         }
+        // Before the pointer: a pointer moving over a frozen game is no new picture.
+        if let Some(freshness) = &self.freshness {
+            freshness.record(&data, width, height);
+        }
         if let Some(pointer) = &mut self.pointer {
             pointer.draw(&mut data, width, height);
         }
@@ -265,6 +359,22 @@ impl Flags {
             self.pending.store(false, Ordering::Release);
         }
         Ok(())
+    }
+}
+
+/// How many of a frame's rows go out: all of them, but for one or two rows past the 4K
+/// limit. A 4K game's window is one row past it while fullscreen.rs keeps it a pixel taller,
+/// and that row is off its screen.
+fn rows_within_limit(width: u32, height: u32) -> u32 {
+    let row_bytes = width as usize * 4;
+    if row_bytes == 0 {
+        return height;
+    }
+    let fit = u32::try_from(MAX_RAW_BYTES / row_bytes).unwrap_or(u32::MAX);
+    if height > fit && height - fit <= 2 {
+        fit
+    } else {
+        height
     }
 }
 
@@ -300,10 +410,12 @@ struct Staging {
 }
 
 impl Handler {
-    /// Copies the frame into the staging texture and hands it on.
+    /// Copies the frame into the staging texture and hands on its first `rows` rows.
     #[allow(unsafe_code)] // Direct3D 11 calls on the frame's own device and context.
-    fn read(&mut self, frame: &Frame, width: u32, height: u32) -> Result<(), &'static str> {
+    fn read(&mut self, frame: &Frame, rows: u32) -> Result<(), &'static str> {
         const UNREADABLE: &str = "Captured frame could not be read";
+        let (width, height) = (frame.width(), frame.height());
+        let rows = rows.min(height);
         let format = frame.desc().Format.0;
         let reusable = self.staging.as_ref().is_some_and(|staging| {
             (staging.width, staging.height, staging.format) == (width, height, format)
@@ -348,9 +460,9 @@ impl Handler {
             // SAFETY: Map gives `RowPitch` readable bytes for each of the texture's rows,
             // until the Unmap below.
             let source = unsafe {
-                std::slice::from_raw_parts(mapped.pData.cast::<u8>(), stride * height as usize)
+                std::slice::from_raw_parts(mapped.pData.cast::<u8>(), stride * rows as usize)
             };
-            self.flags.deliver(source, stride, width, height)
+            self.flags.deliver(source, stride, width, rows)
         };
         // SAFETY: mapped above. Then the work is sent on (Direct3D 11 frees what was
         // released only when its context is flushed).
@@ -385,13 +497,14 @@ impl GraphicsCaptureApiHandler for Handler {
         if !self.flags.due() {
             return Ok(());
         }
-        let (width, height) = (frame.width(), frame.height());
-        if let Err(error) = frame_bytes(width, height) {
+        let width = frame.width();
+        let rows = rows_within_limit(width, frame.height());
+        if let Err(error) = frame_bytes(width, rows) {
             self.flags.stop.store(true, Ordering::Release);
             control.stop();
             return Err(error);
         }
-        if let Err(error) = self.read(frame, width, height) {
+        if let Err(error) = self.read(frame, rows) {
             self.flags.stop.store(true, Ordering::Release);
             return Err(error);
         }
@@ -410,6 +523,8 @@ impl GraphicsCaptureApiHandler for Handler {
 pub(crate) struct Capture {
     started: Option<Started>,
     audio: Option<audio::Audio>,
+    /// Until the share takes it: what unfreezes a game in exclusive fullscreen.
+    watch: Option<Watch>,
 }
 
 /// A running capture, through either of Windows' two ways.
@@ -466,6 +581,7 @@ impl Capture {
             pending,
             cancel,
         } = outputs;
+        let freshness = Arc::new(fullscreen::Freshness::new());
         let flags = Flags {
             frames,
             recycle: Some(recycle),
@@ -475,28 +591,44 @@ impl Capture {
             interval: Duration::from_secs_f64(1.0 / f64::from(settings.fps)),
             once: false,
             pointer: None,
+            freshness: Some(freshness.clone()),
         };
-        let started = match settings.source {
+        let mut app = None;
+        let (started, target) = match settings.source {
             SourceId::Display(id) => {
-                start_display(find_monitor(id)?, settings.cursor, flags, &cancel)
+                let monitor = find_monitor(id)?;
+                let target = monitor.pointer_target();
+                (start_display(monitor, settings.cursor, flags, &cancel)?, target)
             }
             SourceId::Window(id) => {
-                start_item(find_window(id)?, settings.cursor, flags, &cancel).map(Started::Graphics)
+                let window = find_window(id)?;
+                let target = window.pointer_target();
+                app = audio::app_of(HWND(window.as_raw_hwnd()));
+                let started = start_item(window, settings.cursor, flags, &cancel)?;
+                (Started::Graphics(started), target)
             }
-            SourceId::Camera(_) => Err("A camera is not a screen source"),
-            SourceId::Portal | SourceId::X11Desktop => Err("That source can't be shared on Windows"),
-        }?;
+            SourceId::Camera(_) => return Err("A camera is not a screen source"),
+            SourceId::Portal | SourceId::X11Desktop => {
+                return Err("That source can't be shared on Windows");
+            }
+        };
         // System audio is best effort: without it (older Windows, no output device) the
         // video share continues and the transport sends no soundshare packets.
         let audio = audio.and_then(|send| {
-            audio::Audio::start(send, ready, audio_epoch)
+            audio::Audio::start(send, ready, audio_epoch, app)
                 .inspect_err(|error| log::warn!("Go Live: sharing without system audio ({error})"))
                 .ok()
         });
         Ok(Capture {
             started: Some(started),
             audio,
+            watch: Some(Watch::new(target, freshness)),
         })
+    }
+
+    /// What unfreezes a game in exclusive fullscreen, for the share to run (once).
+    pub(crate) fn take_watch(&mut self) -> Option<Watch> {
+        self.watch.take()
     }
 }
 
@@ -634,6 +766,7 @@ pub(crate) fn thumbnail(id: SourceId) -> Option<RawFrame> {
         interval: Duration::from_millis(1),
         once: true,
         pointer: None,
+        freshness: None,
     };
     let cancel = AtomicBool::new(false);
     let started = match id {
@@ -761,6 +894,7 @@ mod tests {
             interval: Duration::from_secs(1) / fps,
             once,
             pointer: None,
+            freshness: None,
         };
         (flags, received, stop)
     }
@@ -874,8 +1008,111 @@ mod tests {
     }
 
     #[test]
+    fn restored_size_respects_fullscreen_workaround() {
+        let full = Some((1920, 1080));
+        let work = Some((1920, 1040));
+        let normal = Some((800, 600));
+        assert_eq!(restored_dimensions(normal, false, full, work), normal);
+        assert_eq!(restored_dimensions(normal, true, full, work), work);
+        assert_eq!(restored_dimensions(full, true, full, work), full);
+        assert_eq!(restored_dimensions(Some((1920, 1081)), false, full, work), full);
+    }
+
+    #[test]
+    fn restored_dimensions_reject_invalid_rectangles() {
+        use windows::Win32::Foundation::RECT;
+        let mut rect = RECT { left: -1920, top: -20, right: 0, bottom: 1060 };
+        assert_eq!(dimensions(rect), Some((1920, 1080)));
+        rect.left = i32::MIN;
+        assert_eq!(dimensions(rect), None);
+        rect.left = 0;
+        assert_eq!(dimensions(rect), None);
+    }
+
+    /// A minimized window is shared at the size it comes back at, not at its 160x28 icon.
+    #[test]
+    #[allow(unsafe_code)]
+    #[ignore = "opens a desktop window"]
+    fn a_minimized_window_keeps_its_restored_size() {
+        use windows::Win32::{
+            Graphics::Gdi::{
+                GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+            },
+            UI::WindowsAndMessaging::{
+                CreateWindowExW, DestroyWindow, SW_SHOWMAXIMIZED, SW_SHOWMINNOACTIVE, ShowWindow,
+                WINDOW_EX_STYLE, WS_OVERLAPPEDWINDOW,
+            },
+        };
+        // SAFETY: a plain window of the system's STATIC class, owned by this test's thread
+        // and destroyed at its end.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                windows::core::w!("STATIC"),
+                windows::core::w!("RustCord minimized window test"),
+                WS_OVERLAPPEDWINDOW,
+                100,
+                100,
+                800,
+                600,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap();
+        let window = Window::from_raw_hwnd(hwnd.0);
+        // SAFETY: the window above, still alive.
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+        }
+        assert!(minimized(&window));
+        assert_ne!(
+            window.width().unwrap(),
+            800,
+            "Windows measures the minimized window's icon"
+        );
+        assert_eq!(window_size(&window), Some((800, 600)));
+
+        // Maximized, then minimized: it comes back filling its monitor's work area.
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: the window above; `info` is a correctly sized MONITORINFO.
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWMAXIMIZED);
+            let _ = ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+            assert!(
+                GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info)
+                    .as_bool()
+            );
+        }
+        let work = info.rcWork;
+        let expected = (
+            (work.right - work.left) as u32,
+            (work.bottom - work.top) as u32,
+        );
+        assert_eq!(window_size(&window), Some(expected));
+        // SAFETY: the window above, destroyed once.
+        unsafe { DestroyWindow(hwnd) }.unwrap();
+    }
+
+    #[test]
     fn source_names_end_on_utf8_boundaries() {
         let name = bounded_name(format!("{}é", "a".repeat(MAX_NAME_BYTES - 1)));
         assert_eq!(name.len(), MAX_NAME_BYTES - 1);
+    }
+
+    #[test]
+    fn a_4k_game_made_a_pixel_taller_loses_only_that_row() {
+        assert_eq!(rows_within_limit(3840, 2161), 2160);
+        assert_eq!(rows_within_limit(2160, 3841), 3840);
+        assert_eq!(rows_within_limit(2560, 1081), 1081);
+        // Far past the limit stays too big, and ends the share as before.
+        assert_eq!(rows_within_limit(3840, 2200), 2200);
+        assert!(frame_bytes(3840, rows_within_limit(3840, 2200)).is_err());
+        assert_eq!(rows_within_limit(0, 10), 10);
     }
 }

@@ -16,37 +16,6 @@ pub fn is_audio(filename: &str, content_type: Option<&str>) -> bool {
     [".mp3", ".wav", ".ogg", ".flac", ".m4a", ".aac"].iter().any(|e| f.ends_with(e))
 }
 
-/// A sound as 48 kHz mono samples at `gain` (FakeSoundboard sends it through the mic).
-pub fn decode_mono_48k(bytes: Arc<[u8]>, gain: f32) -> Option<Vec<f32>> {
-    let source = open(bytes).ok()?;
-    let channels = usize::from(source.channels().get()).max(1);
-    let rate = source.sample_rate().get();
-    let interleaved: Vec<f32> = source.take(48_000 * 30 * 2).collect();
-    let mono: Vec<f32> = interleaved.chunks(channels).map(|c| c.iter().sum::<f32>() / c.len() as f32).collect();
-    if mono.is_empty() || rate == 0 {
-        return None;
-    }
-    let gain = gain.clamp(0.0, 2.0);
-    if rate == 48_000 {
-        return Some(mono.into_iter().map(|s| s * gain).collect());
-    }
-    // Linear resampling: plenty for a short effect that Opus re-encodes anyway.
-    let step = f64::from(rate) / 48_000.0;
-    let out_len = (mono.len() as f64 / step) as usize;
-    Some(
-        (0..out_len)
-            .map(|i| {
-                let pos = i as f64 * step;
-                let j = pos as usize;
-                let frac = (pos - j as f64) as f32;
-                let a = mono[j.min(mono.len() - 1)];
-                let b = mono[(j + 1).min(mono.len() - 1)];
-                (a + (b - a) * frac) * gain
-            })
-            .collect(),
-    )
-}
-
 /// Decode audio bytes. Symphonia can't always sniff a bare MP3 (no ID3 tag, which
 /// is how Discord serves soundboard sounds), so retry with format hints.
 /// always pass byte length + seekable so duration + seeking work on MP3s
@@ -193,7 +162,7 @@ pub struct AudioPlayer {
     output: Option<MixerDeviceSink>,
     /// Sounds started and left to play out (cues, the soundboard): kept to
     /// know when the output falls quiet.
-    effects: Vec<Sink>,
+    effects: Vec<(Option<u64>, Sink)>,
     /// Since when nothing has played (see [`OUTPUT_IDLE`]).
     quiet_since: Option<Instant>,
     /// A track that sat paused when the speakers were closed: (url, where it
@@ -206,7 +175,13 @@ pub struct AudioPlayer {
     pub waiting_for: Option<String>,
     /// Where to begin a track whose waveform was clicked before it was playing.
     pub start_at: Option<(String, f32)>,
-    pub muted: bool,
+    /// The volume and mute a player opens with: the last ones set in any
+    /// player (Discord web's `MediaPlayerVolume`, kept in prefs).
+    pub remembered: MediaVolume,
+    /// Each player's own volume and mute by URL, taken from `remembered` when
+    /// the player is first shown. As on Discord, muting one of several files
+    /// leaves the others as they were. (Filled while drawing, hence the cell.)
+    players: std::cell::RefCell<HashMap<String, MediaVolume>>,
     /// Discord's own sounds by their name in Discord's client ("user_join"…),
     /// downloaded from Discord once and kept in the cache folder.
     cue_sounds: HashMap<&'static str, Arc<[u8]>>,
@@ -228,6 +203,9 @@ pub enum Cue {
     Join,
     /// You left (or lost) the call: Discord's "disconnect".
     Leave,
+    /// Push to Talk's key went down / up while you're unmuted in a call.
+    PttStart,
+    PttStop,
     /// Someone else joined the call you're in.
     UserJoin,
     UserLeave,
@@ -248,13 +226,15 @@ pub enum Cue {
 }
 
 impl Cue {
-    pub const ALL: [Cue; 15] = [
+    pub const ALL: [Cue; 17] = [
         Cue::Mute,
         Cue::Unmute,
         Cue::Deafen,
         Cue::Undeafen,
         Cue::Join,
         Cue::Leave,
+        Cue::PttStart,
+        Cue::PttStop,
         Cue::UserJoin,
         Cue::UserLeave,
         Cue::UserMoved,
@@ -267,8 +247,8 @@ impl Cue {
     ];
 
     /// Every sound RustCord plays: the voice cues above and the message sound.
-    pub const FILES: [Cue; 16] = {
-        let mut files = [Cue::Message; 16];
+    pub const FILES: [Cue; 18] = {
+        let mut files = [Cue::Message; 18];
         let mut i = 0;
         while i < Cue::ALL.len() {
             files[i] = Cue::ALL[i];
@@ -287,6 +267,9 @@ impl Cue {
             Cue::Undeafen => ("undeafen", "b150f03c89944403"),
             Cue::Join | Cue::UserJoin => ("user_join", "b135ff6c8e091b43"),
             Cue::Leave => ("disconnect", "dd0911025fe00b2e"),
+            // (Read from Discord web's bundle, 2026-12-18.)
+            Cue::PttStart => ("ptt_start", "f5c8ec31889c5317"),
+            Cue::PttStop => ("ptt_stop", "34b5969be3a063ba"),
             Cue::UserLeave => ("user_leave", "7b9a183742515fc2"),
             Cue::UserMoved => ("user_moved", "4003230e4086b680"),
             Cue::StreamStarted => ("stream_started", "abe52a3c92953edb"),
@@ -329,6 +312,8 @@ impl Cue {
             Cue::Undeafen => "Undeafen",
             Cue::Join | Cue::UserJoin => "User Join",
             Cue::Leave => "Voice Disconnected",
+            Cue::PttStart => "PTT Activate",
+            Cue::PttStop => "PTT Deactivate",
             Cue::UserLeave => "User Leave",
             Cue::UserMoved => "User Moved",
             Cue::StreamStarted => "Stream Started",
@@ -352,6 +337,47 @@ impl Cue {
     }
 }
 
+/// A media player's volume: where its slider is (0 to 1) and whether it's
+/// muted. Discord web plays it at slider^2.8 of full volume (its
+/// perceptual curve, `w` in its bundle), so the slider's middle is quiet.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MediaVolume {
+    pub level: f32,
+    pub muted: bool,
+}
+
+impl Default for MediaVolume {
+    fn default() -> Self {
+        MediaVolume { level: 1.0, muted: false }
+    }
+}
+
+/// Discord's slider-to-volume curve: slider^2.8.
+pub fn amplitude(level: f32) -> f32 {
+    let p = level.clamp(0.0, 1.0);
+    if p <= 0.0 {
+        0.0
+    } else {
+        p.powf(2.8)
+    }
+}
+
+impl MediaVolume {
+    /// What the sound is multiplied by.
+    pub fn gain(self) -> f32 {
+        if self.muted {
+            0.0
+        } else {
+            amplitude(self.level)
+        }
+    }
+
+    /// Silent: muted, or the slider at the bottom (Discord's crossed-out speaker).
+    pub fn silent(self) -> bool {
+        self.muted || self.level <= 0.0
+    }
+}
+
 pub struct TrackState {
     pub playing: bool,
     pub loading: bool,
@@ -360,6 +386,11 @@ pub struct TrackState {
 }
 
 impl AudioPlayer {
+    /// A player whose files open at `remembered`.
+    pub fn with_volume(remembered: MediaVolume) -> Self {
+        AudioPlayer { remembered, ..Default::default() }
+    }
+
     pub fn state(&self, url: &str) -> TrackState {
         let loading = self.waiting_for.as_deref() == Some(url);
         match self.current.as_ref().filter(|p| p.url == url) {
@@ -401,7 +432,7 @@ impl AudioPlayer {
         let duration = source.total_duration();
 
         let sink = Sink::connect_new(output.mixer());
-        sink.set_volume(if self.muted { 0.0 } else { 1.0 });
+        sink.set_volume(self.volume(url).gain());
         sink.append(source);
         sink.play(); // force start - connect_new can leave it paused on first open
         // Parked when the speakers closed: on from where it was.
@@ -502,15 +533,55 @@ impl AudioPlayer {
         }
     }
 
-    pub fn toggle_mute(&mut self) {
-        self.muted = !self.muted;
-        if let Some(p) = &self.current {
-            p.sink.set_volume(if self.muted { 0.0 } else { 1.0 });
+    /// The volume of the player for `url`.
+    pub fn volume(&self, url: &str) -> MediaVolume {
+        let mut players = self.players.borrow_mut();
+        if let Some(v) = players.get(url) {
+            return *v;
+        }
+        // (Kept for the last few hundred players only; the ones on screen
+        // start again from the remembered volume.)
+        if players.len() >= 256 {
+            players.clear();
+        }
+        players.insert(url.to_string(), self.remembered);
+        self.remembered
+    }
+
+    /// Mute or unmute the player for `url` (only that one).
+    pub fn toggle_mute(&mut self, url: &str) {
+        let mut v = self.volume(url);
+        v.muted = !v.muted;
+        // Unmuted at the bottom of the slider: back up, or nothing would play.
+        if !v.muted && v.level <= 0.0 {
+            v.level = 1.0;
+        }
+        self.set_player_volume(url, v);
+    }
+
+    /// The slider of the player for `url` moved to `level`: moving it
+    /// unmutes, as on Discord.
+    pub fn set_level(&mut self, url: &str, level: f32) {
+        self.set_player_volume(url, MediaVolume { level: level.clamp(0.0, 1.0), muted: false });
+    }
+
+    fn set_player_volume(&mut self, url: &str, v: MediaVolume) {
+        // The next player opens like this one (a slider pulled to the bottom
+        // is remembered as muted, keeping the last real volume).
+        self.remembered = MediaVolume { level: if v.level > 0.0 { v.level } else { self.remembered.level }, muted: v.silent() };
+        self.players.get_mut().insert(url.to_string(), v);
+        if let Some(p) = self.current.as_ref().filter(|p| p.url == url) {
+            p.sink.set_volume(v.gain());
         }
     }
 
     /// Play a soundboard sound (fire and forget; several may overlap).
     pub fn play_effect(&mut self, bytes: Arc<[u8]>, volume: f32) {
+        self.play_user_effect(bytes, volume, None);
+    }
+
+    /// Keep a soundboard sound's sender so muting them stops it immediately.
+    pub fn play_user_effect(&mut self, bytes: Arc<[u8]>, volume: f32, user: Option<u64>) {
         if self.output.is_none() {
             match DeviceSinkBuilder::open_default_sink() {
                 Ok(mut out) => {
@@ -529,13 +600,25 @@ impl AudioPlayer {
                 let sink = Sink::connect_new(output.mixer());
                 sink.set_volume(volume.clamp(0.0, 2.0));
                 sink.append(source);
-                self.effects.push(sink);
+                self.effects.push((user, sink));
             }
             Err(e) => {
                 let magic: String = bytes.iter().take(12).map(|b| if b.is_ascii_graphic() { *b as char } else { '.' }).collect();
                 log::warn!("soundboard: can't decode the sound ({} bytes, starts {magic:?}): {e}", bytes.len());
             }
         }
+    }
+
+    /// Stop only this person's soundboard effects, preserving cues and other users.
+    pub fn stop_user_effects(&mut self, user: u64) {
+        self.effects.retain(|(sender, sink)| {
+            if *sender == Some(user) {
+                sink.stop();
+                false
+            } else {
+                true
+            }
+        });
     }
 
     /// Load Discord's cached sounds; returns the URLs of those still to download.
@@ -601,7 +684,7 @@ impl AudioPlayer {
         let sink = Sink::connect_new(output.mixer());
         sink.set_volume(cue.gain(volume));
         sink.append(decoder);
-        self.effects.push(sink);
+        self.effects.push((None, sink));
     }
 
     /// The looping call sound that should be playing now (`None`: silence). Cheap to call
@@ -634,7 +717,7 @@ impl AudioPlayer {
     /// and plays on from there. Returns how long until it should be looked
     /// at again.
     pub fn release_idle_output(&mut self, others: bool) -> Option<Duration> {
-        self.effects.retain(|s| !s.empty());
+        self.effects.retain(|(_, s)| !s.empty());
         let playing = self.current.as_ref().is_some_and(|p| !p.sink.empty() && !p.sink.is_paused());
         let busy = others || playing || self.ring.is_some() || !self.effects.is_empty() || self.waiting_for.is_some();
         if self.output.is_none() || busy {
@@ -656,6 +739,60 @@ impl AudioPlayer {
     }
 }
 
+/// The longest a sound sent through the mic can be: Discord's soundboard
+/// sounds are at most 5.2 s.
+const MIC_SOUND_MAX_SECONDS: u32 = 10;
+
+/// A soundboard file made ready for the call's microphone (the MicSoundboard
+/// plugin): decoded whole, mono, 48 kHz, `gain` applied. Runs before the
+/// sound plays, off the audio threads, so the audio worker only adds it.
+pub fn mic_sound(bytes: Arc<[u8]>, gain: f32) -> Result<Vec<f32>, String> {
+    let mut source = open(bytes)?;
+    let (channels, rate) = (source.channels(), source.sample_rate());
+    let most = (MIC_SOUND_MAX_SECONDS * rate.get()) as usize * usize::from(channels.get());
+    let mut samples = Vec::new();
+    // Sample by sample, one span at a time: a file whose format changes part
+    // way (rare) is cut there.
+    let mut left = source.current_span_len();
+    while samples.len() < most {
+        if left == Some(0) {
+            if source.channels() != channels || source.sample_rate() != rate {
+                break;
+            }
+            left = source.current_span_len().filter(|n| *n > 0);
+        }
+        let Some(sample) = source.next() else { break };
+        samples.push(sample);
+        if let Some(n) = left.as_mut() {
+            *n = n.saturating_sub(1);
+        }
+    }
+    Ok(to_mono_48k(&samples, usize::from(channels.get()), rate.get(), gain))
+}
+
+/// Interleaved samples (`channels` to a frame, `rate` frames a second) as
+/// mono 48 kHz times `gain`: the channels averaged, the rate changed by
+/// linear interpolation. Samples that aren't numbers become silence.
+pub fn to_mono_48k(samples: &[f32], channels: usize, rate: u32, gain: f32) -> Vec<f32> {
+    let channels = channels.max(1);
+    let mono: Vec<f32> = samples.chunks_exact(channels).map(|frame| frame.iter().map(|s| if s.is_finite() { *s } else { 0.0 }).sum::<f32>() / channels as f32 * gain).collect();
+    let target = voice::OPUS_RATE;
+    if rate == target || rate == 0 || mono.len() < 2 {
+        return mono;
+    }
+    // Where each output sample falls in the input, in input samples.
+    let step = f64::from(rate) / f64::from(target);
+    let len = ((mono.len() - 1) as f64 / step) as usize + 1;
+    (0..len)
+        .map(|i| {
+            let at = i as f64 * step;
+            let first = at as usize;
+            let next = mono.get(first + 1).copied().unwrap_or(mono[first]);
+            mono[first] + (next - mono[first]) * (at - first as f64) as f32
+        })
+        .collect()
+}
+
 pub fn fmt_time(d: Duration) -> String {
     let s = d.as_secs();
     format!("{}:{:02}", s / 60, s % 60)
@@ -664,6 +801,18 @@ pub fn fmt_time(d: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn soundboard_mute_stops_only_the_selected_users_effects() {
+        let (mixer, _source) = rodio::mixer::mixer(ChannelCount::new(2).unwrap(), SampleRate::new(48_000).unwrap());
+        let mut audio = AudioPlayer::default();
+        for user in [Some(7), Some(8), None, Some(7)] {
+            audio.effects.push((user, Sink::connect_new(&mixer)));
+        }
+        audio.stop_user_effects(7);
+        assert_eq!(audio.effects.iter().map(|(user, _)| *user).collect::<Vec<_>>(), [Some(8), None]);
+    }
+
 
     #[test]
     fn a_waveform_is_drawn_with_as_many_bars_as_fit() {
@@ -699,5 +848,104 @@ mod tests {
         assert_eq!(Cue::FILES[..Cue::ALL.len()], Cue::ALL);
         assert_eq!(Cue::from_url(&Cue::Message.url()), Some(Cue::Message));
         assert_eq!(Cue::from_url("https://discord.com/assets/other.mp3"), None);
+    }
+
+    /// Equal to within float rounding.
+    fn close(got: &[f32], want: &[f32]) -> bool {
+        got.len() == want.len() && got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-6)
+    }
+
+    #[test]
+    fn mic_sounds_are_mono_48k_at_their_volume() {
+        // Mono at 48 kHz: only the volume changes.
+        assert!(close(&to_mono_48k(&[0.5, -0.5, 1.0], 1, 48_000, 0.5), &[0.25, -0.25, 0.5]));
+        // Stereo: each frame's channels averaged.
+        assert!(close(&to_mono_48k(&[0.2, 0.4, -1.0, 1.0, 0.6, 0.6], 2, 48_000, 1.0), &[0.3, 0.0, 0.6]));
+        assert!(close(&to_mono_48k(&[0.2, 0.4, 0.9], 2, 48_000, 1.0), &[0.3]), "a broken last frame is left out");
+        // Not numbers: silence.
+        assert!(close(&to_mono_48k(&[f32::NAN, 0.5, f32::INFINITY], 1, 48_000, 1.0), &[0.0, 0.5, 0.0]));
+        // 24 kHz up to 48: twice as many samples, the new ones half way between.
+        assert!(close(&to_mono_48k(&[0.0, 1.0, 0.0], 1, 24_000, 1.0), &[0.0, 0.5, 1.0, 0.5, 0.0]));
+        // 96 kHz down to 48: every other sample.
+        assert!(close(&to_mono_48k(&[0.1, 0.2, 0.3, 0.4, 0.5], 1, 96_000, 1.0), &[0.1, 0.3, 0.5]));
+        // 44.1 kHz: one second is one second at 48 kHz.
+        let second = to_mono_48k(&vec![0.1; 44_100], 1, 44_100, 1.0);
+        assert!((second.len() as i64 - 48_000).abs() <= 1, "{}", second.len());
+        assert!(second.iter().all(|s| (*s - 0.1).abs() < 1e-6));
+        // Stereo 44.1 kHz with a volume.
+        let both = to_mono_48k(&[0.4, 0.0].repeat(441), 2, 44_100, 0.5);
+        assert!((both.len() as i64 - 480).abs() <= 1 && both.iter().all(|s| (*s - 0.1).abs() < 1e-6));
+        assert!(to_mono_48k(&[], 2, 44_100, 1.0).is_empty());
+    }
+
+    /// A WAV file in memory: `channels` × `rate` 16-bit samples of `value`.
+    fn wav(channels: u16, rate: u32, frames: usize, value: i16) -> Vec<u8> {
+        let data = frames * usize::from(channels) * 2;
+        let mut w = Vec::with_capacity(44 + data);
+        w.extend_from_slice(b"RIFF");
+        w.extend_from_slice(&(36 + data as u32).to_le_bytes());
+        w.extend_from_slice(b"WAVEfmt ");
+        w.extend_from_slice(&16u32.to_le_bytes());
+        w.extend_from_slice(&1u16.to_le_bytes());
+        w.extend_from_slice(&channels.to_le_bytes());
+        w.extend_from_slice(&rate.to_le_bytes());
+        w.extend_from_slice(&(rate * u32::from(channels) * 2).to_le_bytes());
+        w.extend_from_slice(&(channels * 2).to_le_bytes());
+        w.extend_from_slice(&16u16.to_le_bytes());
+        w.extend_from_slice(b"data");
+        w.extend_from_slice(&(data as u32).to_le_bytes());
+        for _ in 0..frames * usize::from(channels) {
+            w.extend_from_slice(&value.to_le_bytes());
+        }
+        w
+    }
+
+    #[test]
+    fn a_sound_file_is_decoded_for_the_mic() {
+        // Half a second of stereo at 44.1 kHz, at half scale.
+        let bytes: Arc<[u8]> = Arc::from(wav(2, 44_100, 22_050, 16_384));
+        let samples = mic_sound(bytes, 0.5).expect("decodes");
+        assert!((samples.len() as i64 - 24_000).abs() <= 1, "{}", samples.len());
+        assert!(samples.iter().all(|s| (*s - 0.25).abs() < 1e-3), "volume applied");
+        // Longer than ten seconds: cut there.
+        let long: Arc<[u8]> = Arc::from(wav(1, 8_000, 8_000 * 12, 100));
+        let cut = mic_sound(long, 1.0).expect("decodes").len() as i64;
+        assert!((cut - 48_000 * 10).abs() <= 6, "{cut}");
+        assert!(mic_sound(Arc::from(&b"not a sound"[..]), 1.0).is_err());
+    }
+
+    /// Decoding a 5 s soundboard-sized sound for the mic (stereo 44.1 kHz):
+    /// `cargo test -p rustcord --release -- --ignored --nocapture mic_sound_decode_cost`.
+    #[test]
+    #[ignore]
+    fn mic_sound_decode_cost() {
+        let bytes: Arc<[u8]> = Arc::from(wav(2, 44_100, 44_100 * 5, 8_000));
+        let start = Instant::now();
+        let rounds = 20u32;
+        for _ in 0..rounds {
+            std::hint::black_box(mic_sound(bytes.clone(), 1.0).expect("decodes"));
+        }
+        println!("mic sound: a 5 s stereo 44.1 kHz WAV decoded in {:?}", start.elapsed() / rounds);
+    }
+
+    #[test]
+    fn each_player_keeps_its_own_volume() {
+        let mut a = AudioPlayer::with_volume(MediaVolume { level: 0.8, muted: false });
+        // Muting one of a message's files leaves the others as they were.
+        assert!(!a.volume("two.mp3").muted);
+        a.toggle_mute("one.mp3");
+        assert!(a.volume("one.mp3").muted);
+        assert!(!a.volume("two.mp3").muted, "a player already shown keeps its own state");
+        a.set_level("two.mp3", 0.5);
+        assert!(a.volume("one.mp3").muted);
+        assert_eq!(a.volume("two.mp3"), MediaVolume { level: 0.5, muted: false });
+        // A player opened next starts where the last change left off.
+        assert_eq!(a.volume("three.mp3"), MediaVolume { level: 0.5, muted: false });
+        // The slider pulled to the bottom: silent, remembered as muted at the last real level.
+        a.set_level("two.mp3", 0.0);
+        assert!(a.volume("two.mp3").silent());
+        assert_eq!(a.remembered, MediaVolume { level: 0.5, muted: true });
+        // Discord's curve: half way up is about 14 % of full volume.
+        assert!((MediaVolume { level: 0.5, muted: false }.gain() - 0.1436).abs() < 0.001);
     }
 }

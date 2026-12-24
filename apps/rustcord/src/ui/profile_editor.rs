@@ -150,9 +150,9 @@ const BIO_PROMPTS: [&str; 10] = [
 #[derive(Clone, Debug, Default)]
 pub struct Picture {
     /// The `data:` URI Discord is sent.
-    data: Arc<str>,
+    pub(super) data: Arc<str>,
     /// Its name in egui's image cache, which the preview draws it by.
-    uri: String,
+    pub(super) uri: String,
     animated: bool,
 }
 
@@ -568,7 +568,7 @@ fn product_thumbnail(product: &Value) -> Option<String> {
 }
 
 /// Ask for an image file and keep it for the preview and the save.
-fn pick_picture(ctx: &egui::Context) -> Option<Picture> {
+pub(super) fn pick_picture(ctx: &egui::Context) -> Option<Picture> {
     let path = rfd::FileDialog::new().add_filter("Image", &["png", "jpg", "jpeg", "gif", "webp"]).pick_file()?;
     let bytes = std::fs::read(&path).ok()?;
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("png").to_ascii_lowercase();
@@ -650,7 +650,8 @@ impl RustCord {
             return;
         }
         if self.profile_editor.unsaved() {
-            self.toast(crate::i18n::tr("Careful — you have unsaved changes!"), true);
+            // Discord's save bar shakes and turns red instead.
+            super::server_settings::nag_save_bar(&self.ctx);
             return;
         }
         let owned = self.profile_editor.owned.take();
@@ -853,7 +854,7 @@ impl RustCord {
         if self.profile_editor.failed {
             return;
         }
-        self.toast(crate::i18n::tr("Profile saved."), false);
+        // (No toast: the save bar going away says it, as on Discord.)
         // Fetched again once Discord has it, not when Save is pressed (an
         // earlier answer would hold the old pronouns and bio).
         if let Some(key) = self.profile_editor.key.take() {
@@ -1338,7 +1339,7 @@ impl RustCord {
         let was_set = d.style.is_some();
         let mut style = d.style.take().unwrap_or_else(|| DisplayNameStyle { font_id: 11, effect_id: 1, colors: vec![BRAND] });
         let mut changed = false;
-        ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+        crate::ui::scroll::vertical().max_height(360.0).show(ui, |ui| {
             ui.label(RichText::new(crate::i18n::tr("Font")).size(12.0).color(t.header_secondary));
             ui.horizontal_wrapped(|ui| {
                 for (id, name) in FONTS {
@@ -1396,7 +1397,7 @@ impl RustCord {
         };
         let mut pick: Option<Option<Cosmetic>> = None;
         let none = crate::i18n::tr("None");
-        ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+        crate::ui::scroll::vertical().max_height(300.0).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
                 let (r, resp) = tile(ui, size, none, worn.is_none());

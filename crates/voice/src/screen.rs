@@ -151,6 +151,10 @@ pub(crate) struct Settings {
     pub cursor: bool,
     /// Share system audio with the screen; call microphone settings are independent.
     pub audio: bool,
+    /// The window is a game's: when the game replaces it, its new one is shared
+    /// ([`crate::ScreenSource::game`]).
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub follow: bool,
 }
 impl Settings {
     /// The encoded size for a source and a quality: at most `max_height` tall (0 keeps the
@@ -193,6 +197,7 @@ impl Settings {
             },
             cursor: true,
             audio,
+            follow: false,
         };
         if !settings.valid() {
             return Err("Screen sharing is unavailable for these settings");
@@ -414,12 +419,14 @@ pub(crate) struct Worker {
 impl Worker {
     /// Start capturing. A portal source captures `pick`, or asks the desktop when there is
     /// none. Previews go to `preview` (whose wake tells the application), one each time
-    /// `preview_wanted` is set, at most every 66 ms.
+    /// `preview_wanted` is set, at most every 66 ms. `followed` is given the window a share
+    /// goes on in, once its game has replaced the one that was picked (else 0).
     pub fn start(
         settings: Settings,
         pick: Option<Pick>,
         preview: VideoSink,
         preview_wanted: Arc<AtomicBool>,
+        followed: Arc<AtomicU64>,
     ) -> Result<(Self, Video), &'static str> {
         // macOS: cameras only (experimental), no screens.
         let supported = cfg!(any(target_os = "windows", target_os = "linux"))
@@ -456,6 +463,7 @@ impl Worker {
             audio_epoch: audio_epoch.clone(),
             preview,
             preview_wanted,
+            followed,
         };
         let worker_failure = failure.clone();
         std::thread::Builder::new()
@@ -544,6 +552,8 @@ struct Shared {
     audio_epoch: Arc<AtomicU64>,
     preview: VideoSink,
     preview_wanted: Arc<AtomicBool>,
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    followed: Arc<AtomicU64>,
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
@@ -576,6 +586,9 @@ struct Capturing {
     stopped: Arc<AtomicBool>,
     /// A picture the encoder has not taken yet; the capture skips pictures meanwhile.
     pending: Arc<AtomicBool>,
+    /// Windows: unfreezes a game whose exclusive fullscreen froze the picture.
+    #[cfg(target_os = "windows")]
+    fullscreen: Option<capture::Watch>,
     /// Dropping it ends the capture.
     _source: Box<dyn std::any::Any>,
 }
@@ -591,6 +604,8 @@ impl Capturing {
         let (recycle, recycled) = std::sync::mpsc::sync_channel::<Vec<u8>>(2);
         let stopped = Arc::new(AtomicBool::new(false));
         let pending = Arc::new(AtomicBool::new(false));
+        #[cfg(target_os = "windows")]
+        let mut fullscreen = None;
         let source: Box<dyn std::any::Any> = match settings.source {
             SourceId::Camera(id) => {
                 let _ = audio;
@@ -607,19 +622,23 @@ impl Capturing {
                 )?)
             }
             #[cfg(target_os = "windows")]
-            _ => Box::new(capture::Capture::start(
-                settings,
-                capture::Outputs {
-                    frames: frames_send,
-                    recycle: recycled,
-                    audio: audio.filter(|_| settings.audio),
-                    stop: stopped.clone(),
-                    ready: shared.ready.clone(),
-                    audio_epoch: shared.audio_epoch.clone(),
-                    pending: pending.clone(),
-                    cancel: shared.stop.clone(),
-                },
-            )?),
+            _ => {
+                let mut capture = capture::Capture::start(
+                    settings,
+                    capture::Outputs {
+                        frames: frames_send,
+                        recycle: recycled,
+                        audio: audio.filter(|_| settings.audio),
+                        stop: stopped.clone(),
+                        ready: shared.ready.clone(),
+                        audio_epoch: shared.audio_epoch.clone(),
+                        pending: pending.clone(),
+                        cancel: shared.stop.clone(),
+                    },
+                )?;
+                fullscreen = capture.take_watch();
+                Box::new(capture)
+            }
             #[cfg(not(target_os = "windows"))]
             _ => {
                 let _ = audio;
@@ -631,6 +650,8 @@ impl Capturing {
             recycle,
             stopped,
             pending,
+            #[cfg(target_os = "windows")]
+            fullscreen,
             _source: source,
         })
     }
@@ -640,6 +661,142 @@ impl Capturing {
 impl Drop for Capturing {
     fn drop(&mut self) {
         self.stopped.store(true, Ordering::Release);
+    }
+}
+
+/// Takes a screen or window up again when its capture ends by itself: a game going
+/// fullscreen changes the screen's mode, or closes its window and opens another (#578).
+#[cfg(target_os = "windows")]
+struct Resume {
+    window: Option<capture::Followed>,
+    /// Whether a new window of the application may take its place.
+    follow: bool,
+    /// The latest times it was taken up again.
+    times: Vec<std::time::Instant>,
+}
+
+#[cfg(target_os = "windows")]
+impl Resume {
+    /// How long to look for it, and how often.
+    const PATIENCE: std::time::Duration = std::time::Duration::from_secs(6);
+    const PAUSE: std::time::Duration = std::time::Duration::from_millis(200);
+    /// A capture that keeps ending is given up after this many in a minute.
+    const MOST: usize = 5;
+
+    fn new(settings: Settings) -> Self {
+        Self {
+            window: match settings.source {
+                SourceId::Window(id) => capture::Followed::new(id),
+                _ => None,
+            },
+            follow: settings.follow,
+            times: Vec::new(),
+        }
+    }
+
+    fn tick(&mut self) {
+        if let Some(window) = &mut self.window {
+            window.tick();
+        }
+    }
+
+    /// The capture that carries on, or `None` when the share is `over` meanwhile.
+    fn again(
+        &mut self,
+        settings: &mut Settings,
+        shared: &Shared,
+        audio: &Option<tokio::sync::mpsc::Sender<AudioChunk>>,
+        over: impl Fn() -> bool,
+    ) -> Result<Option<Capturing>, &'static str> {
+        const ENDED: &str = "The selected screen or window stopped sharing";
+        let lost = std::time::Instant::now();
+        self.times
+            .retain(|at| lost.duration_since(*at) < std::time::Duration::from_secs(60));
+        if self.times.len() >= Self::MOST {
+            return Err(ENDED);
+        }
+        self.times.push(lost);
+        while lost.elapsed() < Self::PATIENCE {
+            if over() {
+                return Ok(None);
+            }
+            let source = match settings.source {
+                SourceId::Window(_) => self
+                    .window
+                    .as_ref()
+                    .and_then(|window| window.window(self.follow))
+                    .map(SourceId::Window),
+                source => Some(source),
+            };
+            if let Some(source) = source {
+                let next = Settings { source, ..*settings };
+                if let Ok(capture) = Capturing::start(next, shared, audio.clone()) {
+                    log::info!(
+                        "Go Live: the capture ended by itself; {} after {} ms",
+                        if source == settings.source { "taken up again" } else { "following the application's new window" },
+                        lost.elapsed().as_millis()
+                    );
+                    if source != settings.source
+                        && let SourceId::Window(id) = source
+                    {
+                        self.window = capture::Followed::new(id);
+                        shared.followed.store(id, Ordering::Release);
+                    }
+                    *settings = next;
+                    return Ok(Some(capture));
+                }
+            }
+            std::thread::sleep(Self::PAUSE);
+        }
+        Err(ENDED)
+    }
+}
+
+/// Windows already paces screen pictures before GPU readback. A slow readback followed
+/// by a fast one can deliver two on-time pictures close together. Only cameras and
+/// repeats of the last picture for a keyframe request need pacing here.
+#[cfg(any(test, target_os = "windows", target_os = "macos"))]
+fn encode_due(
+    settings: Settings,
+    fresh: bool,
+    now: std::time::Instant,
+    next: &mut std::time::Instant,
+) -> bool {
+    use std::time::Duration;
+    let interval = Duration::from_secs_f64(1.0 / f64::from(settings.fps));
+    if fresh && matches!(settings.source, SourceId::Window(_) | SourceId::Display(_)) {
+        *next = now + interval;
+    } else {
+        if now + Duration::from_millis(2) < *next {
+            return false;
+        }
+        *next = (*next + interval).max(now + interval / 2);
+    }
+    true
+}
+
+/// Keep the last picture (including its pointer) pending if it arrives inside the
+/// preview interval. A receive timeout can then publish it once if the desktop goes still.
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[derive(Default)]
+struct PreviewPacer {
+    last: Option<std::time::Instant>,
+    pending: bool,
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+impl PreviewPacer {
+    fn due(&mut self, fresh: bool, now: std::time::Instant, wanted: &AtomicBool) -> bool {
+        self.pending |= fresh;
+        if !self.pending
+            || self.last.is_some_and(|at| now.duration_since(at) < PREVIEW_INTERVAL)
+            || !wanted.swap(false, Ordering::AcqRel)
+        {
+            return false;
+        }
+        self.pending = false;
+        self.last = Some(now);
+        true
     }
 }
 
@@ -669,19 +826,25 @@ fn encode_loop(
     // RTP timestamps count from the start of this share, across changes of what it shows.
     let origin = Instant::now();
     let mut capture = Capturing::start(settings, shared, audio.clone())?;
+    #[cfg(target_os = "windows")]
+    let mut resume = Resume::new(settings);
     let mut encoding: Option<ScreenEncoder> = None;
     let mut first_frame_deadline = Some(Instant::now() + Duration::from_secs(15));
     let mut next_frame = Instant::now();
     let mut latest_frame: Option<RawFrame> = None;
     let mut publisher = Publisher::new(preview.clone());
-    let mut last_preview: Option<Instant> = None;
+    let mut preview_pacer = PreviewPacer::default();
 
     while !stop.load(Ordering::Acquire) && !send.is_closed() {
+        let mut switched = false;
         if let Ok((next, _, reply)) = changes.try_recv() {
             // The old capture ends before the new one starts: Windows 10 duplicates a screen
             // for one capture at a time.
             drop(capture);
             let started = Capturing::start(next, shared, audio.clone());
+            if started.is_ok() {
+                shared.followed.store(0, Ordering::Release);
+            }
             let _ = reply.send(started.as_ref().map(|_| ()).map_err(|error| *error));
             capture = match started {
                 Ok(started) => {
@@ -691,6 +854,29 @@ fn encode_loop(
                 // What was shared before carries on; if even that fails, the share ends.
                 Err(_) => Capturing::start(settings, shared, audio.clone())?,
             };
+            switched = true;
+            #[cfg(target_os = "windows")]
+            {
+                resume = Resume::new(settings);
+            }
+        } else if capture.stopped.load(Ordering::Acquire) {
+            if matches!(settings.source, SourceId::Camera(_)) {
+                return Err("The camera stopped; it may have been unplugged");
+            }
+            #[cfg(not(target_os = "windows"))]
+            return Err("The selected screen or window stopped sharing");
+            #[cfg(target_os = "windows")]
+            {
+                drop(capture);
+                let over = || stop.load(Ordering::Acquire) || send.is_closed();
+                match resume.again(&mut settings, shared, &audio, over)? {
+                    Some(again) => capture = again,
+                    None => return Ok(()),
+                }
+                switched = true;
+            }
+        }
+        if switched {
             // A new size or rate needs a new encoder, which starts with a keyframe; system
             // audio from the old capture is left behind.
             audio_epoch.fetch_add(1, Ordering::AcqRel);
@@ -700,15 +886,9 @@ fn encode_loop(
             encoding = None;
             keyframe.store(true, Ordering::Release);
             latest_frame = None;
+            preview_pacer = PreviewPacer::default();
             first_frame_deadline = Some(Instant::now() + Duration::from_secs(15));
             next_frame = Instant::now();
-        }
-        if capture.stopped.load(Ordering::Acquire) {
-            return Err(if matches!(settings.source, SourceId::Camera(_)) {
-                "The camera stopped; it may have been unplugged"
-            } else {
-                "The selected screen or window stopped sharing"
-            });
         }
         let frame = match capture.frames.recv_timeout(Duration::from_millis(100)) {
             Ok(frame) => {
@@ -716,9 +896,19 @@ fn encode_loop(
                 Some(frame)
             }
             Err(_) if stop.load(Ordering::Acquire) || send.is_closed() => break,
+            // The capture has just ended by itself: seen to above.
+            Err(mpsc::RecvTimeoutError::Disconnected) if capture.stopped.load(Ordering::Acquire) => {
+                continue;
+            }
             Err(mpsc::RecvTimeoutError::Timeout)
                 if first_frame_deadline.is_none_or(|deadline| Instant::now() < deadline) =>
             {
+                None
+            }
+            // A game picked from RustCord is minimized until the switch back to it.
+            #[cfg(target_os = "windows")]
+            Err(mpsc::RecvTimeoutError::Timeout) if capture::source_minimized(settings.source) => {
+                first_frame_deadline = Some(Instant::now() + Duration::from_secs(15));
                 None
             }
             Err(_) => {
@@ -730,21 +920,17 @@ fn encode_loop(
         if stop.load(Ordering::Acquire) || send.is_closed() {
             break;
         }
-        let now = Instant::now();
-        if let Some(frame) = &frame {
-            first_frame_deadline = None;
-            if last_preview.is_none_or(|at| now.duration_since(at) >= PREVIEW_INTERVAL)
-                && preview_wanted.swap(false, Ordering::AcqRel)
-            {
-                last_preview = Some(now);
-                let (width, height) =
-                    preview_size(frame.width as usize, frame.height as usize, PREVIEW_WIDTH);
-                let mut result = Ok(());
-                publisher.publish(width, height, |out| {
-                    result = downscale_bgra(frame, width, height, out);
-                })?;
-                result?;
+        #[cfg(target_os = "windows")]
+        {
+            if let Some(watch) = &mut capture.fullscreen {
+                watch.tick();
             }
+            resume.tick();
+        }
+        let now = Instant::now();
+        let fresh = frame.is_some();
+        if fresh {
+            first_frame_deadline = None;
         }
         let previous = latest_frame.take();
         let encode = retain_screen_frame(
@@ -755,6 +941,16 @@ fn encode_loop(
             keyframe.load(Ordering::Acquire),
             &capture.recycle,
         )?;
+        if preview_pacer.due(fresh, now, preview_wanted) {
+            let frame = latest_frame.as_ref().expect("pending preview frame");
+            let (width, height) =
+                preview_size(frame.width as usize, frame.height as usize, PREVIEW_WIDTH);
+            let mut result = Ok(());
+            publisher.publish(width, height, |out| {
+                result = downscale_bgra(frame, width, height, out);
+            })?;
+            result?;
+        }
         // Local capture remains available while alone; only secure media is encoded or queued.
         if !ready.load(Ordering::Acquire) {
             encoding = None;
@@ -764,13 +960,9 @@ fn encode_loop(
         if !encode {
             continue;
         }
-        // Pace on an accumulating schedule with a little tolerance: capture timing jitter must
-        // not skip every other frame, and a stalled encoder resumes from now instead of bursting.
-        let interval = Duration::from_secs_f64(1.0 / f64::from(settings.fps));
-        if now + Duration::from_millis(2) < next_frame {
+        if !encode_due(settings, fresh, now, &mut next_frame) {
             continue;
         }
-        next_frame = (next_frame + interval).max(now + interval / 2);
         // Drop before encoding while the transport is behind, so the encoder never references
         // a picture the receiver did not get.
         if send.capacity() == 0 {
@@ -1222,6 +1414,42 @@ mod tests {
 
     fn quality(max_height: u32, fps: u32) -> crate::StreamQuality {
         crate::StreamQuality { max_height, fps }
+    }
+
+    #[test]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    fn a_final_pointer_update_reaches_the_preview_once_on_idle() {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let wanted = AtomicBool::new(true);
+        let mut preview = PreviewPacer::default();
+        assert!(preview.due(true, start, &wanted));
+        wanted.store(true, Ordering::Release);
+        assert!(!preview.due(true, start + Duration::from_millis(17), &wanted));
+        assert!(preview.due(false, start + Duration::from_millis(117), &wanted));
+        wanted.store(true, Ordering::Release);
+        assert!(!preview.due(false, start + Duration::from_millis(217), &wanted));
+        assert!(wanted.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn jitter_after_capture_does_not_drop_paced_screen_frames() {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        for source in [SourceId::Display(1), SourceId::Window(2)] {
+            let settings = Settings::new(source, (1920, 1080), quality(720, 60), false).unwrap();
+            let mut next = start;
+            // Captured at 0, 17, 33 and 50 ms, with alternating 13 and 1 ms readback.
+            for ms in [13, 18, 46, 51] {
+                assert!(encode_due(settings, true, start + Duration::from_millis(ms), &mut next));
+            }
+            assert!(!encode_due(settings, false, start + Duration::from_millis(55), &mut next));
+            assert!(encode_due(settings, false, start + Duration::from_millis(68), &mut next));
+        }
+        let camera = Settings::new(SourceId::Camera(1), (1280, 720), quality(720, 30), false).unwrap();
+        let mut next = start;
+        assert!(encode_due(camera, true, start, &mut next));
+        assert!(!encode_due(camera, true, start + Duration::from_millis(10), &mut next));
     }
 
     #[test]

@@ -47,23 +47,56 @@ fn moved(list: &[(Id, i64)], from: usize, to: usize) -> Vec<(Id, i64)> {
 }
 
 /// [`moved`] among the roles from index `first` down: the ones above (yours
-/// and higher) keep their positions, as Discord requires.
-fn moved_below(list: &[(Id, i64)], first: usize, from: usize, to: usize) -> Vec<(Id, i64)> {
+/// and higher) keep their positions, as Discord requires, and none goes to
+/// `top` (your highest role's position) or above it, which Discord refuses
+/// with "Missing Permissions". Counted from 1 up, the roles under yours can
+/// need more places than there are below it: in a server where some share a
+/// position, as bots often leave them. Then the new order counts down from
+/// the place just under yours, and the last roles share position 1.
+fn moved_below(list: &[(Id, i64)], first: usize, from: usize, to: usize, top: i64) -> Vec<(Id, i64)> {
     if from < first {
         return Vec::new();
     }
-    moved(&list[first..], from - first, to.saturating_sub(first))
+    let below = &list[first..];
+    let moves = moved(below, from - first, to.saturating_sub(first));
+    if moves.iter().all(|&(_, p)| p < top) {
+        return moves;
+    }
+    let (from, to) = (from - first, to.saturating_sub(first).min(below.len().saturating_sub(1)));
+    let mut order = below.to_vec();
+    let role = order.remove(from);
+    order.insert(to, role);
+    order.iter().enumerate().map(|(i, &(id, old))| (id, old, (top - 1 - i as i64).max(1))).filter(|(_, old, new)| old != new).map(|(id, _, new)| (id, new)).collect()
 }
 
 #[derive(Clone, Copy)]
 enum RoleAct {
     Edit,
+    Duplicate,
     Members,
     ViewAs,
     Up,
     Down,
     CopyId,
     Delete,
+}
+
+/// Only writable role fields. A custom icon hash isn't an upload.
+pub(super) fn duplicate_role(role: &Value) -> Value {
+    let name = role["name"].as_str().unwrap_or_default();
+    let mut body = serde_json::json!({
+        "name": trf("{name} copy", &[("name", &name)]).chars().take(100).collect::<String>(),
+        "permissions": role["permissions"],
+        "color": role["color"],
+        "hoist": role["hoist"],
+        "mentionable": role["mentionable"],
+    });
+    for key in ["colors", "unicode_emoji"] {
+        if !role[key].is_null() {
+            body[key] = role[key].clone();
+        }
+    }
+    body
 }
 
 /// The open role menu: (role, where, the frame it opened on).
@@ -87,7 +120,7 @@ impl RustCord {
         let manage = self.store.guild_perms(g) & MANAGE_ROLES != 0;
         let top = self.store.my_top_role(g);
         // The highest place a role you manage can take: under your own.
-        let first = order.iter().position(|&(_, p)| p < top).unwrap_or(order.len());
+        let first = order.iter().position(|&(id, p)| crate::store::RoleRank::new(p, id) < top).unwrap_or(order.len());
         let movable = |i: usize| manage && i >= first && i < order.len();
         let ctx = ui.ctx().clone();
 
@@ -123,7 +156,7 @@ impl RustCord {
             let (Some(p), Some(start)) = (ctx.pointer_latest_pos(), rows.first().map(|r| r.1.top())) else { continue };
             let to = (((p.y - start) / ROLE_ROW).floor().max(0.0) as usize).clamp(first, order.len() - 1);
             if resp.drag_stopped() {
-                acts.push(Act::MoveRoles(moved_below(&order, first, from, to)));
+                acts.push(Act::MoveRoles(moved_below(&order, first, from, to, top.0)));
             } else {
                 let y = start + ROLE_ROW * (to + usize::from(to > from)) as f32;
                 ui.painter().hline(row.x_range(), y, Stroke::new(3.0_f32, t.text_link));
@@ -141,14 +174,25 @@ impl RustCord {
             item(Some(icon::PEOPLE), tr("Manage Members"), RoleAct::Members),
             item(None, tr("View Server As Role"), RoleAct::ViewAs),
         ];
-        if movable(from) {
+        if self.ss_can_edit_role(g, role) {
+            menu.push(Row::Item {
+                glyph: Some(icon::COPY), label: tr("Duplicate Role").into(), sub: None,
+                act: RoleAct::Duplicate, danger: false, enabled: !st.busy(|p| matches!(p, super::Pending::CreateRole)),
+            });
+        }
+        // (Not offered where the roles would keep their positions: under a
+        // role in the lowest places, several share position 1.)
+        let moves = |ok: bool, to: usize| if ok { moved_below(&order, first, from, to, top.0) } else { Vec::new() };
+        let up = moves(movable(from) && from > first, from.saturating_sub(1));
+        let down = moves(movable(from) && from + 1 < order.len(), from + 1);
+        if !up.is_empty() || !down.is_empty() {
             menu.push(Row::Sep);
-            if from > first {
-                menu.push(item(None, tr("Move Up"), RoleAct::Up));
-            }
-            if from + 1 < order.len() {
-                menu.push(item(None, tr("Move Down"), RoleAct::Down));
-            }
+        }
+        if !up.is_empty() {
+            menu.push(item(None, tr("Move Up"), RoleAct::Up));
+        }
+        if !down.is_empty() {
+            menu.push(item(None, tr("Move Down"), RoleAct::Down));
         }
         menu.push(Row::Sep);
         menu.push(item(None, tr("Copy Role ID"), RoleAct::CopyId));
@@ -169,8 +213,9 @@ impl RustCord {
                 st.role_tab = if matches!(a, RoleAct::Members) { TAB_MEMBERS } else { TAB_DISPLAY };
             }
             Some(RoleAct::ViewAs) => acts.push(Act::ViewAs(id)),
-            Some(RoleAct::Up) => acts.push(Act::MoveRoles(moved_below(&order, first, from, from - 1))),
-            Some(RoleAct::Down) => acts.push(Act::MoveRoles(moved_below(&order, first, from, from + 1))),
+            Some(RoleAct::Duplicate) => acts.push(Act::DuplicateRole(id)),
+            Some(RoleAct::Up) => acts.push(Act::MoveRoles(up)),
+            Some(RoleAct::Down) => acts.push(Act::MoveRoles(down)),
             Some(RoleAct::CopyId) => ctx.copy_text(id.to_string()),
             Some(RoleAct::Delete) => st.modal = Some(Modal::DeleteRole { id, name: role.name.clone() }),
             None => {}
@@ -302,7 +347,7 @@ impl RustCord {
             .collect();
         people.sort();
         ui.add_space(8.0);
-        egui::ScrollArea::vertical().max_height(260.0).min_scrolled_height(260.0).show(ui, |ui| {
+        crate::ui::scroll::vertical().max_height(260.0).min_scrolled_height(260.0).show(ui, |ui| {
             for (_, user) in people {
                 let (row, resp) = self.role_member_row(ui, t, f.guild, user);
                 let on = f.picked.contains(&user);
@@ -363,6 +408,19 @@ mod tests {
     }
 
     #[test]
+    fn copy_preserves_permissions_and_colours_but_leaves_identity_to_discord() {
+        let role = serde_json::json!({
+            "name": "Mods", "id": "42", "managed": false, "position": 7, "icon": "hash",
+            "permissions": "9007199254740993", "color": 23, "hoist": true, "mentionable": false,
+            "colors": { "primary_color": 23, "secondary_color": 13, "tertiary_color": null }
+        });
+        assert_eq!(duplicate_role(&role), serde_json::json!({
+            "name": "Mods copy", "permissions": "9007199254740993", "color": 23,
+            "hoist": true, "mentionable": false, "colors": role["colors"]
+        }));
+    }
+
+    #[test]
     fn moving_a_role_renumbers_only_the_roles_it_passes() {
         assert_eq!(moved(&list(), 2, 1), vec![(Id(2), 3), (Id(3), 2)]);
         assert_eq!(moved(&list(), 0, 2), vec![(Id(3), 4), (Id(2), 3), (Id(4), 2)]);
@@ -370,9 +428,20 @@ mod tests {
 
     #[test]
     fn roles_above_yours_are_never_renumbered() {
-        // Yours is the second one; the three under it share a position.
+        let list = [(Id(9), 6), (Id(8), 5), (Id(3), 3), (Id(2), 2), (Id(1), 1)];
+        assert_eq!(moved_below(&list, 2, 4, 2, 5), vec![(Id(1), 3), (Id(3), 2), (Id(2), 1)]);
+        // The owner moves any of them.
+        assert_eq!(moved_below(&list, 0, 4, 0, i64::MAX), vec![(Id(1), 5), (Id(9), 4), (Id(8), 3), (Id(3), 2), (Id(2), 1)]);
+    }
+
+    #[test]
+    fn no_role_goes_to_your_place_when_roles_under_it_share_positions() {
+        // Yours (8) is at 3; the three under it share position 1, so counting
+        // from 1 would put the moved one at 3, yours.
         let list = [(Id(9), 5), (Id(8), 3), (Id(3), 1), (Id(2), 1), (Id(1), 1)];
-        assert_eq!(moved_below(&list, 2, 4, 2), vec![(Id(1), 3), (Id(3), 2)]);
+        let moves = moved_below(&list, 2, 4, 2, 3);
+        assert!(moves.iter().all(|&(_, p)| p < 3), "{moves:?}");
+        assert_eq!(moves, vec![(Id(1), 2)]);
     }
 
     #[test]

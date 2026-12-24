@@ -14,7 +14,7 @@ use discord::model::permissions::{MANAGE_CHANNELS, MANAGE_GUILD, MANAGE_ROLES, V
 use discord::model::{channel_kind, GuildEmoji, Id, PermissionOverwrite, User};
 use eframe::egui::{
     self, epaint::Shadow, pos2, text::LayoutJob, vec2, Align, Align2, Color32, CursorIcon,
-    FontId, Frame, Key, Label, Layout, Margin, Order, Rect, Response, RichText, Rounding, ScrollArea, Sense, Stroke,
+    FontId, Frame, Key, Label, Layout, Margin, Order, Rect, Response, RichText, Rounding, Sense, Stroke,
     TextEdit, TextFormat, Ui, UiBuilder, Vec2, WidgetText,
 };
 use reqwest::Method;
@@ -38,11 +38,21 @@ mod safety_pages;
 mod community_pages;
 #[path = "ss_roles.rs"]
 mod roles_page;
+#[path = "ss_role_display.rs"]
+mod role_display;
 #[path = "ss_forum.rs"]
 mod forum_settings;
-pub(super) use community_pages::save_bar as page_save_bar;
+#[path = "ss_profile.rs"]
+mod profile_page;
+// Mod View (beside the chat; it shares the permission list and the audit log's sentences).
+#[path = "mod_view.rs"]
+mod mod_view_page;
+pub(super) use mod_view_page::WIDTH as MOD_VIEW_WIDTH;
+pub(super) use forum_settings::{choice, ARCHIVE_CHOICES};
+pub(super) use community_pages::{nag_save_bar, save_bar as page_save_bar};
 use forum_settings::TagForm;
 use roles_page::{tag_role_members, AddMembers};
+use profile_page::ProfileDraft;
 use tag_page::{TagDraft, TagUi};
 
 /// The role editor's tabs.
@@ -231,7 +241,7 @@ const PERM_GROUPS: &[(&str, &[PermDef])] = &[
 // ---- constants -----------------------------------------------------------------
 
 /// Discord's slowmode choices.
-const SLOWMODE: &[(u32, &str)] = &[
+pub(super) const SLOWMODE: &[(u32, &str)] = &[
     (0, "Off"),
     (5, "5 seconds"),
     (10, "10 seconds"),
@@ -405,8 +415,6 @@ impl<T: Clone + PartialEq> Edit<T> {
 
 #[derive(Clone, PartialEq, Default)]
 struct GuildDraft {
-    name: String,
-    description: String,
     system_channel: Option<Id>,
     system_flags: u64,
     afk_channel: Option<Id>,
@@ -419,8 +427,6 @@ struct GuildDraft {
 impl GuildDraft {
     fn from_value(v: &Value) -> Self {
         Self {
-            name: vstr(v, "name").to_string(),
-            description: vstr(v, "description").to_string(),
             system_channel: vid(v, "system_channel_id"),
             system_flags: vu64(v, "system_channel_flags"),
             afk_channel: vid(v, "afk_channel_id"),
@@ -432,13 +438,41 @@ impl GuildDraft {
             progress_bar: vbool(v, "premium_progress_bar_enabled"),
         }
     }
+
+    /// Guild settings outside Server Profile still use PATCH /guilds/{id}.
+    fn body(&self, orig: &Self) -> Map<String, Value> {
+        let mut b = Map::new();
+        if self.system_channel != orig.system_channel {
+            b.insert("system_channel_id".into(), opt_id(self.system_channel));
+        }
+        if self.system_flags != orig.system_flags {
+            b.insert("system_channel_flags".into(), json!(self.system_flags));
+        }
+        if self.afk_channel != orig.afk_channel {
+            b.insert("afk_channel_id".into(), opt_id(self.afk_channel));
+        }
+        if self.afk_timeout != orig.afk_timeout {
+            b.insert("afk_timeout".into(), json!(self.afk_timeout));
+        }
+        if self.notifications != orig.notifications {
+            b.insert("default_message_notifications".into(), json!(self.notifications));
+        }
+        if self.progress_bar != orig.progress_bar {
+            b.insert("premium_progress_bar_enabled".into(), json!(self.progress_bar));
+        }
+        b
+    }
 }
+
+// Only one Server Settings editor is open. Evict the previous image
+// before replacing it so repeated picks cannot fill the texture cache.
+const ICON_PREVIEW: &str = "bytes://ss-icon-preview.png";
 
 #[derive(Clone)]
 enum IconEdit {
     Keep,
     Remove,
-    New { data_uri: Arc<str>, preview: Arc<[u8]>, uri: String },
+    New { data_uri: Arc<str> },
 }
 
 #[derive(Clone, PartialEq)]
@@ -446,9 +480,15 @@ struct RoleDraft {
     id: Id,
     name: String,
     color: u32,
+    /// Its Role Style colours (see `role_display`).
+    colors: Option<discord::model::RoleColors>,
     hoist: bool,
     mentionable: bool,
     perms: u64,
+    icon: role_display::RoleIcon,
+    unicode_emoji: Option<String>,
+    /// No screen edits it, but Discord's save sends it back as it was.
+    description: Option<String>,
 }
 
 impl RoleDraft {
@@ -457,9 +497,13 @@ impl RoleDraft {
             id: vid(v, "id").unwrap_or_default(),
             name: vstr(v, "name").to_string(),
             color: vu64(v, "color") as u32,
+            colors: v.get("colors").and_then(|c| discord::model::RoleColors::deserialize(c).ok()),
             hoist: vbool(v, "hoist"),
             mentionable: vbool(v, "mentionable"),
             perms: vu64(v, "permissions"),
+            icon: v.get("icon").and_then(Value::as_str).map_or(role_display::RoleIcon::None, |h| role_display::RoleIcon::Saved(h.to_string())),
+            unicode_emoji: v.get("unicode_emoji").and_then(Value::as_str).filter(|e| !e.is_empty()).map(str::to_string),
+            description: v.get("description").and_then(Value::as_str).map(str::to_string),
         }
     }
 }
@@ -556,12 +600,16 @@ enum Modal {
     DeleteChannel,
     /// A forum's Create Tag / Edit Tag dialog.
     ForumTag(TagForm),
+    /// The role editor's icon dialog: an image or an emoji.
+    RoleIcon(role_display::IconForm),
 }
 
 /// A Discord call in flight and what to do with its answer.
 #[derive(Clone)]
 enum Pending {
-    SaveGuild,
+    SaveGuild(Option<Value>),
+    /// Server Profile's banner, traits, description and games.
+    SaveProfile,
     SaveTag,
     SaveRole,
     CreateRole,
@@ -590,7 +638,8 @@ enum Pending {
 impl Pending {
     fn failure(&self) -> &'static str {
         match self {
-            Pending::SaveGuild => "Couldn't save the server settings",
+            Pending::SaveGuild(_) => "Couldn't save the server settings",
+            Pending::SaveProfile => "Something went wrong",
             Pending::SaveTag => "Couldn't save the Server Tag",
             Pending::SaveRole => "Couldn't save the role",
             Pending::CreateRole => "Couldn't create a role",
@@ -617,7 +666,7 @@ impl Pending {
     }
 
     fn is_save(&self) -> bool {
-        matches!(self, Pending::SaveGuild | Pending::SaveTag | Pending::SaveRole | Pending::SaveChannel | Pending::SaveOverwrite(_))
+        matches!(self, Pending::SaveGuild(_) | Pending::SaveProfile | Pending::SaveTag | Pending::SaveRole | Pending::SaveChannel | Pending::SaveOverwrite(_))
     }
 }
 
@@ -637,6 +686,10 @@ struct Ss {
     // Server → Overview
     guild: Option<Edit<GuildDraft>>,
     icon: IconEdit,
+    /// Server Profile: what `/guilds/{id}/profile` holds, and the game search's words.
+    profile: Option<Edit<ProfileDraft>>,
+    game_query: String,
+    profile_ui: profile_page::ProfileUi,
     // Server → Server Tag
     tag: Option<Edit<TagDraft>>,
     tag_ui: TagUi,
@@ -646,6 +699,9 @@ struct Ss {
     role_tab: usize,
     role: Option<Edit<RoleDraft>>,
     hex: String,
+    /// Each Role Style's last colours for the role being edited (made
+    /// afresh from the role when None).
+    role_styles: Option<role_display::StyleMemory>,
     role_search: String,
     members_search: String,
     perm_search: String,
@@ -672,12 +728,16 @@ impl Ss {
             pending: Vec::new(),
             guild: None,
             icon: IconEdit::Keep,
+            profile: None,
+            game_query: String::new(),
+            profile_ui: Default::default(),
             tag: None,
             tag_ui: TagUi::default(),
             role_sel: None,
             role_tab: TAB_DISPLAY,
             role: None,
             hex: String::new(),
+            role_styles: None,
             role_search: String::new(),
             members_search: String::new(),
             perm_search: String::new(),
@@ -692,9 +752,10 @@ impl Ss {
     /// Unsaved changes on the page that's showing.
     fn dirty(&self) -> bool {
         match self.page {
-            Page::Overview | Page::Engagement | Page::BoostPerks => {
-                self.guild.as_ref().is_some_and(Edit::dirty) || !matches!(self.icon, IconEdit::Keep)
+            Page::Overview => {
+                self.guild.as_ref().is_some_and(Edit::dirty) || !matches!(self.icon, IconEdit::Keep) || self.profile.as_ref().is_some_and(Edit::dirty)
             }
+            Page::Engagement | Page::BoostPerks => self.guild.as_ref().is_some_and(Edit::dirty) || !matches!(self.icon, IconEdit::Keep),
             Page::Tag => self.tag.as_ref().is_some_and(Edit::dirty),
             Page::Roles => self.role_sel.is_some() && self.role.as_ref().is_some_and(Edit::dirty),
             Page::ChOverview => self.chan.as_ref().is_some_and(Edit::dirty),
@@ -709,6 +770,9 @@ impl Ss {
                 if let Some(e) = self.guild.as_mut() {
                     e.reset();
                 }
+                if let Some(e) = self.profile.as_mut().filter(|_| self.page == Page::Overview) {
+                    e.reset();
+                }
                 self.icon = IconEdit::Keep;
             }
             Page::Tag => {
@@ -721,6 +785,7 @@ impl Ss {
                 if let Some(e) = self.role.as_mut() {
                     e.reset();
                     self.hex = hex_for(e.cur.color);
+                    self.role_styles = None;
                 }
             }
             Page::ChOverview => {
@@ -763,6 +828,7 @@ enum Act {
     Refetch(String, String),
     PickIcon,
     CreateRole,
+    DuplicateRole(Id),
     DeleteRole(Id),
     /// New positions for the roles that moved.
     MoveRoles(Vec<(Id, i64)>),
@@ -793,6 +859,10 @@ enum Act {
     AdoptTag,
     /// Server Tag → a locked badge / "Unlock with Boosting": the badge packs.
     BadgePacks,
+    /// A locked perk's "Unlock with Boosting": the Server Boosts page.
+    Boosts,
+    /// The role icon dialog's "Browse Files".
+    PickRoleIcon,
     /// Anything a page in another file needs done with `&mut RustCord` (the
     /// pages in `ss_*.rs` keep their own state in egui's temp memory).
     Run(Box<dyn FnOnce(&mut RustCord)>),
@@ -868,10 +938,21 @@ impl RustCord {
         self.open_server_settings(guild);
         if self.ss_pages(Target::Server(guild)).contains(&Page::Roles) {
             let ctx = self.ctx.clone();
-            if let Some(mut st) = ctx.data(|d| d.get_temp::<Ss>(state_id())) {
+            if let Some(mut st) = ctx.data(|d| d.get_temp::<Option<Ss>>(state_id()).flatten()) {
                 st.page = Page::Roles;
-                ctx.data_mut(|d| d.insert_temp(state_id(), st));
+                ctx.data_mut(|d| d.insert_temp(state_id(), Some(st)));
             }
+        }
+    }
+
+    /// Open Server Settings on Roles with `role`'s editor open (Mod View's
+    /// role chips), or on its first page when you can't manage roles.
+    pub fn open_server_role(&mut self, guild: Id, role: Id) {
+        self.open_server_roles(guild);
+        let ctx = self.ctx.clone();
+        if let Some(mut st) = ctx.data(|d| d.get_temp::<Option<Ss>>(state_id()).flatten()).filter(|st| st.page == Page::Roles) {
+            st.role_sel = Some(role);
+            ctx.data_mut(|d| d.insert_temp(state_id(), Some(st)));
         }
     }
 
@@ -882,9 +963,9 @@ impl RustCord {
         self.open_server_settings(guild);
         if self.ss_pages(Target::Server(guild)).contains(&Page::Tag) {
             let ctx = self.ctx.clone();
-            if let Some(mut st) = ctx.data(|d| d.get_temp::<Ss>(state_id())) {
+            if let Some(mut st) = ctx.data(|d| d.get_temp::<Option<Ss>>(state_id()).flatten()) {
                 st.page = Page::Tag;
-                ctx.data_mut(|d| d.insert_temp(state_id(), st));
+                ctx.data_mut(|d| d.insert_temp(state_id(), Some(st)));
             }
         }
     }
@@ -896,9 +977,9 @@ impl RustCord {
         self.open_server_settings(guild);
         let Some(page) = page_for_key(key).filter(|p| self.ss_pages(Target::Server(guild)).contains(p)) else { return };
         let ctx = self.ctx.clone();
-        if let Some(mut st) = ctx.data(|d| d.get_temp::<Ss>(state_id())) {
+        if let Some(mut st) = ctx.data(|d| d.get_temp::<Option<Ss>>(state_id()).flatten()) {
             st.page = page;
-            ctx.data_mut(|d| d.insert_temp(state_id(), st));
+            ctx.data_mut(|d| d.insert_temp(state_id(), Some(st)));
         }
     }
 
@@ -911,7 +992,7 @@ impl RustCord {
     pub fn open_forum_setup(&mut self, channel: Id, step: ForumSetup) {
         self.open_channel_settings(channel);
         let ctx = self.ctx.clone();
-        let Some(mut st) = ctx.data(|d| d.get_temp::<Ss>(state_id())) else { return };
+        let Some(mut st) = ctx.data(|d| d.get_temp::<Option<Ss>>(state_id()).flatten()) else { return };
         match step {
             ForumSetup::Permissions => {
                 if self.ss_pages(st.target).contains(&Page::ChPerms) {
@@ -926,7 +1007,7 @@ impl RustCord {
                 self.open_emoji_picker(target, at);
             }
         }
-        ctx.data_mut(|d| d.insert_temp(state_id(), st));
+        ctx.data_mut(|d| d.insert_temp(state_id(), Some(st)));
     }
 
     /// Open Channel Settings for `channel`.
@@ -952,18 +1033,27 @@ impl RustCord {
                 m.surrender_focus(f);
             }
         });
-        self.ctx.data_mut(|d| d.insert_temp(state_id(), st));
+        self.ctx.data_mut(|d| d.insert_temp(state_id(), Some(st)));
+    }
+
+    /// Close Server / Channel Settings without asking about unsaved changes
+    /// (after the server changed hands, as Discord does).
+    pub fn close_server_settings(&self) {
+        self.ctx.data_mut(|d| d.remove::<Option<Ss>>(state_id()));
     }
 
     /// Is Server / Channel Settings showing?
     pub fn server_settings_is_open(&self) -> bool {
-        self.ctx.data(|d| d.get_temp::<Ss>(state_id()).is_some())
+        self.ctx.data_mut(|d| d.get_temp_mut_or_default::<Option<Ss>>(state_id()).is_some())
     }
 
     /// Draws whichever settings screen is open (called every frame).
     pub fn server_settings_ui(&mut self, ctx: &egui::Context) {
-        let Some(mut st) = ctx.data(|d| d.get_temp::<Ss>(state_id())) else {
+        // Move the draft out while drawing. Cloning it also copies every game,
+        // trait and preview field on every frame.
+        let Some(mut st) = ctx.data_mut(|d| d.get_temp_mut_or_default::<Option<Ss>>(state_id()).take()) else {
             if std::mem::take(&mut self.server_settings_shown) {
+                ctx.forget_image(ICON_PREVIEW);
                 // Just closed: the audit log's pages (and the people they
                 // name) go with it; it loads afresh when opened anyway.
                 self.api_results.retain(|tag, _| !tag.starts_with("ss:audit"));
@@ -976,9 +1066,10 @@ impl RustCord {
         self.server_settings_shown = true;
         // Logged out, or the server / channel is gone.
         if self.store.me.is_none() || !self.ss_target_alive(st.target) {
-            ctx.data_mut(|d| d.remove::<Ss>(state_id()));
+            ctx.data_mut(|d| d.remove::<Option<Ss>>(state_id()));
             return;
         }
+        let had_preview = matches!(st.icon, IconEdit::New { .. });
         let now = ctx.input(|i| i.time);
         self.ss_poll(&mut st);
         forum_settings::take_emoji(ctx, &mut st);
@@ -988,6 +1079,9 @@ impl RustCord {
                 st.modal = None;
             } else if st.tag_ui.colors_open {
                 st.tag_ui.colors_open = false;
+            } else if !st.game_query.is_empty() {
+                // Server Profile's game search: Esc closes its results.
+                st.game_query.clear();
             } else if st.emoji_edit.is_some() {
                 st.emoji_edit = None;
             } else {
@@ -1007,8 +1101,22 @@ impl RustCord {
         for a in acts {
             self.ss_act(a, &mut st, now);
         }
+        if had_preview && !matches!(st.icon, IconEdit::New { .. }) {
+            ctx.forget_image(ICON_PREVIEW);
+        }
+        // Read the final text after input, including a clear or a pick in
+        // this frame. Do not send a stale query as the page closes.
+        if !st.close && st.page == Page::Overview && !st.saving() {
+            if let Some(words) = st.profile_ui.search(&st.game_query, &self.ctx, &mut self.compose.games) {
+                let tag = format!("{}{words}", super::game_mentions::TAG);
+                self.api(&tag, Method::GET, super::game_mentions::path(&words), None);
+            }
+        } else {
+            st.game_query.clear();
+            st.profile_ui.cancel_search();
+        }
         if st.close {
-            ctx.data_mut(|d| d.remove::<Ss>(state_id()));
+            ctx.data_mut(|d| d.remove::<Option<Ss>>(state_id()));
             return;
         }
         // The chat composer underneath mustn't keep the keyboard (chat.rs
@@ -1020,7 +1128,7 @@ impl RustCord {
         if now - st.nag_at < 1.0 {
             ctx.request_repaint();
         }
-        ctx.data_mut(|d| d.insert_temp(state_id(), st));
+        ctx.data_mut(|d| *d.get_temp_mut_or_default::<Option<Ss>>(state_id()) = Some(st));
     }
 }
 
@@ -1126,7 +1234,7 @@ impl RustCord {
         if r.managed || self.store.guild_perms(g) & MANAGE_ROLES == 0 {
             return false;
         }
-        r.id == g || r.position < self.store.my_top_role(g)
+        r.id == g || crate::store::RoleRank::new(r.position, r.id) < self.store.my_top_role(g)
     }
 
     /// Start a Discord call; `ss_poll` handles its answer.
@@ -1208,21 +1316,46 @@ impl RustCord {
             Target::Server(_) => None,
         };
         match p {
-            Pending::SaveGuild => {
+            Pending::SaveGuild(profile) => {
                 let Some(g) = guild else { return };
                 st.guild = Some(Edit::new(GuildDraft::from_value(&v)));
-                st.icon = IconEdit::Keep;
-                if let Some(gs) = self.store.guilds.get_mut(&g) {
-                    if let Some(n) = v["name"].as_str() {
-                        gs.guild.name = n.to_string();
-                    }
-                    gs.guild.icon = v["icon"].as_str().map(String::from);
-                }
                 self.api_results.insert(tag_guild(g), Ok(v));
+                // Finish the guild update before asking for the new profile.
+                // On failure the profile draft stays dirty for a manual retry.
+                if let Some(body) = profile {
+                    self.ss_send(st, Pending::SaveProfile, Method::PATCH, format!("/guilds/{g}/profile"), Some(body));
+                }
+            }
+            Pending::SaveProfile => {
+                let Some(g) = guild else { return };
+                st.load_profile(&v);
+                st.icon = IconEdit::Keep;
+                st.tag = None;
+                if let Some(gs) = self.store.guilds.get_mut(&g) {
+                    if let Some(name) = v["name"].as_str() {
+                        name.clone_into(&mut gs.guild.name);
+                    }
+                    if let Some(icon) = v.get("icon_hash") {
+                        gs.guild.icon = icon.as_str().map(String::from);
+                    }
+                }
+                if let Some(Ok(Value::Object(guild))) = self.api_results.get_mut(&tag_guild(g)) {
+                    for (key, field) in [("name", "name"), ("icon", "icon_hash"), ("description", "description")] {
+                        if let Some(value) = v.get(field) {
+                            guild.insert(key.into(), value.clone());
+                        }
+                    }
+                }
+                // The tag card and the tag picker show the same profile.
+                if let Ok(profile) = discord::model::GuildProfile::deserialize(&v) {
+                    self.guild_profiles.insert(g, Ok(profile));
+                }
+                self.api_results.insert(tag_profile(g), Ok(v));
             }
             Pending::SaveTag => {
                 let Some(g) = guild else { return };
                 st.tag = Some(Edit::new(TagDraft::from_value(&v)));
+                st.load_profile(&v);
                 // The tag card and the tag picker show the same profile.
                 if let Ok(profile) = discord::model::GuildProfile::deserialize(&v) {
                     self.guild_profiles.insert(g, Ok(profile));
@@ -1235,6 +1368,7 @@ impl RustCord {
                 self.ss_list_upsert(&tag_roles(g), &v);
                 self.store.upsert_role(&json!({ "guild_id": g.to_string(), "role": v }));
                 st.hex = hex_for(d.color);
+                st.role_styles = None;
                 if matches!(p, Pending::CreateRole) {
                     st.role_sel = Some(d.id);
                     st.role_tab = TAB_DISPLAY;
@@ -1289,10 +1423,8 @@ impl RustCord {
                 let Some(g) = guild else { return };
                 self.ss_list_remove(&tag_bans(g), |b| vid(&b["user"], "id") == Some(user));
             }
-            Pending::DeleteGuild => {
-                self.toast(tr("Server deleted."), false);
-                st.close = true;
-            }
+            // (Gone from the list without a toast, as on Discord.)
+            Pending::DeleteGuild => st.close = true,
             Pending::SaveChannel => {
                 let Some(c) = channel else { return };
                 self.store.upsert_channel(&v);
@@ -1341,10 +1473,7 @@ impl RustCord {
                     (e.cur.allow, e.cur.deny) = tri_set(e.cur.allow, e.cur.deny, VIEW_CHANNEL, s);
                 }
             }
-            Pending::DeleteChannel => {
-                self.toast(tr("Channel deleted."), false);
-                st.close = true;
-            }
+            Pending::DeleteChannel => st.close = true,
             Pending::ForumTag { removed } => {
                 let Some(c) = channel else { return };
                 // Discord answers with the forum and its tags.
@@ -1366,11 +1495,18 @@ impl RustCord {
         match st.target {
             Target::Server(g) => match st.page {
                 Page::Overview | Page::Engagement | Page::BoostPerks => {
-                    let tag = tag_guild(g);
-                    self.api_get_once(&tag, format!("/guilds/{g}"));
                     if st.guild.is_none() {
+                        let tag = tag_guild(g);
+                        self.api_get_once(&tag, format!("/guilds/{g}"));
                         if let Some(Ok(v)) = self.api_result(&tag) {
                             st.guild = Some(Edit::new(GuildDraft::from_value(v)));
+                        }
+                    }
+                    if st.page == Page::Overview && st.profile.is_none() {
+                        let tag = tag_profile(g);
+                        self.api_get_once(&tag, format!("/guilds/{g}/profile"));
+                        if let Some(Ok(v)) = self.api_result(&tag) {
+                            st.load_profile(v);
                         }
                     }
                 }
@@ -1454,11 +1590,9 @@ impl RustCord {
                 };
                 match prepare_image(&path, 1024, 8 << 20) {
                     Ok(img) => {
-                        st.icon = IconEdit::New {
-                            data_uri: img.data_uri.into(),
-                            preview: img.bytes,
-                            uri: format!("bytes://ss-icon-{}.png", next_seq()),
-                        }
+                        self.ctx.forget_image(ICON_PREVIEW);
+                        self.ctx.include_bytes(ICON_PREVIEW, egui::load::Bytes::Shared(img.bytes));
+                        st.icon = IconEdit::New { data_uri: img.data_uri.into() };
                     }
                     Err(e) => self.toast(e, true),
                 }
@@ -1467,6 +1601,13 @@ impl RustCord {
                 let Some(g) = guild else { return };
                 // No permissions given: Discord starts it with @everyone's.
                 self.ss_send(st, Pending::CreateRole, Method::POST, format!("/guilds/{g}/roles"), Some(json!({ "name": "new role", "color": 0 })));
+            }
+            Act::DuplicateRole(id) => {
+                let Some(g) = guild else { return };
+                let Some(Ok(Value::Array(list))) = self.api_result(&tag_roles(g)) else { return };
+                let Some(source) = list.iter().find(|r| vid(r, "id") == Some(id)) else { return };
+                let body = roles_page::duplicate_role(source);
+                self.ss_send(st, Pending::CreateRole, Method::POST, format!("/guilds/{g}/roles"), Some(body));
             }
             Act::DeleteRole(id) => {
                 let Some(g) = guild else { return };
@@ -1533,6 +1674,7 @@ impl RustCord {
             }
             Act::DeleteGuild => {
                 let Some(g) = guild else { return };
+                self.social_own(g);
                 self.ss_send(st, Pending::DeleteGuild, Method::DELETE, format!("/guilds/{g}"), None);
             }
             Act::AddOverwrite(id, kind) => {
@@ -1619,6 +1761,14 @@ impl RustCord {
                     self.open_boost_badge_packs(g);
                 }
             }
+            Act::Boosts => {
+                let Some(g) = guild else { return };
+                if st.can_leave(now) {
+                    st.close = true;
+                    self.open_guild_page(g, super::guild_pages::GuildPage::Boosts);
+                }
+            }
+            Act::PickRoleIcon => self.ss_pick_role_icon(st),
             Act::Run(f) => f(self),
         }
     }
@@ -1646,52 +1796,26 @@ impl RustCord {
         match (st.target, st.page) {
             (Target::Server(g), Page::Overview | Page::Engagement | Page::BoostPerks) => {
                 let Some(e) = &st.guild else { return };
-                let (o, c) = (&e.orig, &e.cur);
-                let name = c.name.trim();
-                if !(2..=100).contains(&name.chars().count()) {
-                    self.toast(tr("Server names must be between 2 and 100 characters long."), true);
-                    return;
-                }
-                let mut b = Map::new();
-                if c.name != o.name {
-                    b.insert("name".into(), json!(name));
-                }
-                if c.description != o.description {
-                    let d = c.description.trim();
-                    b.insert("description".into(), if d.is_empty() { Value::Null } else { json!(d) });
-                }
-                if c.system_channel != o.system_channel {
-                    b.insert("system_channel_id".into(), opt_id(c.system_channel));
-                }
-                if c.system_flags != o.system_flags {
-                    b.insert("system_channel_flags".into(), json!(c.system_flags));
-                }
-                if c.afk_channel != o.afk_channel {
-                    b.insert("afk_channel_id".into(), opt_id(c.afk_channel));
-                }
-                if c.afk_timeout != o.afk_timeout {
-                    b.insert("afk_timeout".into(), json!(c.afk_timeout));
-                }
-                if c.notifications != o.notifications {
-                    b.insert("default_message_notifications".into(), json!(c.notifications));
-                }
-                if c.progress_bar != o.progress_bar {
-                    b.insert("premium_progress_bar_enabled".into(), json!(c.progress_bar));
-                }
-                match &st.icon {
-                    IconEdit::Keep => {}
-                    IconEdit::Remove => {
-                        b.insert("icon".into(), Value::Null);
+                let b = e.cur.body(&e.orig);
+                let profile = if st.page == Page::Overview {
+                    let Some(edit) = &st.profile else { return };
+                    if let Err(error) = edit.cur.validate() {
+                        self.toast(error, true);
+                        return;
                     }
-                    IconEdit::New { data_uri, .. } => {
-                        b.insert("icon".into(), json!(&**data_uri));
-                    }
-                }
-                if b.is_empty() {
+                    Some(edit.cur.body(&st.icon))
+                } else {
+                    None
+                };
+                if b.is_empty() && profile.is_none() {
                     st.reset();
                     return;
                 }
-                self.ss_send(st, Pending::SaveGuild, Method::PATCH, format!("/guilds/{g}"), Some(Value::Object(b)));
+                if !b.is_empty() {
+                    self.ss_send(st, Pending::SaveGuild(profile), Method::PATCH, format!("/guilds/{g}"), Some(Value::Object(b)));
+                } else if let Some(body) = profile {
+                    self.ss_send(st, Pending::SaveProfile, Method::PATCH, format!("/guilds/{g}/profile"), Some(body));
+                }
             }
             (Target::Server(g), Page::Tag) => {
                 let Some(e) = &st.tag else { return };
@@ -1701,34 +1825,16 @@ impl RustCord {
             }
             (Target::Server(g), Page::Roles) => {
                 let Some(e) = &st.role else { return };
-                let (o, c) = (&e.orig, &e.cur);
-                let mut b = Map::new();
-                if c.name != o.name {
-                    let name = c.name.trim();
-                    if name.is_empty() {
-                        self.toast(tr("Roles need a name."), true);
-                        return;
-                    }
-                    b.insert("name".into(), json!(name));
-                }
-                if c.color != o.color {
-                    b.insert("color".into(), json!(c.color));
-                }
-                if c.hoist != o.hoist {
-                    b.insert("hoist".into(), json!(c.hoist));
-                }
-                if c.mentionable != o.mentionable {
-                    b.insert("mentionable".into(), json!(c.mentionable));
-                }
-                if c.perms != o.perms {
-                    b.insert("permissions".into(), json!(c.perms.to_string()));
-                }
-                let id = c.id;
-                if b.is_empty() {
+                if !e.dirty() {
                     st.reset();
                     return;
                 }
-                self.ss_send(st, Pending::SaveRole, Method::PATCH, format!("/guilds/{g}/roles/{id}"), Some(Value::Object(b)));
+                if e.cur.name.trim().is_empty() {
+                    self.toast(tr("Roles need a name."), true);
+                    return;
+                }
+                let (id, body) = (e.cur.id, role_display::save_body(&e.orig, &e.cur));
+                self.ss_send(st, Pending::SaveRole, Method::PATCH, format!("/guilds/{g}/roles/{id}"), Some(body));
             }
             (Target::Channel(ch), Page::ChOverview) => {
                 let Some(e) = &st.chan else { return };
@@ -1820,7 +1926,7 @@ impl RustCord {
             ui.painter().rect_filled(content, 0.0, t.bg_primary);
 
             let mut sui = ui.new_child(UiBuilder::new().max_rect(side).layout(Layout::top_down(Align::Min)));
-            ScrollArea::vertical().id_salt("ss_sidebar").auto_shrink([false, false]).drag_to_scroll(false).show(&mut sui, |ui| {
+            crate::ui::scroll::vertical().id_salt("ss_sidebar").auto_shrink([false, false]).drag_to_scroll(false).show(&mut sui, |ui| {
                 ui.add_space(60.0);
                 ui.horizontal(|ui| {
                     ui.add_space((side_w - 218.0).max(0.0) + 20.0 - ui.spacing().item_spacing.x);
@@ -1835,7 +1941,7 @@ impl RustCord {
 
             let mut cui = ui.new_child(UiBuilder::new().max_rect(content).layout(Layout::top_down(Align::Min)));
             let key = (st.page, st.role_sel.is_some());
-            let mut content_scroll = ScrollArea::vertical().id_salt(("ss_content", key)).auto_shrink([false, false]).drag_to_scroll(false);
+            let mut content_scroll = crate::ui::scroll::vertical().id_salt(("ss_content", key)).auto_shrink([false, false]).drag_to_scroll(false);
             if st.drawn.replace(key) != Some(key) {
                 content_scroll = content_scroll.vertical_scroll_offset(0.0);
             }
@@ -2038,72 +2144,6 @@ impl RustCord {
         v.into_iter().map(|(_, o)| o).collect()
     }
 
-    // ---- Server → Overview ----------------------------------------------------------
-
-    fn ss_overview(&self, ui: &mut Ui, t: &Theme, st: &mut Ss, acts: &mut Vec<Act>, g: Id) {
-        title(ui, t, "Server Profile");
-        let Some(gs) = self.store.guilds.get(&g) else { return };
-        let Ss { guild, icon: icon_edit, .. } = st;
-        let Some(edit) = guild.as_mut() else {
-            self.ss_loaded(ui, t, &tag_guild(g), &format!("/guilds/{g}"), acts);
-            return;
-        };
-        let d = &mut edit.cur;
-
-        ui.horizontal_top(|ui| {
-            let (r, resp) = ui.allocate_exact_size(vec2(100.0, 100.0), Sense::click());
-            let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-            match &*icon_edit {
-                IconEdit::New { uri, preview, .. } => egui::Image::from_bytes(uri.clone(), preview.clone()).rounding(50.0).paint_at(ui, r),
-                IconEdit::Remove => paint_acronym(ui, t, r, &d.name),
-                IconEdit::Keep => match gs.guild.icon_url(256) {
-                    Some(url) => egui::Image::new(url).rounding(50.0).paint_at(ui, r),
-                    None => paint_acronym(ui, t, r, &d.name),
-                },
-            }
-            if resp.hovered() {
-                ui.painter().circle_filled(r.center(), 50.0, Color32::from_black_alpha(150));
-                ui.painter().text(r.center(), Align2::CENTER_CENTER, tr("CHANGE\nICON"), bold_font(11.0), Color32::WHITE);
-            }
-            if resp.clicked() {
-                acts.push(Act::PickIcon);
-            }
-            ui.add_space(12.0);
-            ui.vertical(|ui| {
-                ui.set_width(180.0);
-                ui.label(RichText::new(tr("We recommend an image of at least 512x512 for the server.")).size(13.0).color(t.text_muted));
-                ui.add_space(10.0);
-                if btn(ui, t, Btn::Secondary, "Upload Image", true).clicked() {
-                    acts.push(Act::PickIcon);
-                }
-                let has_icon = match &*icon_edit {
-                    IconEdit::Keep => gs.guild.icon.is_some(),
-                    IconEdit::New { .. } => true,
-                    IconEdit::Remove => false,
-                };
-                if has_icon {
-                    ui.add_space(2.0);
-                    if link(ui, "Remove", t.text_muted).clicked() {
-                        *icon_edit = IconEdit::Remove;
-                    }
-                }
-            });
-            ui.add_space(20.0);
-            ui.vertical(|ui| {
-                section(ui, t, "SERVER NAME");
-                let w = ui.available_width();
-                input(ui, t, egui::Id::new("ss_guild_name"), &mut d.name, "", 1, 100, w);
-            });
-        });
-
-        divider(ui, t);
-        section(ui, t, "SERVER DESCRIPTION");
-        help(ui, t, "How did your server get started? Why should people join? Shown in server invites and, for Community servers, in Server Discovery.");
-        ui.add_space(8.0);
-        let w = ui.available_width();
-        input(ui, t, egui::Id::new("ss_guild_description"), &mut d.description, "Tell people what your server is about", 3, 120, w);
-    }
-
     // ---- Server → Engagement ------------------------------------------------------------
 
     fn ss_engagement(&self, ui: &mut Ui, t: &Theme, st: &mut Ss, acts: &mut Vec<Act>, g: Id) {
@@ -2283,7 +2323,7 @@ impl RustCord {
             if !unlocked {
                 if btn(ui, t, Btn::Primary, "Unlock with Boosting", true).clicked() {
                     acts.push(Act::Run(Box::new(move |app: &mut RustCord| {
-                        app.ctx.data_mut(|d| d.remove::<Ss>(state_id()));
+                        app.ctx.data_mut(|d| d.remove::<Option<Ss>>(state_id()));
                         app.open_guild_page(g, super::guild_pages::GuildPage::Boosts);
                     })));
                 }
@@ -2317,7 +2357,7 @@ impl RustCord {
         if !super::guild_pages::has_feature(&gs.guild, "VANITY_URL") {
             if btn(ui, t, Btn::Primary, "Unlock with Boosting", true).clicked() {
                 acts.push(Act::Run(Box::new(move |app: &mut RustCord| {
-                    app.ctx.data_mut(|d| d.remove::<Ss>(state_id()));
+                    app.ctx.data_mut(|d| d.remove::<Option<Ss>>(state_id()));
                     app.open_guild_page(g, super::guild_pages::GuildPage::Boosts);
                 })));
             }
@@ -2418,7 +2458,7 @@ impl RustCord {
         ui.painter().text(hr.left_center(), Align2::LEFT_CENTER, trf("ROLES — {n}", &[("n", &total)]), bold_font(12.0), t.header_secondary);
         ui.painter().text(pos2(hr.right() - 170.0, hr.center().y), Align2::LEFT_CENTER, tr("MEMBERS"), bold_font(12.0), t.header_secondary);
         if self.api_busy(&tag_counts(g)) {
-            ui.put(Rect::from_center_size(pos2(hr.right() - 92.0, hr.center().y), vec2(12.0, 12.0)), egui::Spinner::new().size(12.0));
+            super::put_over(ui, Rect::from_center_size(pos2(hr.right() - 92.0, hr.center().y), vec2(12.0, 12.0)), egui::Spinner::new().size(12.0));
         }
         ui.painter().hline(hr.x_range(), hr.bottom(), Stroke::new(1.0_f32, t.border_subtle));
         if list.is_empty() {
@@ -2475,6 +2515,7 @@ impl RustCord {
             };
             let Some(d) = d else { return };
             st.hex = hex_for(d.color);
+            st.role_styles = None;
             st.role = Some(Edit::new(d));
         }
         let editable = self.ss_can_edit_role(g, role);
@@ -2509,7 +2550,7 @@ impl RustCord {
                     // Switched this frame; drawn next frame.
                     return;
                 }
-                let Ss { role: role_edit, hex, perm_search, role_tab, modal, members_search, .. } = &mut *st;
+                let Ss { role: role_edit, hex, role_styles, perm_search, role_tab, modal, members_search, .. } = &mut *st;
                 let Some(edit) = role_edit.as_mut() else { return };
                 let heading = if everyone { "@EVERYONE".to_string() } else { edit.cur.name.to_uppercase() };
                 ui.add(Label::new(bold(trf("EDIT ROLE — {name}", &[("name", &heading)])).size(12.0).color(t.header_secondary)).truncate());
@@ -2539,7 +2580,8 @@ impl RustCord {
                 } else if everyone || *role_tab == TAB_PERMS {
                     perms_tab(ui, t, &mut edit.cur.perms, perm_search, grant, editable);
                 } else {
-                    ui.add_enabled_ui(editable, |ui| display_tab(ui, t, &mut edit.cur, hex));
+                    let perks = self.store.guilds.get(&g).map(|gs| role_display::Perks::of(&gs.guild)).unwrap_or_default();
+                    ui.add_enabled_ui(editable, |ui| display_tab(ui, t, &mut edit.cur, hex, perks, role_styles, modal, acts));
                     if editable {
                         divider(ui, t);
                         if btn(ui, t, Btn::Critical, "Delete Role", true).clicked() {
@@ -2632,7 +2674,7 @@ impl RustCord {
                     ui.painter().rect_filled(row.shrink2(vec2(0.0, 2.0)), 6.0, overlay(0.06));
                 }
                 let img = Rect::from_center_size(pos2(row.left() + 24.0, row.center().y), vec2(32.0, 32.0));
-                egui::Image::new(super::emoji_img(id, animated, 64)).paint_at(ui, img);
+                super::paint_contained(ui, img, egui::Image::new(super::emoji_img(id, animated, 64)));
 
                 // Name: click to rename (Enter or click away saves, Esc cancels).
                 let name_rect = Rect::from_min_max(pos2(name_x - 8.0, row.top() + 10.0), pos2(user_x - 16.0, row.bottom() - 10.0));
@@ -2688,7 +2730,7 @@ impl RustCord {
                 let xr = ui.interact(x, egui::Id::new(("ss_emoji_delete", id.0)), if can { Sense::click() } else { Sense::hover() }).on_hover_cursor(if can { egui::CursorIcon::PointingHand } else { egui::CursorIcon::Default });
                 let deleting = st.busy(|p| matches!(p, Pending::DeleteEmoji(d) if *d == id));
                 if deleting {
-                    ui.put(x, egui::Spinner::new().size(14.0));
+                    super::put_over(ui, x, egui::Spinner::new().size(14.0));
                 } else if can && (hovered || xr.hovered()) {
                     ui.painter().circle_filled(x.center(), 12.0, if xr.hovered() { t.danger } else { overlay(0.12) });
                     ui.painter().text(x.center(), Align2::CENTER_CENTER, icon::CLOSE, icon_font(10.0), if xr.hovered() { Color32::WHITE } else { t.danger });
@@ -2761,7 +2803,7 @@ impl RustCord {
             let xr = ui.interact(x, egui::Id::new(("ss_revoke", code)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
             let revoking = st.busy(|p| matches!(p, Pending::RevokeInvite { code: c, .. } if c == code));
             if revoking {
-                ui.put(x, egui::Spinner::new().size(14.0));
+                super::put_over(ui, x, egui::Spinner::new().size(14.0));
             } else if hovered || xr.hovered() {
                 ui.painter().circle_filled(x.center(), 12.0, if xr.hovered() { t.danger } else { overlay(0.12) });
                 ui.painter().text(x.center(), Align2::CENTER_CENTER, icon::CLOSE, icon_font(10.0), if xr.hovered() { Color32::WHITE } else { t.danger });
@@ -2817,10 +2859,10 @@ impl RustCord {
             let av = Rect::from_center_size(pos2(row.left() + 26.0, row.center().y), vec2(32.0, 32.0));
             super::paint_avatar(ui, av, Some(user.avatar_or_default(64)), user.display_name());
             let p = ui.painter_at(row.shrink(4.0));
-            p.text(pos2(av.right() + 12.0, row.center().y - 9.0), Align2::LEFT_CENTER, user.display_name(), bold_font(15.0), t.header_primary);
-            p.text(pos2(av.right() + 12.0, row.center().y + 10.0), Align2::LEFT_CENTER, &user.username, FontId::proportional(13.0), t.text_muted);
+            p.text(pos2(av.right() + 12.0, row.center().y - 9.0), Align2::LEFT_CENTER, crate::streamer::name(&user), bold_font(15.0), t.header_primary);
+            p.text(pos2(av.right() + 12.0, row.center().y + 10.0), Align2::LEFT_CENTER, crate::streamer::username(&user), FontId::proportional(13.0), t.text_muted);
             if st.busy(|p| matches!(p, Pending::Unban(u) if *u == user.id)) {
-                ui.put(Rect::from_center_size(pos2(row.right() - 20.0, row.center().y), vec2(16.0, 16.0)), egui::Spinner::new().size(14.0));
+                super::put_over(ui, Rect::from_center_size(pos2(row.right() - 20.0, row.center().y), vec2(16.0, 16.0)), egui::Spinner::new().size(14.0));
             }
             if resp.clicked() {
                 st.modal = Some(Modal::Unban { user: user.id, name: user.display_name().to_string(), reason: vstr(b, "reason").to_string() });
@@ -2854,9 +2896,18 @@ impl RustCord {
 
         section(ui, t, if category { "CATEGORY NAME" } else if thread { "THREAD NAME" } else { "CHANNEL NAME" });
         let w = ui.available_width();
-        if input(ui, t, egui::Id::new("ss_channel_name"), &mut d.name, "", 1, 100, w).changed() && (text || forum) {
-            d.name = channel_slug(&d.name);
-        }
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if input(ui, t, egui::Id::new("ss_channel_name"), &mut d.name, "", 1, 100, w - 40.0).changed() && (text || forum) {
+                d.name = channel_slug(&d.name);
+            }
+            let emoji = super::emoji_button(ui, t, egui::Id::new("ss_channel_name_emoji"), 32.0);
+            if emoji.clicked() {
+                let at = emoji.rect.left_bottom() + vec2(0.0, 8.0);
+                let target = crate::features::PickerTarget::Settings { channel: c, slot: crate::features::EmojiSlot::ChannelName };
+                acts.push(Act::Run(Box::new(move |app: &mut RustCord| app.open_emoji_picker(target, at))));
+            }
+        });
         if forum {
             divider(ui, t);
             self.ss_forum_overview(ui, t, st, acts, ch);
@@ -3214,6 +3265,7 @@ impl RustCord {
         match st.modal {
             None => return,
             Some(Modal::ForumTag(_)) => return self.ss_tag_modal(ctx, t, st, acts),
+            Some(Modal::RoleIcon(_)) => return self.ss_role_icon_modal(ctx, t, st, acts),
             _ => {}
         }
         let guild_name = self.ss_guild(st.target).and_then(|g| self.store.guilds.get(&g)).map(|gs| gs.guild.name.clone()).unwrap_or_default();
@@ -3248,8 +3300,8 @@ impl RustCord {
                         Modal::Unban { name, .. } => (name.clone(), "Done", true, false),
                         Modal::DeleteServer { typed } => (trf("Delete '{name}'", &[("name", &guild_name)]), "Delete Server", typed.trim() == guild_name.trim(), true),
                         Modal::DeleteChannel => (if category { tr("Delete Category").into() } else { tr("Delete Channel").into() }, if category { "Delete Category" } else { "Delete Channel" }, true, true),
-                        // (Its own dialog: `ss_tag_modal`.)
-                        Modal::ForumTag(_) => return,
+                        // (Their own dialogs: `ss_tag_modal`, `ss_role_icon_modal`.)
+                        Modal::ForumTag(_) | Modal::RoleIcon(_) => return,
                     };
                     Frame::none().inner_margin(Margin { left: 16.0, right: 16.0, top: 20.0, bottom: 20.0 }).show(ui, |ui| {
                         ui.set_width(ui.available_width());
@@ -3291,7 +3343,7 @@ impl RustCord {
                                 let what = if category { channel_name.clone() } else { format!("#{channel_name}") };
                                 ui.label(RichText::new(trf("Are you sure you want to delete {what}? This cannot be undone.", &[("what", &what)])).size(15.0).color(t.text_normal));
                             }
-                            Modal::ForumTag(_) => {}
+                            Modal::ForumTag(_) | Modal::RoleIcon(_) => {}
                         }
                     });
                     Frame::none()
@@ -3310,7 +3362,7 @@ impl RustCord {
                                         Modal::Unban { .. } => close = true,
                                         Modal::DeleteServer { .. } => confirm = Some(Act::DeleteGuild),
                                         Modal::DeleteChannel => confirm = Some(Act::DeleteChannel),
-                                        Modal::ForumTag(_) => {}
+                                        Modal::ForumTag(_) | Modal::RoleIcon(_) => {}
                                     }
                                 }
                                 if !matches!(&*modal, Modal::Unban { .. }) {
@@ -3398,16 +3450,12 @@ fn input(ui: &mut Ui, t: &Theme, id: egui::Id, text: &mut String, hint: &str, ro
         .stroke(Stroke::new(1.0_f32, overlay(0.2)))
         .inner_margin(Margin::symmetric(10.0, 8.0))
         .show(ui, |ui| {
-            let edit = if rows > 1 { TextEdit::multiline(text).desired_rows(rows) } else { TextEdit::singleline(text) };
-            ui.add(
-                edit.id(id)
-                    .frame(false)
-                    .hint_text(tr(hint))
-                    .char_limit(limit)
-                    .desired_width((width - 22.0).max(40.0))
-                    .font(FontId::proportional(15.0))
-                    .text_color(t.text_normal),
-            )
+            // (Emoji in a name or topic show as pictures.)
+            super::emoji_text_edit(ui, text, rows > 1, FontId::proportional(15.0), t.text_normal, |edit| {
+                let edit = if rows > 1 { edit.desired_rows(rows) } else { edit };
+                edit.id(id).frame(false).hint_text(tr(hint)).char_limit(limit).desired_width((width - 22.0).max(40.0))
+            })
+            .response
         });
     if out.inner.has_focus() {
         ui.painter().rect_stroke(out.response.rect, 8.0, Stroke::new(1.0_f32, t.text_link));
@@ -3545,7 +3593,7 @@ fn add_overwrite_popover(
                         ui.painter().text(r.right_center() - vec2(8.0, 0.0), Align2::RIGHT_CENTER, tr(tag), FontId::proportional(12.0), t.text_muted);
                         (r, resp)
                     };
-                    ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                    crate::ui::scroll::vertical().max_height(300.0).show(ui, |ui| {
                         let roles: Vec<_> = roles.iter().filter(|r| q.is_empty() || r.name.to_lowercase().contains(&q)).collect();
                         let members: Vec<_> = members
                             .iter()
@@ -3700,11 +3748,6 @@ pub(super) fn paint_check(ui: &Ui, r: Rect, color: u32) {
     let light = 0.299 * c.r() as f32 + 0.587 * c.g() as f32 + 0.114 * c.b() as f32 > 160.0;
     let size = (r.height() * 0.55).clamp(9.0, 18.0);
     ui.painter().text(r.center(), Align2::CENTER_CENTER, icon::CHECK, icon_font(size), if light { Color32::BLACK } else { Color32::WHITE });
-}
-
-fn paint_acronym(ui: &Ui, t: &Theme, r: Rect, name: &str) {
-    ui.painter().circle_filled(r.center(), r.width() / 2.0, overlay(0.16));
-    ui.painter().text(r.center(), Align2::CENTER_CENTER, super::acronym(name), bold_font(r.width() * 0.3), t.header_primary);
 }
 
 /// Discord's select.
@@ -3881,11 +3924,54 @@ fn save_bar(ui: &mut Ui, t: &Theme, st: &mut Ss, acts: &mut Vec<Act>, area: Rect
 
 // ---- role editor tabs ------------------------------------------------------------------------------
 
-fn display_tab(ui: &mut Ui, t: &Theme, d: &mut RoleDraft, hex: &mut String) {
+/// Discord's order: name; Role Style; the colours the style takes; Role
+/// icon; then the switches.
+#[allow(clippy::too_many_arguments)]
+fn display_tab(
+    ui: &mut Ui,
+    t: &Theme,
+    d: &mut RoleDraft,
+    hex: &mut String,
+    perks: role_display::Perks,
+    styles: &mut Option<role_display::StyleMemory>,
+    modal: &mut Option<Modal>,
+    acts: &mut Vec<Act>,
+) {
+    use role_display::RoleStyle;
+    let memory = styles.get_or_insert_with(|| role_display::StyleMemory::of(d, perks.styles));
     section(ui, t, "ROLE NAME");
     let w = ui.available_width();
     input(ui, t, egui::Id::new("ss_role_name"), &mut d.name, "", 1, 100, w);
     divider(ui, t);
+    role_display::style_section(ui, t, d, memory, perks, acts);
+    ui.add_space(24.0);
+    match RoleStyle::of(d.colors, perks.styles) {
+        RoleStyle::Solid => {
+            let before = d.color;
+            solid_colors(ui, t, d, hex);
+            if d.color != before {
+                role_display::pick_solid(d, memory, d.color);
+            }
+        }
+        RoleStyle::Gradient => role_display::gradient_colors(ui, t, d, memory),
+        RoleStyle::Holographic => notice(ui, t, "The \"Holographic\" role style doesn't require you to select any colors."),
+    }
+    ui.add_space(24.0);
+    role_display::icon_section(ui, t, d, perks, modal, acts);
+    divider(ui, t);
+    switch_row(ui, t, "Display role members separately from online members", None, &mut d.hoist);
+    thin_rule(ui, t);
+    switch_row(
+        ui,
+        t,
+        "Allow anyone to @mention this role",
+        Some("Note: Members with the \"Mention @everyone, @here, and All Roles\" permission will always be able to ping this role."),
+        &mut d.mentionable,
+    );
+}
+
+/// Role colour for the Solid style: no colour, a custom one, the presets or a hex code.
+fn solid_colors(ui: &mut Ui, t: &Theme, d: &mut RoleDraft, hex: &mut String) {
     section(ui, t, "ROLE COLOR");
     help(ui, t, "Members use the colour of the highest role they have on the roles list.");
     ui.add_space(12.0);
@@ -3936,16 +4022,6 @@ fn display_tab(ui: &mut Ui, t: &Theme, d: &mut RoleDraft, hex: &mut String) {
             }
         }
     });
-    divider(ui, t);
-    switch_row(ui, t, "Display role members separately from online members", None, &mut d.hoist);
-    thin_rule(ui, t);
-    switch_row(
-        ui,
-        t,
-        "Allow anyone to @mention this role",
-        Some("Note: Members with the \"Mention @everyone, @here, and All Roles\" permission will always be able to ping this role."),
-        &mut d.mentionable,
-    );
 }
 
 fn perms_tab(ui: &mut Ui, t: &Theme, perms: &mut u64, search: &mut String, grant: u64, editable: bool) {
@@ -4070,7 +4146,7 @@ fn tri_set(allow: u64, deny: u64, bit: u64, state: i8) -> (u64, u64) {
 }
 
 /// Same overwrites (order doesn't matter) = "synced with category".
-fn overwrites_synced(a: &[PermissionOverwrite], b: &[PermissionOverwrite]) -> bool {
+pub(super) fn overwrites_synced(a: &[PermissionOverwrite], b: &[PermissionOverwrite]) -> bool {
     a.len() == b.len()
         && a.iter().all(|x| {
             b.iter().any(|y| y.id == x.id && y.is_member() == x.is_member() && y.allow_bits() == x.allow_bits() && y.deny_bits() == x.deny_bits())

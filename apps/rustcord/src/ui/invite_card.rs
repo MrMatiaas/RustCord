@@ -115,7 +115,7 @@ fn guild_icon(ui: &Ui, t: &Theme, rect: Rect, guild: Id, icon: Option<&str>, nam
         None => {
             ui.painter().rect_filled(rect, rounding, t.accent);
             let g = text(ui, super::acronym(name), FontId::proportional((rect.height() * 0.32).max(12.0)), Color32::WHITE, f32::INFINITY);
-            ui.painter().galley(rect.center() - g.size() / 2.0, g, Color32::WHITE);
+            ui.painter().with_clip_rect(rect).galley(rect.center() - g.size() / 2.0, g, Color32::WHITE);
         }
     }
 }
@@ -373,8 +373,9 @@ impl RustCord {
     pub fn invite_joined(&mut self, key: &str, result: Result<Id, String>, code: Option<u64>) {
         self.invites.joining.remove(key);
         match result {
-            Ok(_) => {
+            Ok(joined) => {
                 log::info!("invite: joined");
+                self.gate.joined = Some(joined);
                 self.invites.window = None;
                 let Some(State::Resolved(inv)) = self.invites.resolver.state(key) else { return };
                 match (inv.kind, inv.guild.as_ref().map(|g| g.id), inv.channel.as_ref().map(|c| c.id)) {
@@ -696,8 +697,8 @@ impl RustCord {
         super::paint_avatar(ui, Rect::from_min_size(pos2(x, row), vec2(56.0, 56.0)), Some(u.avatar_or_default(128)), &u.username);
         let info_x = x + 56.0 + 16.0;
         let info_w = rect.right() - 16.0 - bw - 16.0 - info_x;
-        ui.painter().galley(pos2(info_x, row + 8.0), line(ui, u.display_name().to_string(), bold_font(16.0), t.header_primary, info_w), t.header_primary);
-        ui.painter().galley(pos2(info_x, row + 30.0), line(ui, u.username.clone(), FontId::proportional(14.0), t.interactive_normal, info_w), t.interactive_normal);
+        ui.painter().galley(pos2(info_x, row + 8.0), line(ui, crate::streamer::name(u), bold_font(16.0), t.header_primary, info_w), t.header_primary);
+        ui.painter().galley(pos2(info_x, row + 30.0), line(ui, crate::streamer::username(u), FontId::proportional(14.0), t.interactive_normal, info_w), t.interactive_normal);
         let b = Rect::from_min_size(pos2(rect.right() - 16.0 - bw, row + 8.0), vec2(bw, 40.0));
         let busy = self.invites.joining.contains(key);
         if button(ui, t, b, egui::Id::new(("invite_card_button", m.id, key)), crate::i18n::tr(label), look, enabled, busy).clicked() {

@@ -48,8 +48,8 @@ until the maintainer approves its run.
 
 **1. Light and fast.** Using less RAM and CPU than the official app is the whole point. Avoid
 needless allocations, clones, polling and work done every frame that could be done once. If a
-change could cost memory or CPU, measure before and after (Settings → Performance → Process
-Viewer, or Task Manager) and put the numbers in the pull request.
+change could cost memory or CPU, measure before and after (Settings → Process Viewer, or
+Task Manager) and put the numbers in the pull request.
 
 **2. Looks and works like Discord.** Sizes, colours, icons, strings and behaviour are taken from
 Discord's web client and rebuilt natively with egui. The interface is never a web page: the only
@@ -87,13 +87,14 @@ code, commented-out blocks, debug output, experiments or personal paths behind. 
 The README's [Writing a plugin](README.md#rencord) shows the plugin API. A plugin lives in
 `crates/rencord/src/plugins/` and is registered in `plugins::builtin()`.
 
-- Plugins start switched off (`default_enabled: false`). Anything that relaxes a safety prompt,
-  like AlwaysTrust, must stay off by default.
+- New plugins start switched off (`default_enabled: false`). Anything that relaxes a safety
+  prompt, like AlwaysTrust, must stay off by default.
 - A port keeps the Vencord plugin's name and, where they make sense, its settings, and sets
   `vencord_equivalent`.
 - Credit yourself in `authors`, after "RustCord".
-- Plugins don't send requests the web client wouldn't send. Opening a page in the user's browser
-  (like Translate does) is fine.
+- Plugins don't send Discord requests the web client wouldn't send, and contact another host
+  only when the user turns them on and the README lists it (like Translate's language downloads).
+  Opening a page in the user's browser (like ReverseImageSearch does) is fine.
 - Add the plugin to the Rencord table in the README.
 
 ## Pull requests
@@ -113,3 +114,9 @@ The README's [Writing a plugin](README.md#rencord) shows the plugin API. A plugi
 RustCord is released under the [PolyForm Noncommercial License 1.0.0](LICENSE) (the voice crate
 under MIT OR Apache-2.0, see its [NOTICE](crates/voice/NOTICE.md)). By opening a pull request you
 agree that your contribution is released under the same licence as the code it changes.
+
+RustCord is planned to move to the GNU General Public License, version 3
+([#547](https://github.com/VRonGitHub/RustCord/issues/547)). So by opening a pull request you also
+agree that your contribution may be released under GPL-3.0-only with the
+[additional terms](https://github.com/VRonGitHub/RustCord/blob/f29bac377b2e8ce634f42ed4df77882136938657/ADDITIONAL_TERMS.md)
+that keep RustCord's credit visible. You keep the copyright to your work.

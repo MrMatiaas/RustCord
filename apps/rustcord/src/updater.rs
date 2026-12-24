@@ -24,7 +24,14 @@
 //! off): on Windows the registry value `HKCU\Software\RustCord\AutoUpdate`
 //! (0 = off), also set on the installer's last page; elsewhere the file
 //! `auto-update` in the config folder ("0" = off). "Check for Updates" works
-//! either way.
+//! either way, and asks before it downloads what it found.
+//!
+//! Betas (GitHub pre-releases, such as 0.4.50-beta.1) aren't GitHub's latest
+//! release, so nobody gets one unless "Get beta updates" is switched on in
+//! Settings → About (the file `beta-updates` in the config folder, "1" = on):
+//! then RustCord reads the whole list of releases and takes the newest
+//! version in it, beta or not. A beta gives way to the full release it led
+//! up to either way (0.4.50 is newer than 0.4.50-beta.1).
 //!
 //! A release build that wasn't installed doesn't update itself. It can only
 //! say when a new version is out (the same green button, which opens the
@@ -42,10 +49,12 @@ use std::time::{Duration, Instant};
 /// number, so "0.4.48.4" is mod 4 on 0.4.48. Releases are tagged with it
 /// (`v0.4.48.4`, `RustCordSetup-0.4.48.4.exe`), and a later mod or a newer
 /// upstream base compares newer. Bump the last number for every release.
-pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), ".6");
+pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), ".7");
 
 /// The latest published (not draft, not pre-release) release.
 const LATEST: &str = "https://api.github.com/repos/MrMatiaas/RustCord/releases/latest";
+/// The newest published releases, betas included (for "Get beta updates").
+const RECENT: &str = "https://api.github.com/repos/MrMatiaas/RustCord/releases?per_page=20";
 /// The public page that redirects to the latest release's tag: read when the
 /// API's allowance (60 an hour per address without a login) is used up (#275),
 /// and opened by the green button of a copy that doesn't update itself.
@@ -86,6 +95,8 @@ pub enum Status {
     Ready(String),
     /// Out, for a copy that doesn't update itself: it's on the release page.
     Available(String),
+    /// Out, found by "Check for Updates": downloaded once you say so.
+    Found(String),
     Failed(String),
 }
 
@@ -96,15 +107,27 @@ impl Status {
     }
 }
 
+/// What the checking thread is asked for.
+#[derive(Clone, Copy, PartialEq)]
+enum Ask {
+    /// Is there a newer version? (An installed copy then asks you, see
+    /// [`Status::Found`].)
+    Look,
+    /// Install it if there is.
+    Install,
+}
+
 pub struct Updater {
     status: Arc<Mutex<Status>>,
     enabled: bool,
-    check_now: Sender<()>,
+    /// "Get beta updates".
+    beta: bool,
+    check_now: Sender<Ask>,
     /// None for a copy that wasn't installed: it only says when a new
     /// version is out.
     install: Option<Install>,
     /// What the checking thread starts with, until it runs (see `spawn`).
-    unstarted: Option<(Receiver<()>, eframe::egui::Context, String, Duration)>,
+    unstarted: Option<(Receiver<Ask>, eframe::egui::Context, String, Duration)>,
 }
 
 impl Updater {
@@ -125,7 +148,7 @@ impl Updater {
         let version = pretend.unwrap_or_else(|| VERSION.to_string());
         let (check_now, wake) = std::sync::mpsc::channel();
         let enabled = switched_on(install.is_some());
-        let mut updater = Self { status: Arc::new(Mutex::new(Status::Idle)), enabled, check_now, install, unstarted: Some((wake, ctx.clone(), version, first)) };
+        let mut updater = Self { status: Arc::new(Mutex::new(Status::Idle)), enabled, beta: betas_on(), check_now, install, unstarted: Some((wake, ctx.clone(), version, first)) };
         // A copy that only looks starts nothing until that's switched on.
         if updater.install.is_some() || enabled {
             updater.spawn();
@@ -170,16 +193,50 @@ impl Updater {
         if on {
             self.spawn();
             if !self.status().busy() {
-                let _ = self.check_now.send(());
+                let _ = self.check_now.send(Ask::Install);
             }
         }
     }
 
-    /// "Check for Updates": also installs what it finds, when updates are
-    /// off. A copy that only looks doesn't, while that's switched off.
+    pub fn beta(&self) -> bool {
+        self.beta
+    }
+
+    /// Turn "Get beta updates" on or off. Turning it on looks right away
+    /// (where this copy looks at all). Off, a beta already installed stays
+    /// until the next full release.
+    pub fn set_beta(&mut self, on: bool) {
+        self.beta = on;
+        write_switch(beta_file(), on);
+        log::info!("updater: beta updates turned {}", if on { "on" } else { "off" });
+        if on {
+            self.ask(if self.enabled { Ask::Install } else { Ask::Look });
+        }
+    }
+
+    /// "Check for Updates": what it finds is installed once you say so
+    /// ([`Self::found`]). A copy that only looks doesn't, while that's
+    /// switched off.
     pub fn check_now(&self) {
+        self.ask(Ask::Look);
+    }
+
+    /// Download and install the version "Check for Updates" found.
+    pub fn install_found(&self) {
+        self.ask(Ask::Install);
+    }
+
+    fn ask(&self, what: Ask) {
         if (self.install.is_some() || self.enabled) && !self.status().busy() {
-            let _ = self.check_now.send(());
+            let _ = self.check_now.send(what);
+        }
+    }
+
+    /// The version "Check for Updates" found, waiting for your answer.
+    pub fn found(&self) -> Option<String> {
+        match &*self.status.lock().ok()? {
+            Status::Found(version) => Some(version.clone()),
+            _ => None,
         }
     }
 
@@ -227,6 +284,9 @@ impl Install {
     /// This copy's install; None for a copy that doesn't update itself.
     #[cfg(windows)]
     fn find(pretend: bool) -> Option<Self> {
+        if !cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
+            return None;
+        }
         let dir = if pretend {
             PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Programs").join("RustCord")
         } else {
@@ -240,10 +300,9 @@ impl Install {
     }
 
     /// The program `install.sh` recorded, when it is the one running.
-    /// (Releases are built for x86-64 only.)
     #[cfg(target_os = "linux")]
     fn find(_pretend: bool) -> Option<Self> {
-        if !cfg!(target_arch = "x86_64") {
+        if !cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
             return None;
         }
         let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
@@ -365,7 +424,7 @@ fn install_tarball(file: &Path, exe: &Path, version: &str) -> Result<(), String>
         if !tar.success() {
             return Err(unpack_failed(&tar));
         }
-        let program = unpack.join(format!("RustCord-{version}-linux-x86_64")).join("rustcord");
+        let program = unpack.join(linux_folder(version)).join("rustcord");
         replace_program(&program, exe).map_err(|e| crate::i18n::trf("Couldn't put RustCord {version} in place ({e})", &[("version", &version), ("e", &e)]))
     })();
     let _ = std::fs::remove_dir_all(&unpack);
@@ -472,7 +531,7 @@ fn run_installer(file: &Path, dir: &Path, version: &str) -> Result<(), String> {
 
 /// The background thread: `installed` is the running version, and the first
 /// check comes after `first`.
-fn run(status: &Mutex<Status>, wake: &Receiver<()>, ctx: &eframe::egui::Context, install: Option<&Install>, mut installed: String, first: Duration) {
+fn run(status: &Mutex<Status>, wake: &Receiver<Ask>, ctx: &eframe::egui::Context, install: Option<&Install>, mut installed: String, first: Duration) {
     let set = |s: Status| {
         if let Ok(mut current) = status.lock() {
             *current = s;
@@ -487,11 +546,11 @@ fn run(status: &Mutex<Status>, wake: &Receiver<()>, ctx: &eframe::egui::Context,
     let mut next = Instant::now() + first;
     loop {
         let asked = match wake.recv_timeout(next.saturating_duration_since(Instant::now())) {
-            Ok(()) => true,
-            Err(RecvTimeoutError::Timeout) => false,
+            Ok(what) => Some(what),
+            Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => return,
         };
-        if !asked {
+        if asked.is_none() {
             next = Instant::now() + EVERY;
             if !switched_on(install.is_some()) {
                 continue;
@@ -501,7 +560,7 @@ fn run(status: &Mutex<Status>, wake: &Receiver<()>, ctx: &eframe::egui::Context,
             // Only look: nothing is put over a copy that wasn't installed.
             let out = status.lock().ok().and_then(|s| if let Status::Available(v) = &*s { Some(v.clone()) } else { None });
             set(Status::Checking);
-            match runtime.block_on(latest(&client)) {
+            match runtime.block_on(latest(&client, betas_on())) {
                 Ok((version, _)) if newer(&version, &installed) => {
                     log::info!("updater: RustCord {version} is out");
                     set(Status::Available(version));
@@ -517,7 +576,21 @@ fn run(status: &Mutex<Status>, wake: &Receiver<()>, ctx: &eframe::egui::Context,
         };
         let ready = status.lock().ok().and_then(|s| if let Status::Ready(v) = &*s { Some(v.clone()) } else { None });
         set(Status::Checking);
-        match runtime.block_on(update(&client, install, &installed, &set)) {
+        if asked == Some(Ask::Look) {
+            match runtime.block_on(latest(&client, betas_on())) {
+                Ok((version, _)) if newer(&version, &installed) => {
+                    log::info!("updater: RustCord {version} is out");
+                    set(Status::Found(version));
+                }
+                Ok(_) => set(ready.map_or_else(|| Status::UpToDate(chrono::Local::now()), Status::Ready)),
+                Err(e) => {
+                    log::warn!("updater: {e}");
+                    set(ready.map_or(Status::Failed(e), Status::Ready));
+                }
+            }
+            continue;
+        }
+        match runtime.block_on(update(&client, install, &installed, betas_on(), &set)) {
             Ok(Some(version)) => {
                 log::info!("updater: RustCord {version} is installed and starts next time");
                 installed = version.clone();
@@ -533,10 +606,15 @@ fn run(status: &Mutex<Status>, wake: &Receiver<()>, ctx: &eframe::egui::Context,
     }
 }
 
+fn linux_folder(version: &str) -> String {
+    format!("RustCord-{version}-linux-{}", std::env::consts::ARCH)
+}
+
 /// The files a release updates each system from: the Windows installer,
 /// the Linux archive and the macOS disk image.
 fn release_files(version: &str) -> [String; 3] {
-    [format!("RustCordSetup-{version}.exe"), format!("RustCord-{version}-linux-x86_64.tar.gz"), format!("RustCord-{version}-macos-universal.dmg")]
+    let suffix = if cfg!(target_arch = "aarch64") { "-arm64" } else { "" };
+    [format!("RustCordSetup-{version}{suffix}.exe"), format!("{}.tar.gz", linux_folder(version)), format!("RustCord-{version}-macos-universal.dmg")]
 }
 
 /// The release a `/releases/tag/<tag>` page is for, with every system's
@@ -573,25 +651,55 @@ fn signed_by(key: &[u8; 32], version: &str, sha256: &str, signature: &str) -> bo
     key.verify_strict(update_message(version, sha256).as_bytes(), &Signature::from_bytes(&bytes)).is_ok()
 }
 
-/// The latest release's version, and GitHub's description of it.
-async fn latest(client: &reqwest::Client) -> Result<(String, serde_json::Value), String> {
+/// The latest release's version, and GitHub's description of it; with
+/// `betas`, the newest version among the recent releases, a beta included.
+async fn latest(client: &reqwest::Client, betas: bool) -> Result<(String, serde_json::Value), String> {
     let offline = |e: reqwest::Error| crate::i18n::trf("Couldn't reach GitHub ({e})", &[("e", &e)]);
-    let answer = client.get(LATEST).header("Accept", "application/vnd.github+json").send().await.map_err(offline)?;
+    let no_version = || crate::i18n::tr("GitHub's answer had no version in it").to_string();
+    let answer = client.get(if betas { RECENT } else { LATEST }).header("Accept", "application/vnd.github+json").send().await.map_err(offline)?;
     let release: serde_json::Value = if matches!(answer.status().as_u16(), 403 | 429) {
+        // (The page only leads to the latest full release: a beta waits for
+        // the next check.)
         log::info!("updater: GitHub's API allowance is used up, reading the release page instead");
         let page = client.get(LATEST_PAGE).send().await.and_then(|r| r.error_for_status()).map_err(offline)?;
-        release_at(page.url().as_str()).ok_or_else(|| crate::i18n::tr("GitHub's answer had no version in it").to_string())?
+        release_at(page.url().as_str()).ok_or_else(no_version)?
+    } else if betas {
+        newest(&answer.error_for_status().map_err(offline)?.json().await.map_err(offline)?).ok_or_else(no_version)?
     } else {
         answer.error_for_status().map_err(offline)?.json().await.map_err(offline)?
     };
-    let version = release["tag_name"].as_str().map(|t| t.trim_start_matches('v').to_string()).ok_or_else(|| crate::i18n::tr("GitHub's answer had no version in it").to_string())?;
+    let version = release["tag_name"].as_str().map(|t| t.trim_start_matches('v').to_string()).ok_or_else(no_version)?;
     Ok((version, release))
 }
 
-/// Install the latest release if it is newer than `installed`: its version
-/// when it was.
-async fn update(client: &reqwest::Client, install: &Install, installed: &str, set: &impl Fn(Status)) -> Result<Option<String>, String> {
-    let (version, release) = latest(client).await?;
+/// The release with the highest version in GitHub's list of releases,
+/// leaving out drafts.
+fn newest(releases: &serde_json::Value) -> Option<serde_json::Value> {
+    releases
+        .as_array()?
+        .iter()
+        .filter(|r| r["draft"] != true)
+        .filter_map(|r| Some((r["tag_name"].as_str()?.trim_start_matches('v'), r)))
+        .max_by(|(a, _), (b, _)| compare_versions(a, b))
+        .map(|(_, r)| r.clone())
+}
+
+/// A version's own release page.
+pub fn release_page(version: &str) -> String {
+    format!("{RELEASES_PAGE}/tag/v{version}")
+}
+
+/// Whether `url` is one of RustCord's release pages (its "is out" links).
+pub fn is_release_page(url: &str) -> bool {
+    url.strip_prefix(RELEASES_PAGE)
+        .and_then(|rest| rest.strip_prefix("/tag/v"))
+        .is_some_and(|v| !v.is_empty() && v.len() <= 40 && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-'))
+}
+
+/// Install the latest release (with `betas`, the newest beta or release) if
+/// it is newer than `installed`: its version when it was.
+async fn update(client: &reqwest::Client, install: &Install, installed: &str, betas: bool, set: &impl Fn(Status)) -> Result<Option<String>, String> {
+    let (version, release) = latest(client, betas).await?;
     if !newer(&version, installed) {
         return Ok(None);
     }
@@ -692,14 +800,45 @@ fn work_dir() -> std::io::Result<PathBuf> {
     }
 }
 
-/// Is version `a` newer than `b`? ("0.10.0" is newer than "0.9.2".)
+/// Is version `a` newer than `b`? ("0.10.0" is newer than "0.9.2".) A
+/// pre-release comes before its version, as semver orders them:
+/// "0.4.49" < "0.4.50-beta.1" < "0.4.50-beta.2" < "0.4.50". So a pre-release
+/// install isn't "updated" back to the last release, and does update to the
+/// release it was a preview of.
 fn newer(a: &str, b: &str) -> bool {
+    compare_versions(a, b) == std::cmp::Ordering::Greater
+}
+
+fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    // "1.2.3-beta.1+build" → ("1.2.3", Some("beta.1")); the build part doesn't count.
+    let split = |v: &str| {
+        let v = v.trim().trim_start_matches('v');
+        let v = v.split('+').next().unwrap_or(v);
+        match v.split_once('-') {
+            Some((core, pre)) => (core.to_string(), Some(pre.to_string())),
+            None => (v.to_string(), None),
+        }
+    };
+    let ((a_core, a_pre), (b_core, b_pre)) = (split(a), split(b));
     let parts = |v: &str| v.split('.').map(|p| p.trim().parse::<u64>().unwrap_or(0)).collect::<Vec<_>>();
-    let (mut a, mut b) = (parts(a), parts(b));
-    let len = a.len().max(b.len());
-    a.resize(len, 0);
-    b.resize(len, 0);
-    a > b
+    let (mut a_num, mut b_num) = (parts(&a_core), parts(&b_core));
+    let len = a_num.len().max(b_num.len());
+    a_num.resize(len, 0);
+    b_num.resize(len, 0);
+    a_num.cmp(&b_num).then_with(|| match (&a_pre, &b_pre) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Greater,
+        (Some(_), None) => Ordering::Less,
+        // Numbers by value, below words; words by their letters; more parts wins.
+        (Some(a), Some(b)) => {
+            let ident = |s: &str| match s.parse::<u64>() {
+                Ok(n) => (0, n, String::new()),
+                Err(_) => (1, 0, s.to_string()),
+            };
+            a.split('.').map(ident).cmp(b.split('.').map(ident))
+        }
+    })
 }
 
 /// This copy's switch: automatic updates for an installed copy, else
@@ -719,7 +858,22 @@ fn notice_file() -> Option<PathBuf> {
 }
 
 fn set_notice(on: bool) {
-    let Some(file) = notice_file() else { return };
+    write_switch(notice_file(), on);
+}
+
+/// "Get beta updates": this file in the config folder, "1" = on (off unless
+/// switched on).
+fn beta_file() -> Option<PathBuf> {
+    crate::paths::config_dir().map(|d| d.join("beta-updates"))
+}
+
+fn betas_on() -> bool {
+    beta_file().and_then(|f| std::fs::read_to_string(f).ok()).is_some_and(|s| s.trim() == "1")
+}
+
+/// Save a switch kept in a file: "1" = on, "0" = off.
+fn write_switch(file: Option<PathBuf>, on: bool) {
+    let Some(file) = file else { return };
     if let Err(e) = std::fs::write(&file, if on { "1\n" } else { "0\n" }) {
         log::warn!("updater: couldn't save the setting ({e})");
     }
@@ -783,10 +937,17 @@ mod tests {
         let r = release_at("https://github.com/MrMatiaas/RustCord/releases/tag/v0.4.48").unwrap();
         assert_eq!(r["tag_name"], "v0.4.48");
         let urls: Vec<&str> = r["assets"].as_array().unwrap().iter().filter_map(|a| a["browser_download_url"].as_str()).collect();
-        assert!(urls.contains(&"https://github.com/MrMatiaas/RustCord/releases/download/v0.4.48/RustCordSetup-0.4.48.exe"));
-        assert!(urls.contains(&"https://github.com/MrMatiaas/RustCord/releases/download/v0.4.48/RustCordSetup-0.4.48.exe.sha256"));
-        // Linux and macOS update from the same page.
-        assert!(urls.contains(&"https://github.com/MrMatiaas/RustCord/releases/download/v0.4.48/RustCord-0.4.48-linux-x86_64.tar.gz.sig"));
+        let (setup, archive) = if cfg!(target_arch = "aarch64") {
+            ("RustCordSetup-0.4.48-arm64.exe", "RustCord-0.4.48-linux-aarch64.tar.gz")
+        } else {
+            ("RustCordSetup-0.4.48.exe", "RustCord-0.4.48-linux-x86_64.tar.gz")
+        };
+        for file in [setup, archive] {
+            for suffix in ["", ".sha256", ".sig"] {
+                let url = format!("https://github.com/MrMatiaas/RustCord/releases/download/v0.4.48/{file}{suffix}");
+                assert!(urls.contains(&url.as_str()));
+            }
+        }
         assert!(urls.contains(&"https://github.com/MrMatiaas/RustCord/releases/download/v0.4.48/RustCord-0.4.48-macos-universal.dmg"));
         // (Not redirected: no tag, no release.)
         assert!(release_at("https://github.com/MrMatiaas/RustCord/releases/latest").is_none());
@@ -857,7 +1018,8 @@ mod tests {
     #[test]
     fn linux_update_replaces_the_program() {
         let dir = scratch("linux");
-        sh("mkdir -p pack/RustCord-9.9.9-linux-x86_64 bin && printf 'new' > pack/RustCord-9.9.9-linux-x86_64/rustcord && tar -C pack -czf release.tar.gz RustCord-9.9.9-linux-x86_64 && printf 'old' > bin/rustcord", &dir);
+        let folder = super::linux_folder("9.9.9");
+        sh(&format!("mkdir -p pack/{folder} bin && printf 'new' > pack/{folder}/rustcord && tar -C pack -czf release.tar.gz {folder} && printf 'old' > bin/rustcord"), &dir);
         let exe = dir.join("bin").join("rustcord");
         super::install_tarball(&dir.join("release.tar.gz"), &exe, "9.9.9").unwrap();
         assert_eq!(std::fs::read_to_string(&exe).unwrap(), "new");
@@ -900,6 +1062,33 @@ mod tests {
     }
 
     #[test]
+    fn beta_updates_take_the_newest_version_listed() {
+        let list = serde_json::json!([
+            { "tag_name": "v0.4.51-beta.1", "draft": true },
+            { "tag_name": "v0.4.50-beta.2", "draft": false, "prerelease": true },
+            { "tag_name": "v0.4.49", "draft": false },
+            { "tag_name": "v0.4.50-beta.1", "draft": false, "prerelease": true },
+        ]);
+        assert_eq!(super::newest(&list).unwrap()["tag_name"], "v0.4.50-beta.2");
+        // The full release a beta led up to wins over it.
+        let list = serde_json::json!([{ "tag_name": "v0.4.50-beta.2" }, { "tag_name": "v0.4.50" }]);
+        assert_eq!(super::newest(&list).unwrap()["tag_name"], "v0.4.50");
+        assert!(super::newest(&serde_json::json!([])).is_none());
+        assert!(super::newest(&serde_json::json!({ "message": "Not Found" })).is_none());
+    }
+
+    #[test]
+    fn release_pages_open_without_asking_only_when_they_are_rustcords() {
+        let page = super::release_page("0.4.50-beta.1");
+        assert_eq!(page, "https://github.com/MrMatiaas/RustCord/releases/tag/v0.4.50-beta.1");
+        assert!(super::is_release_page(&page));
+        assert!(!super::is_release_page("https://github.com/MrMatiaas/RustCord/releases/tag/v"));
+        assert!(!super::is_release_page("https://github.com/MrMatiaas/RustCord/releases/tag/v1/../../../evil"));
+        assert!(!super::is_release_page("https://github.com/MrMatiaas/RustCord/releases/tag/v1.0?x=https://evil"));
+        assert!(!super::is_release_page("https://github.com/someone/RustCord/releases/tag/v0.4.50"));
+    }
+
+    #[test]
     fn versions_compare_by_number() {
         assert!(newer("0.4.39", "0.4.38"));
         assert!(newer("0.10.0", "0.9.2"));
@@ -912,5 +1101,15 @@ mod tests {
         assert!(newer("0.4.50.5", "0.4.48.4"));
         assert!(newer("0.4.48.4", "0.4.48"));
         assert!(super::VERSION.starts_with(env!("CARGO_PKG_VERSION")) && super::VERSION.split('.').count() == 4);
+        // Pre-releases: before their version, after the one before it.
+        assert!(!newer("0.4.49", "0.4.50-beta.1"));
+        assert!(newer("0.4.50-beta.1", "0.4.49"));
+        assert!(newer("0.4.50", "0.4.50-beta.1"));
+        assert!(newer("0.4.50-beta.2", "0.4.50-beta.1"));
+        assert!(newer("0.4.50-beta.10", "0.4.50-beta.9"));
+        assert!(newer("0.4.50-beta", "0.4.50-alpha.3"));
+        assert!(newer("0.4.50-beta.1.1", "0.4.50-beta.1"));
+        assert!(!newer("0.4.50-beta.1", "0.4.50-beta.1"));
+        assert!(!newer("v0.4.50-beta.1+abc", "0.4.50-beta.1"));
     }
 }

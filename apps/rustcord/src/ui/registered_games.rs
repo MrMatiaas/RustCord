@@ -20,7 +20,7 @@ impl RustCord {
     /// Game detection, each frame: started or stopped with the experiment
     /// (never in the demo), and what its thread found.
     pub fn games_tick(&mut self) {
-        let on = self.prefs.experiments.game_detection && !self.demo;
+        let on = crate::games::Games::enabled(self.prefs.experiments.game_detection, self.demo);
         if on != self.games.on {
             if on {
                 self.games.start(&self.ctx);
@@ -38,6 +38,14 @@ impl RustCord {
         }
         if polled.playing {
             self.sync_detected_game();
+        }
+        // Discord's "Automatically enable Streamer Mode if OBS or XSplit are
+        // running": on when one starts, off when the last one quits.
+        if let Some(running) = polled.streamer_tools.filter(|_| self.prefs.streamer_auto) {
+            if self.prefs.streamer_mode != running {
+                self.prefs.streamer_mode = running;
+                self.save_prefs();
+            }
         }
     }
 
@@ -155,7 +163,7 @@ impl RustCord {
             note(ui, t, "No games added");
             return;
         }
-        let (mut toggled, mut removed) = (None, None);
+        let (mut toggled, mut removed, mut overlay_toggled) = (None, None, None);
         for (i, g) in self.games.registered.iter().enumerate() {
             Frame::none().fill(overlay(0.04)).stroke(Stroke::new(1.0_f32, t.border_subtle)).rounding(8.0).inner_margin(Margin::same(14.0)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -175,6 +183,13 @@ impl RustCord {
                         if switch(ui, t, &mut on).changed() {
                             toggled = Some((i, !on));
                         }
+                        // The game overlay over this game (Discord's "Overlay: On / Off").
+                        if cfg!(windows) {
+                            ui.add_space(8.0);
+                            if overlay_button(ui, t, self.voice_ui.prefs.overlay_on_for(&g.exe)).clicked() {
+                                overlay_toggled = Some(i);
+                            }
+                        }
                     });
                 });
             });
@@ -184,9 +199,32 @@ impl RustCord {
             self.games.registered[i].off = off;
             self.games.changed();
         }
+        if let Some(i) = overlay_toggled {
+            let g = &self.games.registered[i];
+            self.voice_ui.prefs.toggle_overlay_for(&g.exe, &g.name);
+            self.voice_ui.changed();
+        }
         if let Some(i) = removed {
             self.games.registered.remove(i);
             self.games.changed();
         }
     }
+}
+
+/// A game's overlay button: the overlay icon, green while the overlay shows
+/// over the game (also in Settings > Game Overlay > Games).
+pub(super) fn overlay_button(ui: &mut Ui, t: &Theme, on: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), Sense::click());
+    let resp = resp.on_hover_text(if on { tr("Overlay: On") } else { tr("Overlay: Off") }).on_hover_cursor(egui::CursorIcon::PointingHand);
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, 4.0, overlay(0.06));
+    }
+    let color = if on { GREEN } else { t.text_muted };
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, crate::style::icon::DESKTOP, crate::style::icon_font(20.0), color);
+    if !on {
+        // Struck through while off.
+        let c = rect.center();
+        ui.painter().line_segment([c + egui::vec2(-9.0, 9.0), c + egui::vec2(9.0, -9.0)], Stroke::new(2.0_f32, color));
+    }
+    resp
 }

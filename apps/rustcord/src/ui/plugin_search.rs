@@ -1,5 +1,6 @@
-//! Settings → Rencord Plugins: the search box over the plugin list, the
-//! suggestions under it and the filter beside it.
+//! Settings → Rencord Plugins: the search box over the plugins, the
+//! suggestions under it and the filter beside it, and which category and
+//! plugin window are open.
 //!
 //! A plugin matches when every word typed is found in it: in its name (or
 //! its Vencord original's), its authors, one of its settings or its
@@ -25,6 +26,14 @@ const GLOW: f64 = 1.2;
 /// The search box's id (Ctrl+F focuses it on this page).
 pub fn edit_id() -> egui::Id {
     egui::Id::new("plugin_search_edit")
+}
+
+/// A box on the page's front: a category of the built-in plugins, or the
+/// plugins from files.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Section {
+    Category(rencord::Category),
+    External,
 }
 
 /// Which plugins the list shows.
@@ -91,13 +100,15 @@ pub struct Fields<'a> {
 }
 
 impl<'a> Fields<'a> {
+    /// (Searched as shown: the description and settings in RustCord's
+    /// language where they're translated, the name as it is.)
     pub fn of(e: &'a Entry) -> Self {
         Fields {
             name: e.meta.name,
             vencord: e.meta.vencord_equivalent,
             authors: e.meta.authors,
-            description: e.meta.description,
-            settings: e.settings.defs().iter().map(|d| (d.label, d.description)).collect(),
+            description: crate::i18n::tr(e.meta.description),
+            settings: e.settings.defs().iter().map(|d| (crate::i18n::tr(d.label), crate::i18n::tr(d.description))).collect(),
         }
     }
 }
@@ -277,11 +288,15 @@ fn snippet(text: &str, words: &[String]) -> String {
     format!("…{}", &text[from..])
 }
 
-/// The plugin page's search: what's typed, the filter, and the suggestions.
+/// The plugin page: what's typed, the filter, the suggestions, and what's open.
 #[derive(Default)]
 pub struct PluginSearch {
     pub query: String,
     pub filter: Filter,
+    /// The category open (none: the front, a box for each).
+    pub open: Option<Section>,
+    /// The plugin whose window is open, by id.
+    pub window: Option<&'static str>,
     /// The suggestion the arrow keys are on.
     highlight: Option<usize>,
     /// A suggestion picked with Enter or Tab this frame.
@@ -291,18 +306,16 @@ pub struct PluginSearch {
     /// How many suggestions showed last frame, and where.
     shown: usize,
     list: Option<Rect>,
-    /// The query the list was last drawn for: a new one opens the settings it
-    /// matched.
-    drawn_for: String,
-    /// The plugin last picked from the suggestions, and when (its card glows).
+    /// The plugin last picked from the suggestions, and when (its tile glows).
     picked: Option<(&'static str, f64)>,
 }
 
 impl PluginSearch {
-    /// Whether the box takes this frame's Escape (to shut the suggestions or
-    /// clear the text) rather than the settings window.
+    /// Whether the page takes this frame's Escape rather than the settings
+    /// window: the box (to shut the suggestions or clear the text), a plugin's
+    /// window, or an open category (to go back).
     pub fn takes_escape(&self, ctx: &egui::Context) -> bool {
-        !self.query.is_empty() && ctx.memory(|m| m.has_focus(edit_id()))
+        (!self.query.is_empty() && ctx.memory(|m| m.has_focus(edit_id()))) || self.window.is_some() || self.open.is_some()
     }
 
     /// The plugins to list, in order: alphabetical, or best match first while
@@ -314,16 +327,7 @@ impl PluginSearch {
         hits
     }
 
-    /// True on the first frame the list is drawn for a new query.
-    pub fn new_query(&mut self) -> bool {
-        if self.drawn_for == self.query {
-            return false;
-        }
-        self.drawn_for = self.query.clone();
-        true
-    }
-
-    /// How much a plugin's card glows (fading out after a pick), 0 to 1.
+    /// How much a plugin's tile glows (fading out after a pick), 0 to 1.
     pub fn glow(&self, ctx: &egui::Context, id: &str) -> f32 {
         let Some((_, at)) = self.picked.filter(|(p, _)| *p == id) else { return 0.0 };
         let left = 1.0 - (ctx.input(|i| i.time) - at) / GLOW;
@@ -509,21 +513,17 @@ impl PluginSearch {
             self.highlight = hovered;
         }
         let Some(hit) = clicked.or(self.chosen.take()).and_then(|i| rows.get(i)) else { return };
-        // The pick: its name in the box, so the list narrows to it, and its
-        // card glows.
+        // The pick: its name in the box, so the tiles narrow to it, its tile
+        // glows, and its window opens (with the keyboard's focus, not the box).
         let meta = &entries[hit.index].meta;
         self.query = meta.name.to_string();
         self.shut = true;
         self.highlight = None;
         self.picked = Some((meta.id, ctx.input(|i| i.time)));
-        // (The list below was drawn for the old text: once more for the new.)
+        self.window = Some(meta.id);
+        // (The tiles below were drawn for the old text: once more for the new.)
         ctx.request_repaint();
-        ctx.memory_mut(|m| m.request_focus(edit_id()));
-        if let Some(mut state) = egui::text_edit::TextEditState::load(&ctx, edit_id()) {
-            let end = egui::text::CCursor::new(self.query.chars().count());
-            state.cursor.set_char_range(Some(egui::text::CCursorRange::one(end)));
-            state.store(&ctx, edit_id());
-        }
+        ctx.memory_mut(|m| m.surrender_focus(edit_id()));
     }
 }
 

@@ -13,16 +13,35 @@ impl RustCord {
         CentralPanel::default().frame(Frame::none().fill(t.bg_tertiary)).show(ctx, |ui| {
             let mut area = ui.max_rect();
             // Adding an account: a bar that says so, whose × goes back to the running one.
-            let adding = self.adding_account && self.login.notice.is_none();
-            let notice = self.login.notice.clone().or_else(|| adding.then(|| crate::i18n::tr("Log in to add an account").to_string()));
+            let slow = self.login.slow_notice && self.login.notice.is_none();
+            let adding = self.adding_account && self.login.notice.is_none() && !slow;
+            let notice = self.login.notice.clone().or_else(|| {
+                let text = if slow {
+                    "Discord's login page is taking a long time to load. If it stays empty, check that discord.com opens in your browser."
+                } else if adding {
+                    "Log in to add an account"
+                } else {
+                    return None;
+                };
+                Some(crate::i18n::tr(text).to_string())
+            });
             if let Some(text) = notice {
+                // (A slow page can be loaded again: a button after the text.)
+                let again = if slow { 12.0 + super::button::notice_button_width(ui, "Try Again") } else { 0.0 };
                 // (A long notice wraps, and the bar grows to fit it.)
-                let galley = ui.painter().layout(text, crate::style::medium(14.0), Color32::WHITE, (area.width() - 2.0 * NOTICE).max(100.0));
+                let galley = ui.painter().layout(text, crate::style::medium(14.0), Color32::WHITE, (area.width() - 2.0 * NOTICE - again).max(100.0));
                 let bar = Rect::from_min_size(area.min, vec2(area.width(), NOTICE.max(galley.size().y + 18.0)));
                 area.min.y = bar.bottom();
                 ui.painter().rect_filled(bar, 0.0, if adding { t.accent } else { t.danger });
-                let text_rect = Align2::CENTER_CENTER.anchor_size(bar.center(), galley.size());
+                let text_rect = Align2::CENTER_CENTER.anchor_size(bar.center() - vec2(again / 2.0, 0.0), galley.size());
                 ui.painter().galley(text_rect.min, galley, Color32::WHITE);
+                if slow {
+                    let rect = Rect::from_min_size(egui::pos2(text_rect.right() + 12.0, bar.center().y - 12.0), vec2(again, 24.0));
+                    let button = ui.allocate_new_ui(UiBuilder::new().max_rect(rect), |ui| super::button::notice_button(ui, "Try Again", Color32::WHITE, crate::style::rgba(255, 255, 255, 40)));
+                    if button.inner.clicked() {
+                        self.retire_login_view();
+                    }
+                }
                 let close = Rect::from_center_size(egui::pos2(bar.right() - NOTICE / 2.0, bar.center().y), vec2(24.0, 24.0));
                 let b = ui.interact(close, egui::Id::new("login_notice_close"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
                 let c = if b.hovered() { Color32::WHITE } else { crate::style::rgba(255, 255, 255, 200) };
@@ -30,7 +49,9 @@ impl RustCord {
                 ui.painter().line_segment([m + vec2(-h, -h), m + vec2(h, h)], Stroke::new(1.5_f32, c));
                 ui.painter().line_segment([m + vec2(-h, h), m + vec2(h, -h)], Stroke::new(1.5_f32, c));
                 if b.clicked() {
-                    if self.adding_account {
+                    if slow {
+                        self.login.slow_notice = false;
+                    } else if self.adding_account {
                         self.cancel_add_account();
                     } else {
                         self.login.notice = None;
@@ -38,18 +59,33 @@ impl RustCord {
                 }
             }
             match self.login.open_error.clone() {
-                // WebView2 couldn't start: say so, and offer another go.
+                // WebView2 couldn't start: say so, and offer another go (and,
+                // where it isn't installed, Microsoft's installer first).
                 Some(err) => {
                     self.login.webview_rect = None;
-                    let rect = Rect::from_center_size(area.center(), vec2(area.width().min(440.0), 140.0));
+                    let no_runtime = self.login.no_runtime;
+                    let rect = Rect::from_center_size(area.center(), vec2(area.width().min(440.0), if no_runtime { 220.0 } else { 160.0 }));
                     ui.allocate_new_ui(UiBuilder::new().max_rect(rect), |ui| {
                         ui.vertical_centered(|ui| {
                             ui.label(crate::style::bold(crate::i18n::tr("Couldn't open the login page")).size(20.0).color(t.header_primary));
                             ui.add_space(8.0);
-                            ui.label(RichText::new(err).size(14.0).color(t.header_secondary));
+                            let detail = if no_runtime {
+                                crate::i18n::tr("Discord's login page needs Microsoft's WebView2 Runtime, which isn't on this PC. Install it, then choose Try Again.").to_string()
+                            } else {
+                                err
+                            };
+                            ui.label(RichText::new(detail).size(14.0).color(t.header_secondary));
                             ui.add_space(16.0);
-                            if super::button::Button::primary("Try Again").show(ui, &t).clicked() {
+                            if no_runtime {
+                                if super::button::Button::primary("Get WebView2").show(ui, &t).clicked() {
+                                    ui.ctx().open_url(egui::OpenUrl::new_tab(crate::login_view::RUNTIME_DOWNLOAD));
+                                }
+                                ui.add_space(8.0);
+                            }
+                            let again = if no_runtime { super::button::Button::secondary("Try Again") } else { super::button::Button::primary("Try Again") };
+                            if again.show(ui, &t).clicked() {
                                 self.login.open_error = None;
+                                self.login.no_runtime = false;
                             }
                         });
                     });
