@@ -16,7 +16,7 @@
 //! Linux ownership: one portal session and one bounded media pipeline, no recorder.
 use super::{
     AudioChunk, Change, EncodedFrame, MAX_ENCODED_BYTES, MAX_SHARE_HEIGHT, MAX_SHARE_WIDTH,
-    NativeSource, Settings, Shared, SourceId, audio_linux, camera, encoder,
+    NativeSource, Settings, Shared, SourceId, adapt, audio_linux, camera, device_sound, encoder,
     gstreamer::{self as capture, Capture, Gpu, Mode},
     portal::{self, Portal},
 };
@@ -43,6 +43,14 @@ const PREVIEW_IDLE: Duration = Duration::from_secs(1);
 const CAMERA_BUSY: Duration = Duration::from_secs(2);
 const CAMERA_RETRY: Duration = Duration::from_millis(200);
 const MOVED: &str = "That screen moved or was disconnected. Choose it again";
+
+/// Whether an encoder that can't change its bitrate while it runs is opened again for a new
+/// one: viewers see a jolt each time, so only for a cut that matters, and rarely for more.
+fn worth_reopening(current: u32, target: u32, open_for: Duration) -> bool {
+    let (current, target) = (u64::from(current), u64::from(target));
+    (target * 100 <= current * 80 && open_for >= Duration::from_secs(1))
+        || (target * 100 >= current * 140 && open_for >= Duration::from_secs(10))
+}
 
 /// The portal is asked on every desktop; a native X11 session also lists its monitors, which
 /// are captured without one (and come first: X11 portals rarely share screens).
@@ -436,8 +444,9 @@ fn pipewire_source(
     if std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|desktop| niri_desktop(&desktop)) {
         timestamp_niri_frames(&source)?;
     }
-    // Damage-driven desktops still need a fresh IDR when a viewer joins an idle screen.
-    source.set_property("keepalive-time", 1000i32);
+    // Damage-driven desktops still need a fresh IDR when a viewer joins an idle screen, and
+    // what stopped moving gets sharp only as it is encoded again.
+    source.set_property("keepalive-time", 100i32);
     source.set_property("min-buffers", 2i32);
     source.set_property("max-buffers", 4i32);
     Ok(source)
@@ -462,7 +471,7 @@ impl Target {
                 bound,
                 region: None,
                 pick: None,
-                camera: Some(camera::find(id, (bound.width, bound.height))?),
+                camera: Some(camera::find(id, bound.native, bound.fps)?),
             });
         }
         let x11 = x11_session();
@@ -511,23 +520,33 @@ struct Session<'a> {
     /// The transport's queue for the share's sound; capturing it runs only while asked for.
     audio_send: Option<tokio::sync::mpsc::Sender<AudioChunk>>,
     audio: Option<audio_linux::Worker>,
+    /// The sound of the capture card that is shared, in place of the applications'.
+    device_sound: Option<device_sound::DeviceSound>,
 }
 
 impl Session<'_> {
-    /// Capture other applications' sound while `wanted`; stop capturing it otherwise.
-    fn set_audio(&mut self, wanted: bool) {
-        if !wanted {
+    /// Capture what goes with `target` while its sound is wanted: other applications' sound,
+    /// or a capture card's own. Stop capturing it otherwise.
+    fn set_audio(&mut self, target: &Target) {
+        let wanted = target.bound.audio;
+        self.device_sound = None;
+        if !wanted || target.camera.is_some() {
             // Joins the capture thread, which then disconnects from the sound server.
             self.audio = None;
-            return;
         }
-        if self.audio.is_some() {
+        if !wanted || self.audio.is_some() {
             return;
         }
         let Some(send) = self.audio_send.clone() else {
             return;
         };
         let shared = self.shared;
+        if let SourceId::Camera(id) = target.bound.source {
+            self.device_sound = device_sound::DeviceSound::start(id, send, shared.ready.clone(), shared.audio_epoch.clone())
+                .inspect_err(|error| log::info!("go live: sharing the device without sound: {error}"))
+                .ok();
+            return;
+        }
         match audio_linux::Worker::start(
             send,
             shared.stop.clone(),
@@ -535,7 +554,10 @@ impl Session<'_> {
             shared.audio_epoch.clone(),
         ) {
             Ok(worker) => self.audio = Some(worker),
-            Err(error) => log::warn!("go live: sharing without audio: {error}"),
+            Err(error) => {
+                log::warn!("go live: sharing without audio: {error}");
+                shared.preview.stats.sound.silent();
+            }
         }
     }
 }
@@ -589,8 +611,9 @@ pub(super) fn run(
         publisher: Publisher::new(shared.preview.clone()),
         audio_send,
         audio: None,
+        device_sound: None,
     };
-    session.set_audio(target.bound.audio);
+    session.set_audio(&target);
     let mut trying: Option<Trying> = None;
     let result = runtime.block_on(async {
         loop {
@@ -614,7 +637,7 @@ pub(super) fn run(
                             trying = Some(Trying { reply, previous });
                             // The old capture's sound is left behind.
                             shared.audio_epoch.fetch_add(1, Ordering::AcqRel);
-                            session.set_audio(target.bound.audio);
+                            session.set_audio(&target);
                         }
                         // What runs carries on.
                         Err(error) => {
@@ -636,7 +659,7 @@ pub(super) fn run(
             let _ = reply.send(Err(ended));
             target = previous;
             shared.audio_epoch.fetch_add(1, Ordering::AcqRel);
-            session.set_audio(target.bound.audio);
+            session.set_audio(&target);
         }
     });
     shared.ready.store(false, Ordering::Release);
@@ -691,6 +714,7 @@ async fn capture_target(
     let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
     let modes = Mode::order(gpu, camera.is_some() || copy_first(gpu, &desktop));
     let mut mode_index = 0;
+    let mut shrink = adapt::Shrink::new(Instant::now());
     // When the camera first refused to be read.
     let mut refused: Option<Instant> = None;
     if let Some(camera) = camera {
@@ -738,9 +762,10 @@ async fn capture_target(
         keyframe.store(true, Ordering::Release);
         let mut active_bitrate = bitrate
             .load(Ordering::Acquire)
-            .clamp(250_000, settings.bit_rate());
+            .clamp(super::MIN_BIT_RATE, settings.bit_rate());
+        let sent = shrink.apply(settings);
         let Ok(pipeline) = Capture::new(
-            settings,
+            sent,
             mode,
             active_bitrate,
             source,
@@ -758,13 +783,16 @@ async fn capture_target(
             },
         ) else {
             log::info!("{what}: {} is unavailable", mode.label());
+            if shrink.give_up() {
+                mode_index -= 1;
+            }
             continue;
         };
         log::info!(
-            "{what}: capturing {}x{} at {} fps with {}",
-            settings.width,
-            settings.height,
-            settings.fps,
+            "{what}: sending {}x{} at {} fps with {}",
+            sent.width,
+            sent.height,
+            sent.fps,
             mode.label()
         );
         // The change being tried has started: what was shared before it is let go.
@@ -773,7 +801,8 @@ async fn capture_target(
         }
         preview
             .stats
-            .set_size(settings.width as usize, settings.height as usize);
+            .set_size(sent.width as usize, sent.height as usize);
+        let opened = Instant::now();
         let mut software = None;
         let mut waiting_keyframe = true;
         let mut first_frame = None;
@@ -857,33 +886,42 @@ async fn capture_target(
                     break;
                 }
                 log::warn!("{what}: {} failed", mode.label());
+                if shrink.give_up() {
+                    mode_index -= 1;
+                }
                 break;
             }
             let wanted = bitrate
                 .load(Ordering::Acquire)
-                .clamp(250_000, settings.bit_rate());
+                .clamp(super::MIN_BIT_RATE, settings.bit_rate());
             // Let startup/recovery reach its deadline: changing targets must not
             // repeatedly restart a failing encoder before the fallback can run.
             if wanted != active_bitrate && !waiting_keyframe {
-                if mode != Mode::Software && pipeline.set_bitrate(wanted) {
-                    active_bitrate = wanted;
-                } else if super::software_rate_change(active_bitrate, wanted) {
-                    // Restarts cost an IDR, so only large moves apply. Older plugins
-                    // cannot change rate while playing: reopen the same mode with a
-                    // fresh PipeWire remote, keeping the approved portal.
-                    if mode != Mode::Software {
-                        mode_index -= 1;
-                        break;
+                if mode == Mode::Software {
+                    // One that can't change its rate yet hasn't encoded anything either.
+                    if let Some(encoder) = &mut software
+                        && !super::set_software_bitrate(encoder, active_bitrate, wanted)
+                    {
+                        software = None;
                     }
-                    software = None;
-                    waiting_keyframe = true;
-                    keyframe.store(true, Ordering::Release);
                     active_bitrate = wanted;
+                } else if pipeline.set_bitrate(wanted) {
+                    active_bitrate = wanted;
+                } else if worth_reopening(active_bitrate, wanted, opened.elapsed()) {
+                    // Older plugins cannot change rate while playing: reopen the same mode
+                    // with a fresh PipeWire remote, keeping the approved portal.
+                    mode_index -= 1;
+                    break;
                 }
+            }
+            let now = Instant::now();
+            if !waiting_keyframe && shrink.tick(settings, wanted, now) {
+                // Reopened like a window that was resized.
+                mode_index -= 1;
+                break;
             }
             // The preview branch runs while the application shows it, and until the
             // first picture proves this capture works.
-            let now = Instant::now();
             if preview_wanted.load(Ordering::Acquire) {
                 last_wanted = now;
             }
@@ -895,7 +933,7 @@ async fn capture_target(
             if let Some(sample) = pipeline.preview.try_pull_sample(gst::ClockTime::ZERO) {
                 first_preview = None;
                 if preview_wanted.swap(false, Ordering::AcqRel) {
-                    let picture = capture::Preview::of(&sample, settings)?;
+                    let picture = capture::Preview::of(&sample, sent)?;
                     let mut filled = Ok(());
                     session
                         .publisher
@@ -932,13 +970,15 @@ async fn capture_target(
                 withheld = !room;
                 if room && let Some(sample) = pipeline.frames.try_pull_sample(gst::ClockTime::ZERO)
                 {
+                    // (Before the encoding, which takes longer for one picture than another.)
+                    let captured = Instant::now();
                     let (data, is_keyframe) = if mode == Mode::Software {
                         let encoder = match &mut software {
                             Some(encoder) => encoder,
-                            None => software.insert(encoder(settings, active_bitrate)?),
+                            None => software.insert(encoder(sent, active_bitrate)?),
                         };
                         let force = keyframe.swap(false, Ordering::AcqRel) || waiting_keyframe;
-                        capture::encode_i420(&sample, settings, encoder, force)?
+                        capture::encode_i420(&sample, sent, encoder, force)?
                     } else {
                         let buffer = sample
                             .buffer()
@@ -958,10 +998,12 @@ async fn capture_target(
                         )
                     };
                     if !data.is_empty() && (!waiting_keyframe || is_keyframe) {
+                        shrink.encoded(data.len());
                         let frame = EncodedFrame {
                             data,
                             keyframe: is_keyframe,
-                            timestamp: (session.origin.elapsed().as_micros() * 90 / 1000) as u32,
+                            timestamp: (captured.duration_since(session.origin).as_micros() * 90 / 1000) as u32,
+                            captured: captured.into(),
                         };
                         if ready.load(Ordering::Acquire)
                             && !stop.load(Ordering::Acquire)
@@ -1045,6 +1087,17 @@ mod tests {
                 height,
             },
         }
+    }
+
+    #[test]
+    fn an_encoder_reopens_for_big_changes_only() {
+        let (second, long) = (Duration::from_secs(1), Duration::from_secs(10));
+        assert!(worth_reopening(4_000_000, 3_200_000, second));
+        assert!(!worth_reopening(4_000_000, 3_300_000, long));
+        assert!(!worth_reopening(4_000_000, 1_000_000, second / 2));
+        assert!(worth_reopening(4_000_000, 5_600_000, long));
+        assert!(!worth_reopening(4_000_000, 9_000_000, long / 2));
+        assert!(!worth_reopening(4_000_000, 5_000_000, long));
     }
 
     #[test]

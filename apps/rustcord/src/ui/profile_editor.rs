@@ -10,9 +10,8 @@
 //! effect to `PATCH /users/@me/profile` (`/guilds/{id}/profile/@me`); then a
 //! new server tag to `PUT /users/@me/clan`.
 
-use crate::app::{CaptchaPrompt, RustCord};
 use crate::backend::Command;
-use crate::captcha_view::Challenge;
+use crate::app::RustCord;
 use crate::style::{icon, icon_font, overlay, rgb, Theme};
 use discord::model::{AvatarDecoration, Collectibles, DisplayNameStyle, Id, Nameplate, PrimaryGuild, ProfileCollectible, ProfileEffectRef, ProfileGame, ProfileMeta, ProfileWidget, ProfileWidgetData, User, UserProfile};
 use eframe::egui::{self, color_picker, pos2, vec2, Align2, Color32, FontId, Frame, Key, Margin, Order, Rect, RichText, ScrollArea, Sense, Stroke, Ui};
@@ -273,6 +272,8 @@ pub struct ProfileEditor {
     drawn: u64,
     /// The open tile's popup: which, where, and the pass it opened in.
     picker: Option<(Tile, egui::Pos2, u64)>,
+    crop: Option<super::crop::Crop>,
+    crop_avatar: bool,
     /// Which of [`BIO_PROMPTS`] the bio box shows.
     prompt: usize,
     /// The collectibles you own, read once per opening of Settings.
@@ -280,10 +281,9 @@ pub struct ProfileEditor {
     /// The pictures put in egui's image cache for the preview.
     pictures: Vec<String>,
     /// A save under way: what's left to send, the request waiting for its
-    /// answer (and whether a captcha was solved for it), and whether one failed.
+    /// answer, and whether one failed.
     steps: VecDeque<Step>,
     sending: Option<Step>,
-    solved: bool,
     failed: bool,
     /// Every game's name for Game Collection's search, once asked for.
     game_names: Option<Result<Arc<Vec<crate::games::GameName>>, String>>,
@@ -297,13 +297,14 @@ pub struct ProfileEditor {
 
 impl ProfileEditor {
     pub fn popup_open(&self) -> bool {
-        self.picker.is_some()
+        self.picker.is_some() || self.crop.is_some()
     }
 
     /// Settings closed: the popup goes, and the collectibles are read again
     /// next time.
     pub fn closed(&mut self) {
         self.picker = None;
+        self.crop = None;
         self.owned = None;
     }
 
@@ -411,12 +412,6 @@ pub(super) fn server_tag_body(guild: Option<Id>) -> Value {
     }
 }
 
-/// The captcha to show for a refused save, if Discord asked for one and it
-/// hasn't been solved for this request already.
-fn captcha_for(error: &str, solved: bool) -> Option<Challenge> {
-    Challenge::from_error(error).filter(|_| !solved)
-}
-
 /// The collectibles in `GET /users/@me/collectibles-purchases` that haven't
 /// run out. Bundles and colour variants count as the things in them.
 fn owned(purchases: &Value, now: chrono::DateTime<chrono::Utc>) -> Vec<Owned> {
@@ -457,7 +452,7 @@ fn plate_of(c: &Cosmetic) -> Nameplate {
 
 /// Someone wearing nameplate `c` (what the nameplate painter draws from).
 fn wearing(c: &Cosmetic) -> User {
-    User { collectibles: Some(Collectibles { nameplate: Some(plate_of(c)) }), ..Default::default() }
+    User { collectibles: Some(Box::new(Collectibles { nameplate: Some(plate_of(c)) })), ..Default::default() }
 }
 
 /// What your profile (or your profile in `guild`) says now.
@@ -505,8 +500,8 @@ fn extension(hash: &str) -> &'static str {
 fn preview(me: &User, profile: &UserProfile, guild: Option<Id>, d: &Draft, tag: Option<PrimaryGuild>) -> (UserProfile, Option<String>, String) {
     let mut p = profile.clone();
     let mut user = if p.user.username.is_empty() { me.clone() } else { std::mem::take(&mut p.user) };
-    user.primary_guild = tag.clone();
-    user.clan = tag;
+    user.primary_guild = tag.map(Box::new);
+    user.clan = user.primary_guild.clone();
     user.collectibles = me.collectibles.clone();
     user.avatar_decoration_data = match (&d.decoration, guild) {
         (Some(c), _) => Some(AvatarDecoration { asset: c.asset.clone(), sku_id: Some(c.sku) }),
@@ -515,7 +510,7 @@ fn preview(me: &User, profile: &UserProfile, guild: Option<Id>, d: &Draft, tag: 
         (None, None) => None,
     };
     if guild.is_none() {
-        user.collectibles = Some(Collectibles { nameplate: d.nameplate.as_ref().map(plate_of) });
+        user.collectibles = Some(Box::new(Collectibles { nameplate: d.nameplate.as_ref().map(plate_of) }));
     }
     let name = (!d.name.trim().is_empty()).then(|| d.name.trim().to_string());
     match guild {
@@ -567,24 +562,20 @@ fn product_thumbnail(product: &Value) -> Option<String> {
     product["items"].as_array()?.iter().find_map(|i| i["thumbnailPreviewSrc"].as_str()).map(str::to_string)
 }
 
-/// Ask for an image file and keep it for the preview and the save.
-pub(super) fn pick_picture(ctx: &egui::Context) -> Option<Picture> {
-    let path = rfd::FileDialog::new().add_filter("Image", &["png", "jpg", "jpeg", "gif", "webp"]).pick_file()?;
-    let bytes = std::fs::read(&path).ok()?;
-    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("png").to_ascii_lowercase();
-    let mime = match ext.as_str() {
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        _ => "image/png",
+pub(super) fn pick_picture(aspect: f32) -> Option<super::crop::Crop> {
+    // (A test window has its file named, `RUSTCORD_DEV_FILE`: nobody sees a dialog there.)
+    let path = match crate::diagnostics::dev_var_os("RUSTCORD_DEV_FILE") {
+        Some(file) => file.into(),
+        None => crate::file_dialog::new().add_filter(crate::i18n::tr("Images"), &["png", "jpg", "jpeg", "gif", "webp"]).pick_file()?,
     };
-    use base64::Engine;
-    let data = format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(&bytes));
-    // (A name of its own each time, as the image cache goes by name; none
-    // that ends in ".gif", which the animation player would take.)
+    Some(super::crop::Crop::new(std::fs::read(path).ok()?.into(), aspect))
+}
+
+pub(super) fn preview_picture(ctx: &egui::Context, upload: super::crop::Upload) -> Picture {
     let uri = format!("bytes://profile-draft/{}", ctx.cumulative_pass_nr());
-    ctx.include_bytes(uri.clone(), bytes);
-    Some(Picture { data: data.into(), uri, animated: ext == "gif" })
+    let animated = upload.bytes.starts_with(b"GIF8");
+    ctx.include_bytes(uri.clone(), egui::load::Bytes::Shared(upload.bytes));
+    Picture { data: upload.data_uri.into(), uri, animated }
 }
 
 /// A tile's heading, with Discord's Nitro mark on the ones that need it.
@@ -726,7 +717,7 @@ impl RustCord {
                 return;
             }
             None => {
-                self.want_profile(me, guild);
+                self.want_profile(me, guild, discord::http::ProfilePlace::Plain);
                 self.profile_editor.preview = None;
                 super::chat_placeholder::text_rows(ui, 2, t.text_normal, 5);
                 return;
@@ -839,7 +830,6 @@ impl RustCord {
 
     fn send_next_profile_step(&mut self) {
         let e = &mut self.profile_editor;
-        e.solved = false;
         e.sending = e.steps.pop_front();
         match e.sending.clone() {
             Some(Step::Patch { tag, path, body }) => self.api(tag, reqwest::Method::PATCH, path, Some(body)),
@@ -859,52 +849,15 @@ impl RustCord {
         // earlier answer would hold the old pronouns and bio).
         if let Some(key) = self.profile_editor.key.take() {
             self.profiles.remove(&key);
-            self.profile_requested.remove(&key);
+            self.profile_asked.remove(&key);
         }
         self.profile_editor.original = self.profile_editor.draft.clone();
-    }
-
-    /// Send the challenged request again with the captcha you solved for it.
-    pub(crate) fn profile_save_solved(&mut self, captcha: discord::model::CaptchaAnswer) {
-        let Some(step) = self.profile_editor.sending.clone() else { return };
-        self.profile_editor.solved = true;
-        let tag = step.tag();
-        let (method, path, body) = match step {
-            Step::Patch { path, body, .. } => (reqwest::Method::PATCH, path, body),
-            Step::Put { path, body, .. } => (reqwest::Method::PUT, path, body),
-            Step::Tag(choice) => (reqwest::Method::PUT, "/users/@me/clan".to_string(), server_tag_body(choice)),
-        };
-        self.api_results.remove(tag);
-        self.api_pending.insert(tag.to_string());
-        self.backend.send(Command::ApiSolved { tag: tag.to_string(), method, path, body, captcha });
-    }
-
-    /// You closed the captcha: that request is off, and the save goes on
-    /// with the next.
-    pub(crate) fn profile_save_cancelled(&mut self) {
-        self.profile_editor.failed = true;
-        self.send_next_profile_step();
     }
 
     /// The answer to the request a save is waiting for (called every frame:
     /// a save goes on after Settings is closed).
     pub(super) fn profile_save_answers(&mut self) {
         let Some(tag) = self.profile_editor.sending.as_ref().map(Step::tag) else { return };
-        let solved = self.profile_editor.solved;
-        // A captcha at a time: a challenge waits while another is shown.
-        let challenge = match self.api_result(tag) {
-            None => return,
-            Some(Err(e)) => captcha_for(e, solved),
-            Some(Ok(_)) => None,
-        };
-        if let Some(challenge) = challenge {
-            if self.captcha.is_none() {
-                self.api_results.remove(tag);
-                log::info!("captcha: Discord wants one to save your profile");
-                self.captcha = Some(CaptchaPrompt { msg: Default::default(), friend: None, friend_stranger: false, friend_name: None, server: None, profile_save: true, challenge, view: None, rect: None, error: None });
-            }
-            return;
-        }
         let Some(result) = self.api_take(tag) else { return };
         match result {
             // (The clan's answer isn't a whole user: `set_server_tag` has
@@ -919,6 +872,12 @@ impl RustCord {
             Ok(_) => {}
             Err(e) => {
                 self.profile_editor.failed = true;
+                // What was in it (the names of the fields, not what they
+                // say): a refusal alone doesn't tell which part Discord minds.
+                if let Some(Step::Patch { path, body, .. }) = &self.profile_editor.sending {
+                    let fields: Vec<&str> = body.as_object().into_iter().flat_map(|b| b.keys().map(String::as_str)).collect();
+                    log::warn!("profile: {path} refused, with {}: {e}", fields.join(", "));
+                }
                 self.toast(crate::i18n::trf("Couldn't save your profile: {e}", &[("e", &e)]), true);
             }
         }
@@ -1059,6 +1018,17 @@ impl RustCord {
 
     /// The popup of the tile that was clicked.
     fn profile_picker_ui(&mut self, ctx: &egui::Context, t: &Theme) {
+        if let Some(upload) = super::crop::Crop::show(&mut self.profile_editor.crop, ctx, t) {
+            let picture = preview_picture(ctx, upload);
+            self.profile_editor.pictures.push(picture.uri.clone());
+            if picture.animated && !self.full_nitro() {
+                self.toast(crate::i18n::tr("You need Nitro to change this."), true);
+            } else {
+                let d = &mut self.profile_editor.draft;
+                *if self.profile_editor.crop_avatar { &mut d.avatar } else { &mut d.banner } = Some(Some(picture));
+            }
+            self.forget_unused_pictures();
+        }
         let Some((which, at, opened)) = self.profile_editor.picker else { return };
         let collectible = matches!(which, Tile::Decoration | Tile::Effect | Tile::Nameplate);
         // The collectibles you own: asked for once, read once.
@@ -1285,22 +1255,13 @@ impl RustCord {
         if !change && !remove {
             return false;
         }
-        let new = if change {
-            let Some(p) = pick_picture(ui.ctx()) else { return true };
-            self.profile_editor.pictures.push(p.uri.clone());
-            Some(p)
-        } else {
-            None
-        };
-        // Moving pictures are a Nitro perk.
-        if new.as_ref().is_some_and(|p| p.animated) && !self.full_nitro() {
-            self.toast(crate::i18n::tr("You need Nitro to change this."), true);
-        } else {
-            // (Taking away a picture just chosen, with none saved, changes nothing.)
-            let value = if new.is_none() && !saved { None } else { Some(new) };
-            let d = &mut self.profile_editor.draft;
-            *if avatar { &mut d.avatar } else { &mut d.banner } = value;
+        if change {
+            self.profile_editor.crop_avatar = avatar;
+            self.profile_editor.crop = pick_picture(if avatar { 1.0 } else { 2.5 });
+            return true;
         }
+        let d = &mut self.profile_editor.draft;
+        *if avatar { &mut d.avatar } else { &mut d.banner } = saved.then_some(None);
         self.forget_unused_pictures();
         true
     }
@@ -1580,14 +1541,5 @@ mod tests {
         assert_eq!(picture("bytes://a"), Picture { data: "other".into(), ..picture("bytes://a") });
         assert_ne!(picture("bytes://a"), picture("bytes://b"));
         assert_eq!(cosmetic(1), Cosmetic { asset: "x".into(), ..cosmetic(1) });
-    }
-
-    #[test]
-    fn a_challenged_save_asks_for_the_captcha_once() {
-        let error = r#"Discord returned 400: {"captcha_key":["x"],"captcha_sitekey":"k","captcha_service":"hcaptcha"}"#;
-        assert!(captcha_for(error, false).is_some());
-        // Refused again after you solved it: an error, not another round.
-        assert!(captcha_for(error, true).is_none());
-        assert!(captcha_for("Discord returned 400: {}", false).is_none());
     }
 }

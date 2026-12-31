@@ -142,7 +142,7 @@ fn menu_row(ui: &mut Ui, t: &Theme, glyph: Option<&str>, label: &str, chevron: b
 }
 
 /// A dark, rounded single-line input like Discord's forms.
-fn form_input(ui: &mut Ui, t: &Theme, text: &mut String, hint: &str, max: usize, id: egui::Id) -> egui::Response {
+pub(super) fn form_input(ui: &mut Ui, t: &Theme, text: &mut String, hint: &str, max: usize, id: egui::Id) -> egui::Response {
     let out = Frame::none()
         .fill(t.input_bg)
         .rounding(8.0)
@@ -302,23 +302,24 @@ fn time_left(poll: &Poll) -> String {
     }
 }
 
+/// A poll answer's emoji, as Discord web sends it (a server's by its id only).
 fn emoji_json(e: &PickedEmoji) -> Value {
     match e {
         PickedEmoji::Unicode(s) => json!({ "name": crate::emoji::qualified(s) }),
-        PickedEmoji::Custom { id, name, animated } => json!({ "id": id.to_string(), "name": name, "animated": animated }),
+        PickedEmoji::Custom { id, .. } => json!({ "id": id.to_string(), "name": "" }),
     }
 }
 
 fn emoji_image(e: &PickedEmoji) -> String {
     match e {
         PickedEmoji::Unicode(s) => crate::emoji::twemoji_url(s),
-        PickedEmoji::Custom { id, animated, .. } => format!("https://cdn.discordapp.com/emojis/{id}.{}?size=48", if *animated { "gif" } else { "png" }),
+        PickedEmoji::Custom { id, animated, .. } => super::emoji_img(*id, *animated, 48),
     }
 }
 
 fn reaction_image(e: &discord::model::ReactionEmoji) -> Option<String> {
     match (e.id, e.name.as_deref()) {
-        (Some(id), _) => Some(format!("https://cdn.discordapp.com/emojis/{id}.{}?size=48", if e.animated { "gif" } else { "png" })),
+        (Some(id), _) => Some(super::emoji_img(id, e.animated, 48)),
         (None, Some(n)) if !n.is_empty() => Some(crate::emoji::twemoji_url(n)),
         _ => None,
     }
@@ -405,6 +406,7 @@ fn builtin_id(name: &str) -> Option<&'static str> {
         "timeout" => "-13",
         "msg" => "-14",
         "leave" => "-15",
+        "gif" => "-16",
         "sticker" => "-17",
         "schedule" => "-19",
         _ => return None,
@@ -412,8 +414,9 @@ fn builtin_id(name: &str) -> Option<&'static str> {
 }
 
 /// An option of a built-in command: (type, name, description, required).
+/// Text other than a message (a nickname, a reason) holds no mentions.
 fn builtin_option(kind: u8, name: &str, desc: &str, required: bool) -> Value {
-    json!({ "type": kind, "name": name, "description": crate::i18n::tr(desc), "required": required })
+    json!({ "type": kind, "name": name, "description": crate::i18n::tr(desc), "required": required, "literal": u64::from(kind) == super::slash::STRING && name != "message" })
 }
 
 /// A choice list for a built-in option: (value, label).
@@ -480,6 +483,7 @@ fn builtin_commands(source: &PickerSource) -> Vec<CommandEntry> {
             list.push(("timeout", "Timeout user", vec![user("The user to timeout"), duration, builtin_option(3, "reason", "The reason for timing them out, if any", false)]));
         }
     }
+    list.push(("gif", "Search Animated GIFs on the Web", vec![builtin_option(3, "query", "Search for a GIF", true)]));
     list.push(("msg", "Message user", vec![builtin_option(6, "user", "The user to message", true), builtin_option(3, "message", "Message to send", true)]));
     if kind == Some(channel_kind::GROUP_DM) {
         let mut silent = builtin_option(5, "silent", "Leave without notifying other members", false);
@@ -487,6 +491,7 @@ fn builtin_commands(source: &PickerSource) -> Vec<CommandEntry> {
         list.push(("leave", "Leave Group", vec![silent]));
     }
     list.push(("schedule", "Schedule a message to send later", vec![builtin_option(3, "message", "The message to send", true)]));
+    list.push(("sticker", "Search your stickers", vec![builtin_option(3, "query", "Search for a sticker", true)]));
     list.into_iter()
         .map(|(name, desc, options)| {
             let desc = crate::i18n::tr(desc);
@@ -1065,7 +1070,7 @@ impl RustCord {
         let t = self.theme.clone();
         let mut clear = false;
         Frame::none()
-            .fill(t.bg_secondary)
+            .fill(super::box_bar(&t, t.bg_secondary))
             .rounding(egui::Rounding { nw: 8.0, ne: 8.0, sw: 0.0, se: 0.0 })
             .inner_margin(Margin::symmetric(14.0, 7.0))
             .show(ui, |ui| {
@@ -1085,22 +1090,45 @@ impl RustCord {
         }
     }
 
-    /// Enter in a composer with a time set: hand the text to Discord's scheduler.
-    pub(super) fn send_scheduled(&mut self, ch: Id, text: String) {
-        let Some((_, at)) = self.compose.schedule.take() else { return };
+    /// A time is set over `ch`'s message box for what is sent next.
+    pub(super) fn schedules(&self, ch: Id) -> bool {
+        self.compose.schedule.is_some_and(|(c, _)| c == ch)
+    }
+
+    /// The time set over the message box, as Discord takes it. It counts for
+    /// one message. None, with a word about it, once it has passed.
+    pub(super) fn take_schedule(&mut self) -> Option<String> {
+        let (_, at) = self.compose.schedule.take()?;
         if at <= Local::now() {
             self.toast(crate::i18n::tr("That time has already passed."), true);
-            return;
+            return None;
         }
-        let content = self.expand_shortcodes(&text, ch);
-        let content = self.resolve_mentions(&content, ch);
-        let ts =at.with_timezone(&chrono::Utc).format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
         // (What the Inbox notice says once Discord has it, in Discord's words.)
         let date = crate::dates::format(&at, crate::dates::Format::LongDate);
         let notice = crate::i18n::trf("Message scheduled for {date} at {time}", &[("date", &date), ("time", &crate::dates::format(&at, crate::dates::Format::Time))]);
         self.ctx.data_mut(|d| d.insert_temp(egui::Id::new("sched_label"), notice));
-        let body = json!({ "channel_id": ch.to_string(), "content": content, "scheduled_timestamp": ts, "flags": 0, "attachments": [] });
-        self.api("sched:create", Method::POST, "/users/@me/scheduled-messages", Some(body));
+        Some(at.with_timezone(&chrono::Utc).format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string())
+    }
+
+    /// Enter in a composer with a time set: hand the text to Discord's scheduler.
+    pub(super) fn send_scheduled(&mut self, ch: Id, text: String) {
+        if let Some(at) = self.take_schedule() {
+            let content = self.outgoing_text(&text, ch);
+            self.schedule_message(ch, content, None, at);
+        }
+    }
+
+    /// A link that was picked for `ch` (a GIF) goes out by itself, as on
+    /// Discord: what is written or attached in the message box stays there. A
+    /// reply, a time set for the next message and slowmode count for it.
+    pub(crate) fn send_picked(&mut self, ch: Id, link: String) {
+        if self.schedules(ch) {
+            if let Some(at) = self.take_schedule() {
+                self.schedule_message(ch, link, Some(Vec::new()), at);
+            }
+        } else if !self.slowmode_holds(ch) {
+            self.send_prepared(ch, link, Some(Vec::new()), None);
+        }
     }
 
     /// The date-and-time dialog, from `at` (rounded up to the next quarter
@@ -1211,7 +1239,26 @@ impl RustCord {
             let t = &self.theme;
             let mut save = false;
             let mut cancel = false;
-            let open = modal(ctx, t, "modify_attachment", "Modify Attachment", 408.0, true, |ui| {
+            let width = if d.picture.is_some() { 960.0_f32 } else { 408.0 }.min((ctx.screen_rect().width() - 64.0).max(220.0));
+            let mut encoded = None;
+            let open = modal(ctx, t, "modify_attachment", "Modify Attachment", width, d.picture.is_none(), |ui| {
+                if let Some(editor) = &mut d.picture {
+                    if editor.source != upload.uri {
+                        *editor = super::picture_editor::Editor::unavailable(&upload.uri);
+                    }
+                    if let Some(bytes) = editor.poll(ui) {
+                        encoded = Some(bytes);
+                        save = true;
+                        return;
+                    }
+                    if editor.busy() {
+                        ui.add(egui::Spinner::new().size(32.0).color(t.interactive_normal));
+                        return;
+                    }
+                    editor.ui(ui, t);
+                }
+                let mut submit = false;
+                if d.picture.as_ref().is_none_or(|editor| editor.details) {
                 section_label(ui, t, "Filename");
                 let name = form_input(ui, t, &mut d.name, "", 256, egui::Id::new(("upload_name", &d.uri)));
                 ui.add_space(16.0);
@@ -1227,12 +1274,16 @@ impl RustCord {
                 });
                 ui.add_space(16.0);
                 checkbox(ui, t, &mut d.spoiler, "Mark as spoiler");
+                submit = name.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                }
                 ui.add_space(20.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let base = d.name.trim().trim_start_matches("SPOILER_");
                     let valid = !base.trim().is_empty() && !base.contains(['/', '\\', '\0']);
-                    save = Button::primary("Save").enabled(valid).show(ui, t).clicked()
-                        || (valid && name.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)));
+                    let done = if d.picture.is_some() { "Done" } else { "Save" };
+                    if Button::primary(done).enabled(valid).show(ui, t).clicked() || (valid && submit) {
+                        save = !d.picture.as_mut().is_some_and(|editor| editor.encode(ctx));
+                    }
                     cancel = Button::secondary("Cancel").show(ui, t).clicked();
                 });
             });
@@ -1244,13 +1295,17 @@ impl RustCord {
                     upload.name = name.trim_start_matches("SPOILER_").to_owned();
                     upload.spoiler = d.spoiler || name.starts_with("SPOILER_");
                     upload.description = d.description;
+                    if let Some(bytes) = encoded {
+                        ctx.forget_image(&upload.uri);
+                        super::picture_editor::replace(upload, bytes);
+                    }
                 }
                 ctx.memory_mut(|m| m.request_focus(egui::Id::new(("composer", d.channel.0))));
             }
         }
         let Some((ch, msg, id)) = self.compose.remove_attachment.take() else { return };
         let Some(m) = self.store.message(ch, msg) else { return };
-        if Some(m.author.id) != self.store.me_id() || m.meta.deleted || m.meta.failed || m.meta.pending
+        if Some(m.author.id) != self.store.me_id() || !m.is_live()
             || !self.editing.as_ref().is_some_and(|e| e.channel == ch && e.msg == msg)
             || self.compose.removing.iter().any(|(_, _, pending, _)| *pending == msg) {
             return;
@@ -1274,7 +1329,7 @@ impl RustCord {
             } else {
                 let body = remaining_attachments(m, id);
                 let tag = format!("remove-attachment:{msg}");
-                self.api(&tag, Method::PATCH, format!("/channels/{ch}/messages/{msg}"), Some(body));
+                self.api_in(ch, &tag, Method::PATCH, format!("/channels/{ch}/messages/{msg}"), Some(body));
                 self.compose.removing.push((tag, ch, msg, id));
             }
         } else if !answer.cancel {
@@ -1295,6 +1350,9 @@ impl RustCord {
         // its emoji picker, which sits outside the card, is open).
         let empty = d.question.is_empty() && d.answers.iter().all(|(a, e)| a.is_empty() && e.is_none());
         let click_off = empty && !busy && self.emoji_picker.is_none();
+        // Escape with that list open closes only the list (drawn after this,
+        // so the key is still there for it), not the draft with it.
+        let escape_is_the_lists = self.emoji_picker.is_some() && ctx.input(|i| i.key_pressed(Key::Escape));
         let open = modal(ctx, &t, "poll_dialog", "Create a Poll", 448.0, click_off, |ui| {
             section_label(ui, &t, "Question");
             form_input(ui, &t, &mut d.question, "What question do you want to ask?", 300, egui::Id::new("poll_question"));
@@ -1333,7 +1391,8 @@ impl RustCord {
                                 TextEdit::singleline(text)
                                     .id(egui::Id::new(("poll_answer", i)))
                                     .frame(false)
-                                    .desired_width(full - 24.0 - 24.0 - 16.0)
+                                    // (Beside the two buttons and the spaces between; the last 8 are its own margins.)
+                                    .desired_width(full - 24.0 - 24.0 - 16.0 - 8.0)
                                     .hint_text(RichText::new(crate::i18n::tr("Type your answer")).color(t.text_muted))
                                     .font(FontId::proportional(15.0))
                                     .text_color(t.text_normal)
@@ -1378,7 +1437,7 @@ impl RustCord {
             let label = POLL_HOURS.iter().find(|(h, _)| *h == d.hours).map(|(_, l)| crate::i18n::tr(l)).unwrap_or(crate::i18n::tr("24 hours"));
             ui.scope(|ui| {
                 input_look(ui, &t);
-                crate::ui::select::Select::from_id_salt("poll_duration").width(ui.available_width() - 8.0).selected_text(RichText::new(label).size(15.0)).show_ui(ui, |ui| {
+                crate::ui::select::Select::from_id_salt("poll_duration").width(ui.available_width()).selected_text(RichText::new(label).size(15.0)).show_ui(ui, |ui| {
                     for (h, l) in POLL_HOURS {
                         crate::ui::select::option_value(ui, &mut d.hours, *h, crate::i18n::tr(l));
                     }
@@ -1393,6 +1452,7 @@ impl RustCord {
                 });
             });
         });
+        let open = open || escape_is_the_lists;
         if let Some((i, at)) = pick_emoji {
             self.open_emoji_picker(PickerTarget::PollAnswer(i), at + vec2(8.0, -200.0));
         }
@@ -1411,12 +1471,12 @@ impl RustCord {
                 .collect();
             let body = json!({
                 "content": "",
-                "nonce": Id::from_timestamp_ms(crate::app::now_ms()).0.to_string(),
+                "nonce": crate::app::new_nonce().to_string(),
                 "poll": {
                     "question": { "text": d.question.trim() },
                     "answers": answers,
-                    "duration": d.hours,
                     "allow_multiselect": d.multi,
+                    "duration": d.hours,
                     "layout_type": 1,
                 },
             });
@@ -1443,15 +1503,25 @@ impl RustCord {
 
     /// Make `answers` your votes in a poll here; gives back the ones before.
     fn set_poll_answers(&mut self, ch: Id, msg: Id, answers: &[u32]) -> Vec<u32> {
-        let Some(poll) = self.store.message_mut(ch, msg).and_then(|m| m.poll.as_mut()) else { return Vec::new() };
-        let mine: Vec<u32> = poll.results.as_ref().map(|r| r.answer_counts.iter().filter(|c| c.me_voted).map(|c| c.id).collect()).unwrap_or_default();
-        for a in mine.iter().filter(|a| !answers.contains(a)) {
-            poll.apply_vote(*a, false, true);
+        let mut before = Vec::new();
+        let mut vote = |m: &mut Message| {
+            let Some(poll) = m.poll.as_mut() else { return };
+            let mine: Vec<u32> = poll.results.as_ref().map(|r| r.answer_counts.iter().filter(|c| c.me_voted).map(|c| c.id).collect()).unwrap_or_default();
+            for a in mine.iter().filter(|a| !answers.contains(a)) {
+                poll.apply_vote(*a, false, true);
+            }
+            for a in answers.iter().filter(|a| !mine.contains(a)) {
+                poll.apply_vote(*a, true, true);
+            }
+            before = mine;
+        };
+        // (One found by a search or pinned first: the chat's own copy has the
+        // last word on the votes before.)
+        self.other_copies_mut(ch, msg, &mut vote);
+        if let Some(m) = self.store.message_mut(ch, msg) {
+            vote(m);
         }
-        for a in answers.iter().filter(|a| !mine.contains(a)) {
-            poll.apply_vote(*a, true, true);
-        }
-        mine
+        before
     }
 
     /// Discord's answers to poll votes: a refused vote goes back to the
@@ -1793,7 +1863,7 @@ impl RustCord {
             self.compose.apps_dismissed = None;
         }
         let dismissed = self.compose.apps_dismissed.as_ref().is_some_and(|(c, d)| *c == ch && *d == draft);
-        if !draft.starts_with('/') || draft.contains('\n') || dismissed {
+        if !draft.starts_with('/') || draft.contains('\n') || dismissed || self.fake_typing(&draft) {
             self.compose.apps_nav = 0;
             self.compose.apps_pick = false;
             self.compose.apps_listing = None;
@@ -2149,14 +2219,23 @@ impl RustCord {
         for (name, value) in values {
             let kind = defs.iter().find(|def| def["name"].as_str() == Some(name.as_str())).map_or(super::slash::STRING, super::slash::kind);
             let value = if kind == super::slash::ATTACHMENT {
-                let path = std::path::PathBuf::from(value.as_str().unwrap_or_default());
-                let filename = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
-                // (Checked before anything is read: Discord refuses it anyway.)
-                let size = std::fs::metadata(&path).map(|m| m.len()).map_err(|e| crate::i18n::trf("Couldn't read {name}: {e}", &[("name", &filename), ("e", &e.to_string())]))?;
+                use discord::model::UploadData;
+                let pick = d.options.iter().find(|o| &o.name == name).and_then(|o| o.pick.as_ref());
+                let (filename, data, size) = match pick {
+                    Some(crate::features::OptionPick { kind: crate::features::PickKind::Bytes(bytes), label, .. }) => {
+                        (label.clone(), UploadData::Memory(bytes.clone()), bytes.len() as u64)
+                    }
+                    _ => {
+                        let path = std::path::PathBuf::from(value.as_str().unwrap_or_default());
+                        let filename = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
+                        let size = std::fs::metadata(&path).map(|m| m.len()).map_err(|e| crate::i18n::trf("Couldn't read {name}: {e}", &[("name", &filename), ("e", &e.to_string())]))?;
+                        (filename, UploadData::Disk(path), size)
+                    }
+                };
                 if size > limit {
                     return Err(crate::i18n::trf("Your files are too powerful. Max file size is {size} please.", &[("size", &crate::compress::limit_label(limit))]));
                 }
-                uploads.push(discord::model::Upload { filename, description: None, data: discord::model::UploadData::Disk(path), anonymise: None });
+                uploads.push(discord::model::Upload { filename, description: None, data, anonymise: None });
                 json!(uploads.len() - 1)
             } else {
                 value.clone()
@@ -2170,7 +2249,7 @@ impl RustCord {
             "application_id": d.cmd["application_id"],
             "channel_id": d.channel.to_string(),
             "session_id": session_id,
-            "nonce": Id::from_timestamp_ms(crate::app::now_ms()).0.to_string(),
+            "nonce": crate::app::new_nonce().to_string(),
             "analytics_location": "slash_ui",
             "data": data,
         });
@@ -2179,7 +2258,7 @@ impl RustCord {
             body["guild_id"] = json!(g.to_string());
         }
         if uploads.is_empty() {
-            self.api("cmd:run", Method::POST, "/interactions", Some(body));
+            self.api_in(d.channel, "cmd:run", Method::POST, "/interactions", Some(body));
         } else {
             self.rencord.name_uploads(&mut uploads);
             let tag = format!("cmd:files:{}", body["nonce"].as_str().unwrap_or_default());
@@ -2217,8 +2296,14 @@ impl RustCord {
         if !self.poll_undo.is_empty() {
             self.poll_votes_answered();
         }
-        if let Some(Err(e)) = self.api_take("sticker:send") {
-            self.toast(crate::i18n::trf("Couldn't send the sticker: {error}", &[("error", &e)]), true);
+        match self.api_take("sticker:send") {
+            Some(Err(e)) => self.toast(crate::i18n::trf("Couldn't send the sticker: {error}", &[("error", &e)]), true),
+            Some(Ok(sent)) => {
+                if let Some(channel) = Id::from_value(&sent["channel_id"]) {
+                    self.message_sent(channel);
+                }
+            }
+            None => {}
         }
         if let Some(Err(e)) = self.api_take("cmd:run") {
             self.toast(crate::i18n::trf("Couldn't run the command: {error}", &[("error", &e)]), true);
@@ -2235,12 +2320,13 @@ impl RustCord {
                 continue;
             };
             let (_, mut body) = self.compose.command_files.remove(i);
-            match stored {
-                Ok(attachments) => {
+            match (stored, Id::from_value(&body["channel_id"])) {
+                (Ok(attachments), Some(channel)) => {
                     body["data"]["attachments"] = attachments;
-                    self.api("cmd:run", Method::POST, "/interactions", Some(body));
+                    self.api_in(channel, "cmd:run", Method::POST, "/interactions", Some(body));
                 }
-                Err(e) => self.toast(crate::i18n::trf("Couldn't run the command: {error}", &[("error", &e)]), true),
+                (Ok(_), None) => {}
+                (Err(e), _) => self.toast(crate::i18n::trf("Couldn't run the command: {error}", &[("error", &e)]), true),
             }
         }
         // A new forum post's files are stored: make the post, naming them.
@@ -2248,7 +2334,7 @@ impl RustCord {
             match (stored, self.compose.post_files.take()) {
                 (Ok(attachments), Some((forum, mut body))) => {
                     body["message"]["attachments"] = attachments;
-                    self.api("forum:create", Method::POST, format!("/channels/{forum}/threads"), Some(body));
+                    self.api("forum:create", Method::POST, format!("/channels/{forum}/threads?use_nested_fields=true"), Some(body));
                 }
                 (Err(e), Some(_)) => self.toast(crate::i18n::trf("Couldn't create the post: {e}", &[("e", &e)]), true),
                 // (Given up meanwhile.)
@@ -2269,7 +2355,7 @@ impl RustCord {
             match r {
                 Ok(v) => {
                     if let Some(g) = Id::from_value(&v["guild_id"]) {
-                        self.store.remember_member(g, &v);
+                        self.store.remember_nickname(g, &v);
                     }
                     let text = match v["nick"].as_str() {
                         Some(n) => crate::i18n::trf("Your nickname on this server has been changed to {nickname}.", &[("nickname", &n)]),

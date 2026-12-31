@@ -1,0 +1,59 @@
+# RustCord introduces itself to Discord as Discord's web client does. That client changes every
+# day or two; RustCord looks its build number up by itself, but what else changes there has to be
+# read and followed by hand (see crates/discord/src/fingerprint.rs). This looks once a day, at the
+# public page and without an account, and keeps one issue open while there is something to read.
+#
+# It never fails: a day on which Discord can't be reached is no reason for an email.
+name: Discord's web client
+
+on:
+  schedule:
+    - cron: "23 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  look:
+    if: github.repository == 'VRonGitHub/RustCord'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: |
+            .github/web-client
+            crates/discord/src/fingerprint.rs
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TITLE: Discord's web client changed
+        run: |
+          node .github/web-client/look.mjs > report.md && found=0 || found=$?
+          cat report.md | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "$found" -gt 1 ]; then
+            echo "::notice::Discord's web client couldn't be read today."
+            exit 0
+          fi
+          issue=$(gh issue list --state open --app github-actions --json number,title \
+            --jq 'map(select(.title == env.TITLE))[0].number // empty')
+          if [ "$found" -eq 0 ]; then
+            [ -z "$issue" ] || gh issue close "$issue" --comment "Nothing is different any more."
+            exit 0
+          fi
+          {
+            echo
+            echo "Once RustCord follows this, or leaves it out on purpose:"
+            echo '`node .github/web-client/look.mjs --keep`, and commit `seen.json`.'
+            echo
+            echo "- Automated Response"
+          } >> report.md
+          if [ -n "$issue" ]; then
+            gh issue edit "$issue" --body-file report.md
+          else
+            gh issue create --title "$TITLE" --body-file report.md
+          fi

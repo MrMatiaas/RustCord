@@ -5,15 +5,28 @@
 # the rest of the day once its daily limit is used up. Visitors then see the
 # numbers baked in at build time, so the build has to follow the releases.
 #
+# It also runs every hour for the donations total on the home page (the donate page
+# asks /api/donations for the newest ones itself), and then deploys only if the live
+# site's donations or version numbers are out of date.
+#
 # Needs two repository secrets: CLOUDFLARE_API_TOKEN (a Cloudflare API token
 # with Account > Cloudflare Pages > Edit) and CLOUDFLARE_ACCOUNT_ID.
-# Run it by hand (Actions > Website > Run workflow) after a change to website/.
+# BMC_TOKEN (from developers.buymeacoffee.com) is optional: without it the site
+# keeps the donations it already shows.
+# Run it by hand (Actions > Website > Run workflow) after a change to website/. The maintainer's
+# RustCord runs it to publish a message from the RustCord team (website/lib/team-message.js).
 name: Website
 
 on:
   release:
     types: [published]
+  schedule:
+    - cron: "41 * * * *"
   workflow_dispatch:
+    inputs:
+      message:
+        description: A signed message from the RustCord team (RustCord's own Team Messages page fills this in)
+        required: false
 
 permissions:
   contents: read
@@ -54,18 +67,47 @@ jobs:
           echo "::error::$TAG wasn't in $FEED after 10 minutes"
           exit 1
 
+      - name: Test how PayPal's donations are counted
+        run: node --no-warnings website/lib/paypal.test.mjs
+
+      - name: Test the RAM leaderboard
+        run: node --no-warnings website/lib/ram.test.mjs
+
+      # A scheduled run that can't build waits for the next one instead of failing.
       - name: Build
+        id: build
+        continue-on-error: ${{ github.event_name == 'schedule' }}
         working-directory: website
+        env:
+          BMC_TOKEN: ${{ secrets.BMC_TOKEN }}
+          # The build checks its signature. (Only ever a variable, never part of a command.)
+          TEAM_MESSAGE: ${{ inputs.message }}
         run: node build.mjs
+
+      - name: Is the live site out of date?
+        id: live
+        working-directory: website
+        run: |
+          if [ "$GITHUB_EVENT_NAME" != schedule ]; then echo "deploy=true" >> "$GITHUB_OUTPUT"; exit 0; fi
+          if [ "${{ steps.build.outcome }}" != success ]; then exit 0; fi
+          for file in donations.json latest.json; do
+            if [ -f "dist/$file" ] && ! curl -sS "https://rustcord.app/$file" | cmp -s - "dist/$file"; then
+              echo "$file changed"
+              echo "deploy=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done
 
       # Wrangler and every package it needs, at the versions and checksums in
       # package-lock.json, without running their install scripts.
       - name: Install wrangler
+        if: steps.live.outputs.deploy == 'true'
         working-directory: website
         run: npm ci --ignore-scripts --no-audit --no-fund
 
       # Only this step sees the Cloudflare token.
       - name: Deploy
+        if: steps.live.outputs.deploy == 'true'
         working-directory: website
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}

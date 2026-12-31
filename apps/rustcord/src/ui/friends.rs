@@ -1,11 +1,11 @@
 //! Home → Friends page (Online / All / Pending / Add Friend tabs, with the
 //! Active Now column) and Home → Message Requests.
 
-use super::{over, paint_avatar, paint_status_dot, paint_tag_chip, status_label};
+use super::{over, paint_avatar, paint_status_dot, paint_tag_chip, status_label, SubLine};
 use crate::app::RustCord;
 use crate::features::FriendsTab;
 use crate::style::{bold_font, icon, icon_font, overlay, Theme};
-use discord::model::{Activity, Id, User};
+use discord::model::{Activity, Id, Relationship, User};
 use eframe::egui::{
     self, pos2, vec2, Align2, CentralPanel, Color32, FontId, Frame, Key, Margin, Rect, Response,
     RichText, Rounding, Sense, SidePanel, Stroke, TopBottomPanel, Ui,
@@ -17,14 +17,14 @@ fn paint_chat_bubble(p: &egui::Painter, bubble: Rect, color: Color32) {
     p.rect_filled(bubble, egui::Rounding { nw: r, ne: r, sw: r * 0.22, se: r }, color);
 }
 
-/// Discord's "Active Now" column: 420 px beside a 1920 px window, 360 at
-/// 1280 (both measured). shortcut: the 30% of the page in between is a
-/// guess; measure Discord at about 1600 px to upgrade.
+/// Discord's "Active Now" column: 30% of the page, 360 to 420 px (its
+/// stylesheet, read 2026-12-28); the list beside it gets what is left.
 fn active_now_width(page: f32) -> f32 {
     (page * 0.3).clamp(360.0, 420.0)
 }
-/// Below this content width the column is hidden, like Discord.
-const ACTIVE_NOW_MIN: f32 = 900.0;
+/// The column shows in windows wider than this, however wide the channel
+/// list is.
+const ACTIVE_NOW_MIN: f32 = 1200.0;
 
 /// Add Friend's note: at most this many characters (Discord's limit).
 const NOTE_MAX: usize = 120;
@@ -35,6 +35,22 @@ const NOTE_MAX: usize = 120;
 const ADD_FRIEND_RESULT: &str = "add_friend_result";
 const ADD_FRIEND_SEEN: &str = "add_friend_seen";
 type AddFriendResult = Option<(bool, std::sync::Arc<str>)>;
+
+/// Under the friend requests: Discord's small "View other requests".
+fn other_requests_link(ui: &mut Ui, t: &Theme) {
+    let text = ui.painter().layout_no_wrap(crate::i18n::tr("View other requests").to_string(), crate::style::medium(12.0), t.header_secondary);
+    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
+    let r = Rect::from_min_size(pos2(row.left() + 10.0, row.center().y - text.size().y / 2.0), text.size());
+    let link = ui.interact(r.expand2(vec2(0.0, 4.0)), egui::Id::new("friends_view_others"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+    super::a11y(&link, egui::WidgetType::Button, crate::i18n::tr("View other requests"));
+    if link.hovered() {
+        ui.painter().hline(r.x_range(), r.bottom(), Stroke::new(1.0_f32, t.header_secondary));
+    }
+    ui.painter().galley(r.min, text, t.header_secondary);
+    if link.clicked() {
+        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(OTHER_REQUESTS), true));
+    }
+}
 
 /// The note as Discord web sends it: one line, trimmed, none when empty.
 pub(crate) fn request_note(typed: &str) -> Option<String> {
@@ -160,13 +176,20 @@ enum FriendAct {
     Message,
     /// Start a call in your DM with them: with the camera on, or voice only.
     Call(bool),
+    Ring(Id),
     AddNote,
+    FakeMessage,
     Nickname,
+    Look,
     Invite(Id),
     Remove,
     Ignore(bool),
     Block(bool),
     CopyId,
+    CopyUrl,
+    /// One of your labels for friends, on or off for them.
+    Label(usize),
+    NewLabel,
 }
 
 enum FriendAction {
@@ -184,55 +207,16 @@ enum FriendAction {
     DismissNotice,
 }
 
-/// What a friend row says under the name.
-enum RowSub {
-    /// Activity icon, text, and how many more activities (+N).
-    Game(&'static str, String, usize),
-    Voice,
-    Custom(Option<String>, String),
-    Text(String),
-}
-
-impl RowSub {
-    fn paint(&self, ui: &Ui, painter: &egui::Painter, pos: egui::Pos2, color: Color32) {
-        let font = FontId::proportional(14.0);
-        let with_icon = |glyph: &str, text: &str| {
-            painter.text(pos2(pos.x + 7.0, pos.y), Align2::CENTER_CENTER, glyph, icon_font(13.0), color);
-            super::paint_text_emoji(ui, painter, pos2(pos.x + 18.0, pos.y), text, font.clone(), color)
-        };
-        match self {
-            RowSub::Game(glyph, name, more) => {
-                let r = with_icon(glyph, name);
-                if *more > 0 {
-                    painter.text(pos2(r.right() + 4.0, pos.y), Align2::LEFT_CENTER, format!("+{more}"), font, color);
-                }
-            }
-            RowSub::Voice => {
-                with_icon(icon::SPEAK, crate::i18n::tr("In voice"));
-            }
-            RowSub::Custom(emoji, text) => {
-                let mut x = pos.x;
-                if let Some(url) = emoji {
-                    let r = Rect::from_center_size(pos2(x + 8.0, pos.y), vec2(16.0, 16.0));
-                    if painter.clip_rect().contains_rect(r) {
-                        egui::Image::new(url.as_str()).paint_at(ui, r);
-                    }
-                    x += 20.0;
-                }
-                super::paint_text_emoji(ui, painter, pos2(x, pos.y), text, font, color);
-            }
-            RowSub::Text(text) => {
-                painter.text(pos, Align2::LEFT_CENTER, text, font, color);
-            }
-        }
-    }
-}
-
 /// GET /friend-suggestions (asked for after READY when it counts some).
 pub(crate) const SUGGESTIONS_TAG: &str = "friends:suggestions";
 const IGNORE_SUGGESTION_TAG: &str = "friends:suggestion-ignore";
 /// A row's `kind` for a friend suggestion (Discord's row type 99).
 const SUGGESTION: u8 = 99;
+
+/// "Other requests": open (a temporary flag of egui's), and "Clear all" on
+/// its way.
+const OTHER_REQUESTS: &str = "friends_other_requests";
+const CLEAR_OTHERS_TAG: &str = "friends:clear-others";
 
 struct Row {
     id: Id,
@@ -265,26 +249,11 @@ impl RustCord {
         self.store.users.get(&id).map(|u| crate::streamer::name(u).into_owned()).unwrap_or_else(|| crate::i18n::tr("Unknown").into())
     }
 
-    fn row_sub(&self, id: Id, status: &str) -> RowSub {
-        if let Some(p) = self.store.presences.get(&id).filter(|_| status != "offline") {
-            let acts: Vec<&Activity> = p.activities.iter().filter(|a| a.kind != 4).collect();
-            if let Some(a) = acts.first() {
-                // Spotify & co. show the artist ("state"), games their name.
-                let (glyph, text) = match a.kind {
-                    2 => (icon::HEADPHONES, artists(a)),
-                    1 => (icon::PLAY, a.details.clone().unwrap_or_else(|| a.name.clone())),
-                    _ => (icon::GAME, a.name.clone()),
-                };
-                return RowSub::Game(glyph, text, acts.len() - 1);
-            }
-            if self.store.voice_channel_of(id).is_some() {
-                return RowSub::Voice;
-            }
-            if let Some(super::SubLine::Status { custom: Some((emoji, text)), .. }) = super::SubLine::of(p) {
-                return RowSub::Custom(emoji, text);
-            }
-        }
-        RowSub::Text(status_label(status).to_string())
+    /// What a friend's row says under their name.
+    fn row_sub(&self, user: &User, status: &str) -> SubLine {
+        let ignored = self.store.relationships.get(&user.id).is_some_and(|r| r.user_ignored);
+        let line = self.store.presences.get(&user.id).filter(|_| status != "offline").and_then(|p| SubLine::under(&self.store, user, p, None));
+        line.unwrap_or_else(|| SubLine::Text(if ignored { crate::i18n::tr("Ignored").to_string() } else { status_label(status).to_string() }))
     }
 
     pub fn friends_ui(&mut self, ui: &mut Ui) {
@@ -344,7 +313,7 @@ impl RustCord {
         // Discord keeps toasts under the Friends page's header.
         self.toasts.keep_below(header.response.rect.bottom());
 
-        if ui.available_width() >= ACTIVE_NOW_MIN {
+        if ui.ctx().screen_rect().width() > ACTIVE_NOW_MIN {
             SidePanel::right("active_now")
                 .exact_width(active_now_width(ui.available_width()))
                 .resizable(false)
@@ -383,32 +352,25 @@ impl RustCord {
             .filter(|r| match tab {
                 FriendsTab::Online => r.kind == 1 && self.store.status_of(r.id) != "offline",
                 FriendsTab::All => r.kind == 1,
-                FriendsTab::Pending => r.kind == 3 || r.kind == 4,
+                FriendsTab::Pending => r.kind == 3 && !r.is_other_request() || r.kind == 4,
                 FriendsTab::Suggestions => false,
                 FriendsTab::Blocked | FriendsTab::AddFriend => r.kind == 2,
             })
-            .map(|r| {
-                let user = self.store.users.get(&r.id).cloned().or_else(|| r.user.clone()).unwrap_or_default();
-                Row { id: r.id, kind: r.kind, name: self.friend_name(r.id), user }
-            })
+            .map(|r| self.relationship_row(r))
             .chain(suggested.into_iter().flatten())
             .filter(|r| query.is_empty() || r.name.to_lowercase().contains(&query) || r.user.username.to_lowercase().contains(&query))
+            .filter(|r| r.kind != 1 || self.friend_shown(r.id))
             .collect();
-        // Received before sent, then by name.
-        rows.sort_by_cached_key(|r| (r.kind == 4, r.name.to_lowercase()));
+        // Received before sent and the newest first, friends in the order
+        // picked, then by name.
+        rows.sort_by_cached_key(|r| (r.kind == 4, if r.kind == 1 { self.friend_rank(r.id) } else { (0, 0) }, self.request_age(r.id), r.name.to_lowercase()));
         // Dev aid: RUSTCORD_DUMP_FRIENDS=1 logs each row's text once (for
         // comparing with the web client).
         static DUMPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if crate::diagnostics::dev_var_os("RUSTCORD_DUMP_FRIENDS").is_some() && !rows.is_empty() && ui.ctx().input(|i| i.time) > 6.0 && !DUMPED.swap(true, std::sync::atomic::Ordering::Relaxed) {
             for r in &rows {
                 let status = self.store.status_of(r.id).to_string();
-                let sub = match self.row_sub(r.id, &status) {
-                    RowSub::Game(_, s, more) => format!("{s}{}", if more > 0 { format!(" +{more}") } else { String::new() }),
-                    RowSub::Voice => crate::i18n::tr("In voice").into(),
-                    RowSub::Custom(e, s) => format!("{}{s}", if e.is_some() { "[emoji] " } else { "" }),
-                    RowSub::Text(s) => s,
-                };
-                log::info!("friend row: {} | {sub}", r.name);
+                log::info!("friend row: {} | {}", r.name, self.row_sub(&r.user, &status));
             }
         }
 
@@ -472,6 +434,16 @@ impl RustCord {
                     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), Sense::hover());
                     ui.painter().text(pos2(r.left() + 10.0, r.top() + 25.0), Align2::LEFT_CENTER, text, FontId::proportional(14.0), t.text_normal);
                 };
+                let friends = matches!(tab, FriendsTab::Online | FriendsTab::All);
+                if rows.is_empty() && friends && self.friend_filter != Default::default() {
+                    // Nobody the filter lets through: the way out of it stays.
+                    let top = ui.cursor().min;
+                    section(ui, title(0));
+                    self.friend_list_button(ui, &t, pos2(top.x + ui.available_width() - 10.0, top.y + 25.0));
+                    ui.add_space(10.0);
+                    ui.vertical_centered(|ui| ui.label(RichText::new(crate::i18n::tr("No friends match this filter.")).size(15.0).color(t.text_muted)));
+                    return;
+                }
                 if rows.is_empty() {
                     ui.add_space(60.0);
                     ui.vertical_centered(|ui| {
@@ -484,6 +456,12 @@ impl RustCord {
                             _ => crate::i18n::tr("Wumpus is waiting on friends. You don't have to, though!"),
                         };
                         ui.label(RichText::new(msg).size(15.0).color(t.text_muted));
+                        if tab == FriendsTab::Pending && query.is_empty() && self.has_other_requests() {
+                            ui.add_space(16.0);
+                            if super::button::Button::secondary("View other requests").size(super::button::Size::Sm).show(ui, &t).clicked() {
+                                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(OTHER_REQUESTS), true));
+                            }
+                        }
                     });
                     return;
                 }
@@ -491,7 +469,11 @@ impl RustCord {
                 crate::ui::scroll::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     if tab == FriendsTab::Pending && received > 0 || tab != FriendsTab::Pending {
+                        let top = ui.cursor().min;
                         section(ui, title(if tab == FriendsTab::Pending { received } else { rows.len() }));
+                        if friends {
+                            self.friend_list_button(ui, &t, pos2(top.x + ui.available_width() - 10.0, top.y + 25.0));
+                        }
                         // Five or more received: Discord's "Clear all" at the header's end.
                         if tab == FriendsTab::Pending && received >= 5 {
                             let head = ui.min_rect();
@@ -521,6 +503,9 @@ impl RustCord {
                             action = a;
                         }
                     }
+                    if tab == FriendsTab::Pending && self.has_other_requests() {
+                        other_requests_link(ui, &t);
+                    }
                     ui.add_space(12.0);
                 });
                 if clear_all {
@@ -529,12 +514,82 @@ impl RustCord {
             });
 
         self.apply_friend_action(action);
+        self.friend_list_menu_ui(ui.ctx());
+        self.other_requests_ui(ui.ctx());
         self.friend_menu_ui(ui.ctx());
         self.clear_requests_ui(ui.ctx());
     }
 
+    fn relationship_row(&self, r: &Relationship) -> Row {
+        let user = self.store.users.get(&r.id).cloned().or_else(|| r.user.clone()).unwrap_or_default();
+        Row { id: r.id, kind: r.kind, name: self.friend_name(r.id), user }
+    }
+
+    fn has_other_requests(&self) -> bool {
+        self.store.relationships.values().any(|r| r.is_other_request())
+    }
+
+    /// Discord's "Other requests" window: friend requests from people you
+    /// ignore, then what looks like spam, the newest first. "Clear all" is
+    /// there from two of them on; the window goes with the last one.
+    fn other_requests_ui(&mut self, ctx: &egui::Context) {
+        match self.api_take(CLEAR_OTHERS_TAG) {
+            Some(Ok(_)) => self.store.relationships.retain(|_, r| !r.is_other_request()),
+            Some(Err(_)) => self.toast(crate::i18n::tr("There was an error clearing your incoming friend requests. Please try again later."), true),
+            None => {}
+        }
+        let open = egui::Id::new(OTHER_REQUESTS);
+        if !ctx.data(|d| d.get_temp::<bool>(open)).unwrap_or(false) {
+            return;
+        }
+        let mut others: Vec<&Relationship> = self.store.relationships.values().filter(|r| r.is_other_request()).collect();
+        others.sort_by_key(|r| (!r.user_ignored, std::cmp::Reverse(r.since.as_deref().unwrap_or(""))));
+        let rows: Vec<Row> = others.into_iter().map(|r| self.relationship_row(r)).collect();
+        let t = self.theme.clone();
+        const W: f32 = 478.0;
+        let mut action = None;
+        let mut clear = false;
+        // (A person's menu or card, open above the window, goes first.)
+        let on_top = self.friend_menu.is_none() && self.profile.is_none();
+        let mut close = rows.is_empty() || on_top && ctx.input(|i| i.key_pressed(Key::Escape));
+        let outside = super::guild_pages::modal_frame(ctx, &t, "other_requests", W, |ui| {
+            Frame::none().inner_margin(Margin { left: 24.0, right: 24.0, top: 24.0, bottom: 24.0 }).show(ui, |ui| {
+                let corner = ui.max_rect().right_top() + vec2(-4.0, 4.0);
+                close |= super::guild_pages::close_button(ui, &t, corner, "other_requests");
+                ui.label(RichText::new(crate::i18n::tr("Other requests")).font(bold_font(20.0)).color(t.header_primary));
+                ui.add_space(8.0);
+                ui.label(RichText::new(crate::i18n::tr("These requests are from accounts you've ignored, or that appear to be spam")).size(16.0).color(t.header_secondary));
+                ui.add_space(16.0);
+                let room = (ctx.screen_rect().height() - 320.0).clamp(124.0, 434.0);
+                crate::ui::scroll::vertical().max_height(room).auto_shrink([false, true]).show(ui, |ui| {
+                    let mut prev_hovered = true;
+                    for row in &rows {
+                        let (a, hovered) = self.friend_row(ui, &t, row, prev_hovered);
+                        prev_hovered = hovered;
+                        action = a.or(action.take());
+                    }
+                });
+                if rows.len() > 1 {
+                    ui.add_space(16.0);
+                    let sending = self.api_pending.contains(CLEAR_OTHERS_TAG);
+                    clear = super::button::Button::secondary("Clear all").width(W - 48.0).loading(sending).show(ui, &t).clicked();
+                }
+            });
+        });
+        close |= on_top && outside;
+        if clear {
+            // (Discord's filters: 1 = spam, 2 = ignored.)
+            self.api(CLEAR_OTHERS_TAG, reqwest::Method::DELETE, "/users/@me/relationships?relationship_type=3", Some(serde_json::json!({ "filters": [1, 2] })));
+        }
+        if close || clear {
+            ctx.data_mut(|d| d.remove::<bool>(open));
+        }
+        self.apply_friend_action(action);
+    }
+
     /// "Clear all": Discord's "Are you sure?", then every incoming friend
-    /// request goes at once (DELETE /users/@me/relationships?relationship_type=3).
+    /// request goes at once (DELETE /users/@me/relationships?relationship_type=3),
+    /// the ones it keeps under "other requests" too, as on Discord.
     fn clear_requests_ui(&mut self, ctx: &egui::Context) {
         match self.api_take("friends:clear") {
             Some(Ok(_)) => self.store.relationships.retain(|_, r| r.kind != 3),
@@ -545,7 +600,7 @@ impl RustCord {
         if !ctx.data(|d| d.get_temp::<bool>(id)).unwrap_or(false) {
             return;
         }
-        let n = self.store.relationships.values().filter(|r| r.kind == 3).count();
+        let n = self.store.incoming_requests();
         let body = crate::i18n::trf("This will clear {count} incoming friend requests. The {count} users who sent them won't be informed.", &[("count", &n)]);
         let answer = super::button::Alert::new("friends_clear", crate::i18n::tr("Are you sure?"), super::button::Button::critical("Confirm")).subtitle(&body).show(ctx, &self.theme.clone(), |_| {});
         if answer.confirm {
@@ -565,7 +620,7 @@ impl RustCord {
             return (None, false);
         }
         // Hovering the action buttons still counts as hovering the row.
-        let hovered = ui.rect_contains_pointer(rect);
+        let hovered = eframe::pointer_over(ui, rect);
         if hovered {
             ui.painter().rect_filled(rect, 8.0, t.bg_hover);
         } else if !prev_hovered {
@@ -590,21 +645,37 @@ impl RustCord {
         let painter = ui.painter_at(Rect::from_min_max(rect.min, pos2(text_right, rect.bottom())));
         let x = av.right() + 12.0;
         let name_y = rect.center().y - 9.0;
-        let name_r = super::paint_text_emoji(ui, &painter, pos2(x, name_y), &row.name, bold_font(16.0), t.header_primary);
-        let mut right = name_r.right();
+        let other = self.store.relationships.get(&row.id).filter(|r| r.is_other_request());
+        let server_tag = row.user.server_tag();
+        // Beside the name while the row is pointed at.
+        let username = (row.kind == 1 || other.is_some()).then(|| painter.layout_no_wrap(crate::streamer::username(&row.user).into_owned(), FontId::proportional(14.0), t.text_muted));
+        // What stands after the name keeps its room, the username also while it
+        // is hidden: a long name ends in "…" before it, as in Discord.
+        let after = super::bot_badge_width(&painter, &row.user).map_or(0.0, |w| w + 4.0)
+            + server_tag.as_ref().map_or(0.0, |(tag, badge)| super::tag_chip_width(&painter, tag, badge.is_some()) + 4.0)
+            + username.as_ref().map_or(0.0, |g| g.size().x + 5.0);
+        let name = super::elide_text_emoji(ui, &row.name, &bold_font(16.0), (text_right - x - after).max(24.0));
+        let mut right = super::paint_text_emoji(ui, &painter, pos2(x, name_y), &name, bold_font(16.0), t.header_primary).right();
         if let Some(r) = super::paint_bot_badge(&painter, right + 4.0, name_y, &row.user, t) {
             right = r;
         }
-        if let Some((tag, badge)) = row.user.server_tag() {
+        if let Some((tag, badge)) = server_tag {
             right += 4.0 + paint_tag_chip(ui, &painter, right + 4.0, name_y, &tag, badge.as_deref(), t);
+        }
+        if let Some(username) = username.filter(|_| hovered) {
+            painter.galley(pos2(right + 5.0, name_y + 1.0 - username.size().y / 2.0), username, t.text_muted);
         }
         let sub_pos = pos2(x, rect.center().y + 10.0);
         match row.kind {
+            // Why the request is in "Other requests".
+            3 if other.is_some() => {
+                let why = if other.is_some_and(|r| r.user_ignored) { "Ignored" } else { "Potential spam" };
+                painter.text(sub_pos, Align2::LEFT_CENTER, crate::i18n::tr(why), FontId::proportional(14.0), t.text_muted);
+            }
             1 => {
-                if hovered {
-                    painter.text(pos2(right + 5.0, name_y + 1.0), Align2::LEFT_CENTER, crate::streamer::username(&row.user), FontId::proportional(14.0), t.text_muted);
-                }
-                self.row_sub(row.id, &status).paint(ui, &painter, sub_pos, t.text_muted);
+                let line = self.row_sub(&row.user, &status);
+                let doing = line.paint_within(ui, &painter, sub_pos, text_right - sub_pos.x, t.text_muted, super::LineSize::LARGE);
+                line.tip(ui, doing, &resp);
             }
             // A suggestion: what you call them (a contact's name), as in Discord.
             SUGGESTION => {
@@ -742,6 +813,7 @@ impl RustCord {
                 }
             }
             FriendAct::Message => self.open_dm_with(user, String::new()),
+            FriendAct::Ring(channel) => self.ring_person(channel, user),
             FriendAct::Call(video) => self.call_friend(user, video),
             // The full profile holds the note, as the other user menus' Add Note.
             FriendAct::AddNote => {
@@ -749,7 +821,20 @@ impl RustCord {
                     self.open_full_profile(u, None);
                 }
             }
+            FriendAct::FakeMessage => match self.viewport_channel().or(self.current_channel) {
+                Some(ch) => {
+                    if let Some(u) = person {
+                        self.open_fake_modal(ch, Some(u), crate::ui::fake_message_ui::FakeMode::Message);
+                    }
+                }
+                None => self.toast(crate::i18n::tr("Open a channel first."), true),
+            },
             FriendAct::Nickname => self.open_friend_nickname(user),
+            FriendAct::Look => {
+                if let Some(u) = person {
+                    self.open_person_look(u);
+                }
+            }
             FriendAct::Invite(server) => self.invite_from_profile(user, server),
             FriendAct::Remove => self.remove_friend = Some((user, person.map(|u| u.username).unwrap_or_default())),
             FriendAct::Ignore(on) => {
@@ -758,11 +843,14 @@ impl RustCord {
                 if on {
                     self.social_own(user);
                 }
-                self.backend.send(crate::backend::Command::Ignore { user, on })
+                self.backend.send(crate::backend::Command::Ignore { user, on, location: "ContextMenu" })
             }
-            FriendAct::Block(on) => self.set_blocked(user, on),
+            FriendAct::Block(on) => self.set_blocked(user, on, "ContextMenu"),
             // (Copied without a toast, as on Discord.)
             FriendAct::CopyId => ctx.copy_text(user.to_string()),
+            FriendAct::CopyUrl => ctx.copy_text(rencord::plugins::copy_user_urls::profile_url(user)),
+            FriendAct::Label(i) => self.toggle_friend_label(i, user),
+            FriendAct::NewLabel => self.open_new_friend_label(user),
         }
     }
 
@@ -781,12 +869,16 @@ impl RustCord {
         let mut rows = vec![
             item(None, "Profile", FriendAct::Profile),
             item(None, "Message", FriendAct::Message),
-            item(None, "Start a Call", FriendAct::Call(false)),
+            self.ring_action(user).map_or_else(|| item(None, "Start a Call", FriendAct::Call(false)), |(ch, label)| item(None, label, FriendAct::Ring(ch))),
             Row::Item { glyph: None, label: "Add Note".into(), sub: Some("Only visible to you".into()), act: FriendAct::AddNote, danger: false, enabled: true },
         ];
+        if self.rencord.enabled(rencord::plugins::fake_message::ID).is_some() {
+            rows.push(item(None, "Fake Message", FriendAct::FakeMessage));
+        }
         if let Some(label) = self.friend_nickname_row(user) {
             rows.push(item(None, label, FriendAct::Nickname));
         }
+        rows.push(item(None, super::person_look::LABEL, FriendAct::Look));
         rows.push(Row::Sep);
         // Servers you can invite them to that they aren't known to be in.
         let servers: Vec<Row<FriendAct>> = self
@@ -800,6 +892,12 @@ impl RustCord {
             rows.push(Row::Sub { glyph: None, label: "Invite to Server".into(), sub: None, rows: servers });
         }
         if friend {
+            let mut labels: Vec<Row<FriendAct>> = self.friend_label_states(user).into_iter().enumerate().map(|(i, (label, on))| Row::Check { glyph: None, label, on, act: FriendAct::Label(i) }).collect();
+            if !labels.is_empty() {
+                labels.push(Row::Sep);
+            }
+            labels.push(item(None, "New Label…", FriendAct::NewLabel));
+            rows.push(Row::Sub { glyph: None, label: "Labels".into(), sub: None, rows: labels });
             rows.push(item(None, "Remove Friend", FriendAct::Remove));
         }
         if !blocked {
@@ -808,15 +906,18 @@ impl RustCord {
         rows.push(red(if blocked { "Unblock" } else { "Block" }, FriendAct::Block(!blocked)));
         rows.push(Row::Sep);
         rows.push(item(Some(icon::ID), "Copy User ID", FriendAct::CopyId));
+        if self.rencord.enabled(rencord::plugins::copy_user_urls::ID).is_some() {
+            rows.push(item(Some(icon::LINK), "Copy User URL", FriendAct::CopyUrl));
+        }
         rows
     }
 
     /// The friend menus' calls, in your DM with them as Discord's.
     fn call_friend(&mut self, user: Id, video: bool) {
-        let dm = self.store.channels.values().find(|c| c.kind == discord::model::channel_kind::DM && c.recipients.first().is_some_and(|u| u.id == user)).map(|c| c.id);
+        let dm = self.store.channels.private().find(|c| c.kind == discord::model::channel_kind::DM && c.recipients.first().is_some_and(|u| u.id == user)).map(|c| c.id);
         match dm {
-            Some(ch) if video => self.start_dm_video_call(ch),
-            Some(ch) => self.start_dm_call(ch),
+            Some(ch) if video => self.start_dm_video_call(ch, true),
+            Some(ch) => self.start_dm_call(ch, true),
             // No DM yet: open one, and the call starts once it's there.
             None => {
                 self.open_dm_with(user, String::new());
@@ -1036,9 +1137,14 @@ impl RustCord {
             egui::Image::new(url.as_str()).rounding(4.0).paint_at(ui, r);
             text_right = r.left() - 8.0;
         }
-        let p = ui.painter_at(Rect::from_min_max(header.min, pos2(text_right, header.bottom())));
+        // What they're doing goes through the card where it's too long, its
+        // lines together.
+        let line = |ui: &Ui, x: std::ops::RangeInclusive<f32>, y: f32, text: &str, font: FontId, color: Color32| {
+            super::marquee::paint(ui, egui::Id::new(("active_now", g.user.0, &g.act.name)), Rect::from_x_y_ranges(x, y - 10.0..=y + 10.0), text, font, color);
+        };
         let x = av.right() + 12.0;
-        super::paint_text_emoji(ui, &p, pos2(x, header.top() + 25.0), &name, bold_font(16.0), t.header_primary);
+        let shown = super::elide_text_emoji(ui, &name, &bold_font(16.0), text_right - x);
+        super::paint_text_emoji(ui, ui.painter(), pos2(x, header.top() + 25.0), &shown, bold_font(16.0), t.header_primary);
         let sub = match (g.act.kind, start) {
             (2, _) => crate::i18n::trf("Listening to {name}", &[("name", &g.act.name)]),
             (3, _) => crate::i18n::trf("Watching {name}", &[("name", &g.act.name)]),
@@ -1046,7 +1152,7 @@ impl RustCord {
             (_, Some(s)) => format!("{} – {}", g.act.name, ago(now - s)),
             _ => g.act.name.clone(),
         };
-        p.text(pos2(x, header.top() + 45.0), Align2::LEFT_CENTER, sub, FontId::proportional(14.0), t.text_muted);
+        line(ui, x..=text_right, header.top() + 45.0, &sub, FontId::proportional(14.0), t.text_muted);
 
         // Body: art, then what they're doing.
         let body = Rect::from_min_max(pos2(rect.left() + 1.0, header.bottom()), pos2(rect.right() - 1.0, rect.bottom() - 1.0));
@@ -1059,17 +1165,18 @@ impl RustCord {
             }
         }
         let party = if rich { 0 } else { g.party.len().min(3) };
-        let p = ui.painter_at(Rect::from_min_max(body.min, pos2(body.right() - 16.0 - party as f32 * 22.0 - 8.0, body.bottom())));
+        let p = ui.painter();
         let x = art.right() + 12.0;
+        let across = x..=body.right() - 16.0 - party as f32 * 22.0 - 8.0;
         let mut y = art.top() + 9.0;
         let title = if rich { g.act.details.clone().unwrap_or_else(|| g.act.name.clone()) } else { g.act.name.clone() };
-        super::paint_text_emoji(ui, &p, pos2(x, y), &title, bold_font(14.0), t.header_primary);
+        line(ui, across.clone(), y, &title, bold_font(14.0), t.header_primary);
         y += 17.0;
         let small = FontId::proportional(12.0);
         if rich {
             if g.act.state.is_some() {
                 let state = if listening { artists(&g.act) } else { g.act.state.clone().unwrap_or_default() };
-                super::paint_text_emoji(ui, &p, pos2(x, y), &state, small.clone(), t.text_muted);
+                line(ui, across, y, &state, small.clone(), t.text_muted);
                 y += 16.0;
             }
             if let (true, Some(s)) = (timer, start) {
@@ -1220,7 +1327,8 @@ impl RustCord {
         let name = self.add_friend_input.trim().to_string();
         if send && !name.is_empty() {
             let note = request_note(&self.add_friend_note);
-            self.backend.send(crate::backend::Command::SendFriendRequest { name, note, captcha: None });
+            self.did_risky(super::lock_window::Risky::FriendRequest);
+            self.backend.send(crate::backend::Command::SendFriendRequest { name, note });
         }
     }
 
@@ -1228,7 +1336,7 @@ impl RustCord {
     /// friendship with, waiting for you to accept or ignore them.
     pub fn message_requests_ui(&mut self, ui: &mut Ui) {
         let t = self.theme.clone();
-        let all: Vec<discord::model::Channel> = self.store.channels.values().filter(|c| c.is_message_request).cloned().collect();
+        let all: Vec<discord::model::Channel> = self.store.channels.private().filter(|c| c.is_message_request).cloned().collect();
         let spam = all.iter().filter(|c| c.is_spam).count();
         let spam_tab = self.requests_spam;
         let mut reqs: Vec<discord::model::Channel> = all.into_iter().filter(|c| c.is_spam == spam_tab).collect();
@@ -1331,7 +1439,7 @@ impl RustCord {
                     let preview = self.request_previews.get(&c.id).map(|m| m.content.clone()).filter(|s| !s.is_empty());
                     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 62.0), Sense::click());
                     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                    let hovered = ui.rect_contains_pointer(rect);
+                    let hovered = eframe::pointer_over(ui, rect);
                     if self.request_preview == Some(c.id) {
                         ui.painter().rect_filled(rect, 8.0, t.bg_selected);
                     } else if hovered {
@@ -1347,11 +1455,8 @@ impl RustCord {
                     let decline_r = Rect::from_min_size(pos2(accept_r.left() - 8.0 - 76.0, accept_r.top()), vec2(76.0, 32.0));
                     let p = ui.painter_at(Rect::from_min_max(rect.min, pos2(decline_r.left() - 8.0, rect.bottom())));
                     let name_y = rect.center().y - 9.0;
-                    let mut x = super::paint_text_emoji(ui, &p, pos2(av.right() + 12.0, name_y), &name, bold_font(16.0), t.header_primary).right();
-                    if let Some((tag, badge)) = user.server_tag() {
-                        x += 4.0 + paint_tag_chip(ui, &p, x + 4.0, name_y, &tag, badge.as_deref(), &t);
-                    }
-                    x = p.text(pos2(x + 6.0, name_y + 1.0), Align2::LEFT_CENTER, crate::streamer::username(&user), FontId::proportional(14.0), t.text_muted).right();
+                    let mut x = av.right() + 12.0;
+                    let mut after = vec![p.layout_no_wrap(crate::streamer::username(&user).into_owned(), FontId::proportional(14.0), t.text_muted)];
                     let since = c
                         .is_message_request_timestamp
                         .as_deref()
@@ -1363,7 +1468,23 @@ impl RustCord {
                             a if a == crate::i18n::tr("just now") => a.to_string(),
                             a => crate::i18n::trf("{time} ago", &[("time", &a)]),
                         };
-                        p.text(pos2(x + 6.0, name_y + 1.0), Align2::LEFT_CENTER, ago, FontId::proportional(12.0), t.text_muted);
+                        after.push(p.layout_no_wrap(ago, FontId::proportional(12.0), t.text_muted));
+                    }
+                    // What stands after the name keeps its room, as in the friends
+                    // list; but the name keeps half the line, which is short
+                    // beside an open request.
+                    let server_tag = user.server_tag();
+                    let line = p.clip_rect().right() - x;
+                    let room = line - server_tag.as_ref().map_or(0.0, |(tag, badge)| super::tag_chip_width(&p, tag, badge.is_some()) + 4.0) - after.iter().map(|g| g.size().x + 6.0).sum::<f32>();
+                    let name = super::elide_text_emoji(ui, &name, &bold_font(16.0), room.max(line / 2.0));
+                    x = super::paint_text_emoji(ui, &p, pos2(x, name_y), &name, bold_font(16.0), t.header_primary).right();
+                    if let Some((tag, badge)) = server_tag {
+                        x += 4.0 + paint_tag_chip(ui, &p, x + 4.0, name_y, &tag, badge.as_deref(), &t);
+                    }
+                    for g in after {
+                        let size = g.size();
+                        p.galley(pos2(x + 6.0, name_y + 1.0 - size.y / 2.0), g, t.text_muted);
+                        x += 6.0 + size.x;
                     }
                     let sub = preview.as_deref().and_then(|s| s.lines().next()).unwrap_or(crate::i18n::tr("Sent you a message"));
                     super::paint_text_emoji(ui, &p, pos2(av.right() + 12.0, rect.center().y + 10.0), sub, FontId::proportional(14.0), t.text_muted);
@@ -1409,9 +1530,14 @@ fn blocked_notice_ui(ui: &mut Ui, t: &Theme) -> Option<FriendAction> {
         ui.painter().circle_filled(c, 9.0, t.interactive_normal);
         ui.painter().text(c, Align2::CENTER_CENTER, "i", bold_font(13.0), t.bg_secondary);
         let font = bold_font(14.0);
-        let r = ui.painter().text(pos2(rect.left() + 48.0, rect.center().y), Align2::LEFT_CENTER, crate::i18n::tr("Looking for accounts you’ve blocked or ignored? "), font.clone(), t.header_primary);
-        let g = ui.painter().layout_no_wrap(crate::i18n::tr("Go to settings").into(), font, t.text_link);
-        let link = Rect::from_min_size(pos2(r.right(), rect.center().y - g.size().y / 2.0), g.size());
+        let (left, room, question) = (rect.left() + 48.0, rect.width() - 92.0, crate::i18n::tr("Looking for accounts you’ve blocked or ignored? "));
+        let g = ui.painter().layout_no_wrap(crate::i18n::tr("Go to settings").into(), font.clone(), t.text_link);
+        let wide = ui.painter().layout_no_wrap(question.into(), font.clone(), t.header_primary).size().x + g.size().x;
+        // (The link under the question, where both don't fit beside each other.)
+        let under = if wide > room { 10.0 } else { 0.0 };
+        let w = super::settings::text_line(ui, left, rect.center().y - under, question, font, t.header_primary, room);
+        let x = if under > 0.0 { left } else { left + w };
+        let link = Rect::from_min_size(pos2(x, rect.center().y + under - g.size().y / 2.0), g.size());
         let lr = ui.interact(link, egui::Id::new("blocked_notice_link"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
         if lr.hovered() {
             ui.painter().hline(link.x_range(), link.bottom(), Stroke::new(1.0_f32, t.text_link));
@@ -1456,7 +1582,9 @@ impl RustCord {
         } else if confirm {
             self.stranger_confirm = None;
             log::info!("friends: accepting {user}'s request (confirmed as a stranger's)");
+            self.relationship_busy.insert(user);
             self.show_relationship(user, true);
+            self.did_risky(super::lock_window::Risky::FriendRequest);
             self.backend.send(crate::backend::Command::AcceptStranger { user });
         } else if cancel {
             self.stranger_confirm = None;

@@ -12,8 +12,10 @@
 use super::button::Look as Btn;
 use crate::app::RustCord;
 use crate::i18n::{tr, trf};
+use crate::role_changes::{Change, NextChange};
 use crate::store::{RoleRank, Store};
 use crate::style::{bold, bold_font, icon, icon_font, medium, overlay, POPOUT_SHADOW, Theme};
+use discord::checks::Request;
 use discord::model::{channel_kind, permissions, Channel, Id, User};
 use eframe::egui::{
     self, pos2, vec2, Align, Align2, Color32, CursorIcon, FontId, Frame, Key, Label, Layout, Margin, Modifiers, Order, Pos2, Rect, Response,
@@ -23,6 +25,7 @@ use eframe::egui::text::{LayoutJob, TextFormat};
 use reqwest::Method;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::time::Instant;
 
 // Discord's permission bits the menu needs that `permissions` doesn't name.
 const KICK_MEMBERS: u64 = 1 << 1;
@@ -48,13 +51,18 @@ const BAN_HISTORY: [(u32, &str); 7] = [
     (259_200, "Previous 3 Days"),
     (604_800, "Previous 7 Days"),
 ];
+/// How long a look-up of someone's roles may take.
+const LOOK_UP: std::time::Duration = std::time::Duration::from_secs(3);
 /// Prune: members not seen for this many days.
 const PRUNE_DAYS: [u32; 3] = [1, 7, 30];
+
+/// How the tags of the Members page's searches begin (see below).
+const MEMBER_SEARCH: &str = "ss:members:";
 
 /// The api tag of the Members page's search for a server (the moderation
 /// actions keep that list up to date).
 pub fn member_search_tag(guild: Id) -> String {
-    format!("ss:members:{guild}")
+    format!("{MEMBER_SEARCH}{guild}")
 }
 
 /// What the member menu and its dialogs remember between frames.
@@ -70,6 +78,10 @@ pub struct ModState {
     timeouts: HashMap<(Id, Id), i64>,
     /// Members already looked up this session.
     fetched: HashSet<(Id, Id)>,
+    /// Members looked up, since when, before a change of their roles goes out.
+    unsure: Vec<((Id, Id), Instant)>,
+    /// When the Members page last searched.
+    pub(super) searched: Option<Instant>,
     /// Mod View, when open (mod_view.rs).
     pub view: Option<ModView>,
 }
@@ -139,19 +151,17 @@ pub(super) enum Dialog {
     /// The code Discord emailed you to confirm the transfer (an owner
     /// without two-factor).
     TransferCode { guild: Id, user: User, code: String, error: Option<String> },
-    /// Discord's "verify it's you" for the transfer (an owner with
-    /// two-factor): the ticket, the ways RustCord can answer, the one picked
-    /// and what was typed. `code` is the emailed one, when there was one.
-    TransferMfa { guild: Id, user: User, code: Option<String>, ticket: String, methods: Vec<String>, kind: String, typed: String, error: Option<String> },
 }
 
 /// A request in flight and what its answer changes.
 enum Op {
     /// The member's roles and timeout, for the menu.
-    Fetch { guild: Id },
+    Fetch { guild: Id, asked: Instant },
     Nick { guild: Id, user: Id },
     /// A role given or taken (already shown; put back if it fails).
-    Role { guild: Id, user: Id, role: Id, add: bool },
+    Role { guild: Id, user: Id, change: Change },
+    /// The same: a role given to several people at once.
+    RoleMembers { guild: Id, role: Id, users: Vec<Id> },
     Timeout { guild: Id, user: Id, until: Option<i64>, name: String },
     Kick { guild: Id, user: Id, name: String },
     Ban { guild: Id, user: Id, name: String },
@@ -161,8 +171,8 @@ enum Op {
     Block { on: bool, name: String },
     PruneCount { guild: Id, days: u32 },
     Prune { guild: Id, count: u64 },
-    /// The server handed to `user` (with the emailed `code`, if any).
-    Transfer { guild: Id, user: User, code: Option<String> },
+    /// The server handed to `user`.
+    Transfer { guild: Id, user: User },
     /// The email with the code for that (sent again with `resend`).
     TransferCode { guild: Id, user: User, resend: bool },
 }
@@ -174,8 +184,11 @@ enum Pick {
     Profile,
     Mention,
     Message,
+    Ring(Id),
     AddNote,
+    FakeMessage,
     FriendNickname,
+    Look,
     Volume(f32, bool),
     StreamVolume(f32, bool),
     LocalMute,
@@ -194,6 +207,7 @@ enum Pick {
     Kick,
     Ban,
     CopyId,
+    CopyUrl,
     ModView,
     Transfer,
 }
@@ -344,7 +358,7 @@ fn text_box(ui: &mut Ui, t: &Theme, id: egui::Id, text: &mut String, hint: &str,
 }
 
 /// A row of pill choices (timeout lengths, prune days); returns the one clicked.
-fn pills<T: Copy + PartialEq>(ui: &mut Ui, t: &Theme, choices: &[(T, &str)], selected: T) -> Option<T> {
+pub(super) fn pills<T: Copy + PartialEq>(ui: &mut Ui, t: &Theme, choices: &[(T, &str)], selected: T) -> Option<T> {
     let mut picked = None;
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
@@ -582,16 +596,13 @@ fn transfer_notice(ui: &mut Ui, t: &Theme, warning: bool, template: &str, link: 
         });
 }
 
-/// [`text_box`]'s look for one line that may be a password.
-fn secret_box(ui: &mut Ui, t: &Theme, id: egui::Id, text: &mut String, secret: bool) -> Response {
-    let focused = ui.memory(|m| m.has_focus(id));
-    Frame::none()
-        .fill(t.input_bg)
-        .rounding(8.0)
-        .stroke(Stroke::new(1.0_f32, if focused { t.text_link } else { overlay(0.2) }))
-        .inner_margin(Margin::symmetric(12.0, 10.0))
-        .show(ui, |ui| ui.add(TextEdit::singleline(text).id(id).password(secret).frame(false).char_limit(128).desired_width(ui.available_width()).font(FontId::proportional(15.0)).text_color(t.text_normal)))
-        .inner
+/// The member whose roles `request` changes: (server, member).
+fn whose_roles(request: &Request) -> Option<(Id, Id)> {
+    let (guild, rest) = request.path.strip_prefix("/guilds/")?.split_once("/members/")?;
+    let (user, role) = rest.split_once('/').unwrap_or((rest, ""));
+    let theirs = role.starts_with("roles/") || request.body.as_ref().is_some_and(|body| body.get("roles").is_some());
+    let id = |text: &str| text.parse().ok().map(Id);
+    if theirs { id(guild).zip(id(user)) } else { None }
 }
 
 /// Unix seconds from Discord's ISO-8601 time (None for null / unparsable).
@@ -609,22 +620,25 @@ impl RustCord {
     pub fn open_member_menu(&mut self, guild: Id, user: User, pos: Pos2) {
         let key = (guild, user.id);
         if !self.moderation.fetched.contains(&key) {
-            // The Members page may have them already.
-            let hit = self.member_search_hit(guild, user.id).cloned();
-            if let Some(m) = hit {
-                self.mod_remember(guild, &m);
+            // (The Members page's search brought them already.)
+            if self.member_search_hit(guild, user.id).is_some() {
                 self.moderation.fetched.insert(key);
             } else if Some(user.id) != self.store.me_id()
                 && self.store.has_perm(guild, MODERATE_MEMBERS | KICK_MEMBERS | BAN_MEMBERS | permissions::MANAGE_ROLES | MANAGE_NICKNAMES)
             {
                 // Their roles decide what you may do; the timeout, which row shows.
                 self.moderation.fetched.insert(key);
-                self.mod_send(Op::Fetch { guild }, Method::GET, format!("/guilds/{guild}/members/{}", user.id), None, "");
+                self.mod_fetch(guild, user.id);
             }
         }
         self.context_menu = None;
         self.voice_ui.menu = None;
         self.moderation.menu = Some(Menu { guild, user, pos, thread: None, opened: self.ctx.cumulative_pass_nr(), sub: None });
+    }
+
+    /// A menu of the call's is open: one of its own, someone's, or the soundboard.
+    pub(crate) fn call_menu_open(&self) -> bool {
+        self.voice_ui.menu.is_some() || self.moderation.menu.is_some() || self.soundboard_open()
     }
 
     pub(super) fn thread_member_menu(&mut self, guild: Id, thread: Id, user: User, pos: Pos2) {
@@ -674,7 +688,6 @@ impl RustCord {
 
     /// The member menu and the open dialog (called once per frame).
     pub fn moderation_ui(&mut self, ctx: &egui::Context) {
-        self.mod_poll();
         if self.moderation.menu.is_some() {
             self.member_menu_ui(ctx);
         }
@@ -694,11 +707,11 @@ impl RustCord {
         self.moderation.pending.push((tag, op));
     }
 
-    /// [`Self::mod_send`] for a change Discord may want verified first.
-    fn mod_send_verified(&mut self, op: Op, method: Method, path: String, body: Option<Value>, mfa: Option<(String, String, String)>) {
+    /// [`Self::mod_send`] for a dialog that shows what Discord says about it.
+    fn mod_send_form(&mut self, op: Op, method: Method, path: String, body: Option<Value>) {
         self.moderation.seq += 1;
         let tag = format!("mod:{}", self.moderation.seq);
-        self.api_verified(&tag, method, path, body, mfa);
+        self.api_form(&tag, method, path, body);
         self.moderation.pending.push((tag, op));
     }
 
@@ -707,15 +720,15 @@ impl RustCord {
     /// the second factor; otherwise an emailed code comes first.
     fn mod_transfer(&mut self, guild: Id, user: User) {
         if self.store.account_mfa || self.store.account_email.is_none() {
-            self.mod_transfer_send(guild, user, None, None);
+            self.mod_transfer_send(guild, user, None);
         } else {
-            self.mod_send_verified(Op::TransferCode { guild, user, resend: false }, Method::PUT, format!("/guilds/{guild}/pincode"), None, None);
+            self.mod_send_form(Op::TransferCode { guild, user, resend: false }, Method::PUT, format!("/guilds/{guild}/pincode"), None);
         }
     }
 
-    fn mod_transfer_send(&mut self, guild: Id, user: User, code: Option<String>, mfa: Option<(String, String, String)>) {
+    fn mod_transfer_send(&mut self, guild: Id, user: User, code: Option<String>) {
         let body = json!({ "owner_id": user.id.to_string(), "code": code });
-        self.mod_send_verified(Op::Transfer { guild, user, code }, Method::PATCH, format!("/guilds/{guild}"), Some(body), mfa);
+        self.mod_send_form(Op::Transfer { guild, user }, Method::PATCH, format!("/guilds/{guild}"), Some(body));
     }
 
     /// A transfer request is on its way (the dialog's button waits).
@@ -723,38 +736,50 @@ impl RustCord {
         self.moderation.pending.iter().any(|(_, op)| matches!(op, Op::Transfer { .. } | Op::TransferCode { .. }))
     }
 
-    fn mod_poll(&mut self) {
+    /// Discord's answers, and role changes that wait for a look-up (called
+    /// once per frame, also in Game Mode).
+    pub(crate) fn mod_poll(&mut self) {
+        self.roles_looked_up();
         if self.moderation.pending.is_empty() {
             return;
         }
         for (tag, op) in std::mem::take(&mut self.moderation.pending) {
             match self.api_take(&tag) {
                 None => self.moderation.pending.push((tag, op)),
-                Some(Ok(v)) => self.mod_done(op, v),
-                Some(Err(e)) => self.mod_failed(op, e),
+                Some(answer) => {
+                    // (It may have waited its turn: what Discord does about it comes after this.)
+                    if matches!(op, Op::Block { .. }) {
+                        self.did_risky(super::lock_window::Risky::Block);
+                    }
+                    match answer {
+                        Ok(v) => self.mod_done(op, v),
+                        Err(e) => self.mod_failed(op, e),
+                    }
+                }
             }
         }
     }
 
     fn mod_done(&mut self, op: Op, v: Value) {
         match op {
-            Op::Fetch { guild } => self.mod_remember(guild, &v),
+            Op::Fetch { guild, asked } => self.mod_remember(guild, &v, asked),
             Op::Nick { guild, user } => {
-                if v.get("user").is_some() {
-                    self.store.remember_member(guild, &v);
-                }
+                self.store.remember_nickname(guild, &v);
                 // (The dialog closing on the new name says it, as on Discord.)
                 let nick = v["nick"].clone();
                 self.mod_edit_search(guild, user, |m| m["nick"] = nick);
             }
-            Op::Role { guild, user, role, add } => {
-                self.mod_edit_search(guild, user, |m| {
-                    let Some(roles) = m["roles"].as_array_mut() else { return };
-                    roles.retain(|r| Id::from_value(r) != Some(role));
-                    if add {
-                        roles.push(json!(role.to_string()));
-                    }
-                });
+            Op::Role { guild, user, change } => {
+                self.ss_role_changed(guild, change.0, &[user], change.1);
+                self.role_answered(guild, user, change, true);
+            }
+            Op::RoleMembers { guild, role, users } => {
+                // (The answer names those who got it.)
+                let given: Vec<Id> = users.iter().copied().filter(|user| v.as_object().is_none_or(|given| given.contains_key(&user.to_string()))).collect();
+                self.ss_role_changed(guild, role, &given, true);
+                for user in users {
+                    self.role_answered(guild, user, (role, true), given.contains(&user));
+                }
             }
             Op::Timeout { guild, user, until, name } => {
                 match until {
@@ -793,19 +818,7 @@ impl RustCord {
                 self.api_results.remove(&member_search_tag(guild));
                 log::info!("moderation: pruned {count} members");
             }
-            Op::Transfer { guild, user, code } => {
-                if let Some(mfa) = v.get("__mfa") {
-                    // The ways RustCord can answer (a security key or a texted code needs discord.com).
-                    let methods: Vec<String> = mfa["methods"].as_array().into_iter().flatten().filter_map(|m| m["type"].as_str()).filter(|k| matches!(*k, "totp" | "password" | "backup")).map(String::from).collect();
-                    let Some(kind) = methods.first().cloned() else {
-                        self.moderation.dialog = None;
-                        self.toast(tr("Discord wants a security key or a texted code for this, which RustCord can't do: make this change on discord.com."), true);
-                        return;
-                    };
-                    let ticket = mfa["ticket"].as_str().unwrap_or_default().to_string();
-                    self.moderation.dialog = Some(Dialog::TransferMfa { guild, user, code, ticket, methods, kind, typed: String::new(), error: None });
-                    return;
-                }
+            Op::Transfer { guild, user } => {
                 // Discord closes the dialogs and Server Settings; the crown
                 // moves now (GUILD_UPDATE says the same a moment later).
                 self.moderation.dialog = None;
@@ -826,7 +839,7 @@ impl RustCord {
 
     fn mod_failed(&mut self, op: Op, e: String) {
         let what = match op {
-            Op::Fetch { guild } => {
+            Op::Fetch { guild, .. } => {
                 // Mod View: no member object, so they aren't in the server.
                 if let Some(v) = self.moderation.view.as_mut().filter(|v| v.guild == guild && v.member.is_none()) {
                     v.gone = true;
@@ -835,19 +848,17 @@ impl RustCord {
                 return;
             }
             Op::Nick { .. } => "change the nickname",
-            Op::Role { guild, user, role, add } => {
-                // Put the checkbox back.
-                if let Some(m) = self.store.members.get_mut(&(guild, user)) {
-                    m.roles.retain(|r| *r != role);
-                    if !add {
-                        m.roles.push(role);
-                    }
-                }
-                if add {
+            Op::Role { guild, user, change } => {
+                self.role_answered(guild, user, change, false);
+                if change.1 {
                     "give that role"
                 } else {
                     "remove that role"
                 }
+            }
+            Op::RoleMembers { guild, role, users } => {
+                users.into_iter().for_each(|user| self.role_answered(guild, user, (role, true), false));
+                "give that role"
             }
             Op::Timeout { until: Some(_), .. } => "time them out",
             Op::Timeout { until: None, .. } => "remove the timeout",
@@ -866,14 +877,9 @@ impl RustCord {
             }
             Op::Prune { .. } => "prune members",
             Op::Transfer { .. } => match self.moderation.dialog.as_mut() {
-                // Told in the dialog that asked; a refused verification needs a fresh one.
+                // Told in the dialog that asked.
                 Some(Dialog::TransferCode { error, .. }) => {
                     *error = Some(e);
-                    return;
-                }
-                Some(Dialog::TransferMfa { error, typed, .. }) => {
-                    *error = Some(e);
-                    typed.clear();
                     return;
                 }
                 _ => "transfer ownership",
@@ -887,10 +893,11 @@ impl RustCord {
         self.toast(trf("Couldn't {what}: {e}", &[("what", &tr(what)), ("e", &e)]), true);
     }
 
-    /// Take a member object's roles, nickname and timeout.
-    fn mod_remember(&mut self, guild: Id, m: &Value) {
+    /// Take a member object's roles, nickname and timeout, from the answer to
+    /// what was asked for at `asked`.
+    fn mod_remember(&mut self, guild: Id, m: &Value, asked: Instant) {
         let Some(user) = Id::from_value(&m["user"]["id"]) else { return };
-        self.store.remember_member(guild, m);
+        self.store.remember_answered_member(guild, m, asked);
         if let Some(v) = self.moderation.view.as_mut().filter(|v| v.guild == guild && v.user.id == user) {
             v.member = Some(m.clone());
         }
@@ -898,6 +905,16 @@ impl RustCord {
             Some(t) => self.moderation.timeouts.insert((guild, user), t),
             None => self.moderation.timeouts.remove(&(guild, user)),
         };
+    }
+
+    /// The Members page's search was answered: the store has them from there
+    /// (the gateway keeps them current there, not in the answer).
+    pub(crate) fn member_search_answered(&mut self, tag: &str, found: &Value) {
+        let Some(guild) = tag.strip_prefix(MEMBER_SEARCH).and_then(|id| id.parse().ok()).map(Id) else { return };
+        let Some(asked) = self.moderation.searched else { return };
+        for hit in found["members"].as_array().into_iter().flatten() {
+            self.mod_remember(guild, &hit["member"], asked);
+        }
     }
 
     /// Someone's member object in the Members page's search results.
@@ -918,7 +935,11 @@ impl RustCord {
     /// Mod View: ask for the member object (their roles, timeout, join date).
     pub(crate) fn mod_view_fetch(&mut self, guild: Id, user: Id) {
         self.moderation.fetched.insert((guild, user));
-        self.mod_send(Op::Fetch { guild }, Method::GET, format!("/guilds/{guild}/members/{user}"), None, "");
+        self.mod_fetch(guild, user);
+    }
+
+    fn mod_fetch(&mut self, guild: Id, user: Id) {
+        self.mod_send(Op::Fetch { guild, asked: Instant::now() }, Method::GET, format!("/guilds/{guild}/members/{user}"), None, "");
     }
 
     /// What you may do to `user` in `guild`: (kick, ban, time out, timed out
@@ -956,26 +977,110 @@ impl RustCord {
         }
     }
 
-    /// Give `user` a role (or take it), shown at once and put back if Discord
-    /// says no: the member menu's Roles rows.
-    pub(crate) fn mod_set_role(&mut self, guild: Id, user: Id, role: Id, add: bool) {
-        // Shown at once; put back if Discord says no. (Only on a member
-        // RustCord has: a made-up one with just this role would hide
-        // their nick and other roles until Discord sends them.)
-        if let Some(m) = self.store.members.get_mut(&(guild, user)) {
-            m.roles.retain(|r| *r != role);
-            if add {
-                m.roles.push(role);
-            }
+    /// The request that gives `user` a role or takes it, as Discord's web
+    /// client makes it: all their roles go out, as they will be. (Where
+    /// RustCord isn't sure of them, the one alone: none may get lost.)
+    fn role_request(&self, guild: Id, user: Id, change: &NextChange) -> (Method, String, Option<Value>) {
+        let NextChange { role, add, roles } = change;
+        let linked = || self.store.guilds.get(&guild).is_some_and(|g| g.guild.roles.iter().any(|r| r.id == *role && r.is_linked()));
+        // A linked role is left this way, by whoever has it: only your own.
+        if !add && Some(user) == self.store.me_id() && linked() {
+            return (Method::POST, format!("/guilds/{guild}/roles/{role}/connections/unassign"), None);
         }
-        let method = if add { Method::PUT } else { Method::DELETE };
-        self.mod_send(Op::Role { guild, user, role, add }, method, format!("/guilds/{guild}/members/{user}/roles/{role}"), None, "");
+        match roles {
+            Some(roles) => {
+                let roles: Vec<String> = roles.iter().map(Id::to_string).collect();
+                (Method::PATCH, format!("/guilds/{guild}/members/{user}"), Some(json!({ "roles": roles })))
+            }
+            None => (if *add { Method::PUT } else { Method::DELETE }, format!("/guilds/{guild}/members/{user}/roles/{role}"), None),
+        }
     }
 
-    /// Whether the role hierarchy lets you hand out `role` (managed roles and
-    /// ones not below your highest never).
+    /// Give `user` a role (or take it), shown at once and put back if Discord
+    /// says no: the member menu's Roles rows, a profile's roles, Server Settings.
+    pub(crate) fn mod_set_role(&mut self, guild: Id, user: Id, role: Id, add: bool) {
+        if self.store.change_role(guild, user, role, add) {
+            self.ask_role_change(guild, user);
+        }
+    }
+
+    /// Give several people a role with one request, as Discord does it in
+    /// Server Settings. (Someone with other changes on their way gets it after
+    /// those.)
+    pub(super) fn mod_give_role(&mut self, guild: Id, role: Id, mut users: Vec<Id>) {
+        users.retain(|user| self.store.change_role(guild, *user, role, true));
+        if users.is_empty() {
+            return;
+        }
+        let ids: Vec<String> = users.iter().map(Id::to_string).collect();
+        self.mod_send(Op::RoleMembers { guild, role, users }, Method::PATCH, format!("/guilds/{guild}/roles/{role}/members"), Some(json!({ "member_ids": ids })), "");
+    }
+
+    /// Discord's answer to a change of `user`'s roles, and the next one goes out.
+    fn role_answered(&mut self, guild: Id, user: Id, (role, add): Change, made: bool) {
+        if made {
+            self.mod_edit_search(guild, user, |m| {
+                let Some(roles) = m["roles"].as_array_mut() else { return };
+                roles.retain(|r| Id::from_value(r) != Some(role));
+                if add {
+                    roles.push(json!(role.to_string()));
+                }
+            });
+        }
+        self.store.role_change_answered(guild, user, (role, add), made);
+        self.ask_role_change(guild, user);
+    }
+
+    /// Ask for the next change of `user`'s roles, if one waits. All their roles
+    /// go out with it: unless RustCord has just heard of them, it looks them up
+    /// first, so that nothing somebody else changed since is undone.
+    fn ask_role_change(&mut self, guild: Id, user: Id) {
+        let key = (guild, user);
+        let Some(change) = self.store.next_role_change(guild, user).filter(|_| self.moderation.unsure.iter().all(|(member, _)| *member != key)) else { return };
+        if change.roles.is_some() {
+            return self.send_role_change(guild, user);
+        }
+        self.moderation.unsure.push((key, Instant::now()));
+        self.backend.send(crate::backend::Command::RequestMembers { guild, users: vec![user], presences: false });
+        self.ctx.request_repaint_after(LOOK_UP);
+    }
+
+    /// The role changes whose look-ups have been answered go out (or after
+    /// [`LOOK_UP`] without an answer, each alone).
+    pub(crate) fn roles_looked_up(&mut self) {
+        for (key, asked) in std::mem::take(&mut self.moderation.unsure) {
+            if self.store.heard_since(key.0, key.1, asked) || asked.elapsed() >= LOOK_UP {
+                self.send_role_change(key.0, key.1);
+            } else {
+                self.moderation.unsure.push((key, asked));
+            }
+        }
+    }
+
+    fn send_role_change(&mut self, guild: Id, user: Id) {
+        let Some(change) = self.store.next_role_change(guild, user) else { return };
+        let (method, path, body) = self.role_request(guild, user, &change);
+        self.mod_send(Op::Role { guild, user, change: (change.role, change.add) }, method, path, body, "");
+    }
+
+    /// `request` has waited for the person (a captcha) and goes out again: a
+    /// role change made anew, as others may have changed that member's roles
+    /// meanwhile. None: they have left.
+    pub(super) fn after_waiting(&self, request: Request) -> Option<Request> {
+        let Some((guild, user)) = whose_roles(&request) else { return Some(request) };
+        let ours = |op: &Op| matches!(op, Op::Role { guild: g, user: u, .. } if (*g, *u) == (guild, user));
+        if !self.moderation.pending.iter().any(|(_, op)| ours(op)) {
+            return Some(request);
+        }
+        let change = self.store.next_role_change(guild, user)?;
+        let (method, path, body) = self.role_request(guild, user, &change);
+        Some(Request { method, path, body })
+    }
+
+    /// Whether the role hierarchy lets you hand out `role` (managed and linked
+    /// roles and ones not below your highest never).
     pub(crate) fn mod_can_give(&self, guild: Id, role: &discord::model::Role) -> bool {
-        role.id != guild && !role.managed && RoleRank::of(role) < self.store.my_top_role(guild) && self.store.has_perm(guild, permissions::MANAGE_ROLES)
+        role.id != guild && !role.managed && !role.is_linked() && RoleRank::of(role) < self.store.my_top_role(guild) && self.store.has_perm(guild, permissions::MANAGE_ROLES)
     }
 
     /// Change someone's member object in the Members page's search results.
@@ -1074,13 +1179,12 @@ impl RustCord {
         // Discord: only the owner, to anyone but a bot.
         let can_transfer = me.is_some() && gs.guild.owner_id == me && !is_me && !user.bot;
         // The Roles submenu: every role but @everyone, highest first; the ones
-        // you can't hand out (managed, or not below your top role) greyed.
+        // you can't hand out greyed.
         let role_rows: Vec<(Id, String, u32, bool, bool)> = if open_sub.is_some_and(|(s, _)| s == Sub::Roles) {
             let mine = self.store.members.get(&(g, uid)).map(|m| m.roles.as_slice()).unwrap_or(&[]);
-            let top = self.store.my_top_role(g);
             let mut v: Vec<_> = gs.guild.roles.iter().filter(|r| r.id != g).collect();
             v.sort_by_key(|r| (std::cmp::Reverse(r.position), r.id));
-            v.into_iter().map(|r| (r.id, r.name.clone(), r.color, mine.contains(&r.id), !r.managed && RoleRank::of(r) < top)).collect()
+            v.into_iter().map(|r| (r.id, r.name.clone(), r.color, mine.contains(&r.id), self.mod_can_give(g, r))).collect()
         } else {
             Vec::new()
         };
@@ -1092,19 +1196,26 @@ impl RustCord {
         let mut roles_row: Option<Response> = None;
         let mut move_to_row: Option<Response> = None;
         let mut apps_row: Option<Response> = None;
-        let area = egui::Area::new(egui::Id::new("member_menu")).order(Order::Foreground).fixed_pos(pos).constrain(true).show(ctx, |ui| {
-            super::ctx_menu_frame(&t).show(ui, |ui| {
+        let area = egui::Area::new(egui::Id::new("member_menu")).order(Order::Foreground).fixed_pos(pos).constrain_to(ctx.screen_rect().shrink(8.0)).show(ctx, |ui| {
+            super::scroll::menu(ui, super::ctx_menu_frame(&t), |ui| {
                 ui.set_width(MENU_W - 16.0);
                 ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                 rows.item(ui, None, "Profile", false, Pick::Profile);
                 rows.item(ui, None, "Mention", false, Pick::Mention);
                 if !is_me {
                     rows.item(ui, None, "Message", false, Pick::Message);
+                    if let Some((channel, label)) = self.ring_action(uid) {
+                        rows.item(ui, None, label, false, Pick::Ring(channel));
+                    }
                     rows.item(ui, None, "Add Note", false, Pick::AddNote);
+                    if self.rencord.enabled(rencord::plugins::fake_message::ID).is_some() {
+                        rows.item(ui, None, "Fake Message", false, Pick::FakeMessage);
+                    }
                     if let Some(label) = nickname_row {
                         rows.item(ui, None, label, false, Pick::FriendNickname);
                     }
                 }
+                rows.item(ui, None, super::person_look::LABEL, false, Pick::Look);
                 if in_my_call {
                     rows.group();
                     if is_me {
@@ -1113,17 +1224,17 @@ impl RustCord {
                         rows.begin(ui);
                         let top = ui.cursor().top();
                         let mut v = volume;
-                        let (changed, done) = super::voice_menu::slider_row(ui, rows.t, egui::Id::new(("member_menu_volume", uid.0)), "User Volume", &mut v, 200.0);
+                        let (changed, done) = super::voice_menu::slider_row(ui, rows.t, egui::Id::new(("member_menu_volume", uid.0)), "User Volume", &mut v, f32::from(voice::volume_limit()));
                         let slider = Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=ui.cursor().top());
-                        rows.other_hovered |= ui.rect_contains_pointer(slider);
+                        rows.other_hovered |= eframe::pointer_over(ui, slider);
                         if changed || done {
                             rows.pick = Some(Pick::Volume(v, done));
                         }
                         if let Some(mut v) = stream_volume {
                             let top = ui.cursor().top();
-                            let (changed, done) = super::voice_menu::slider_row(ui, rows.t, egui::Id::new(("member_menu_stream_volume", uid.0)), "Stream Volume", &mut v, 200.0);
+                            let (changed, done) = super::voice_menu::slider_row(ui, rows.t, egui::Id::new(("member_menu_stream_volume", uid.0)), "Stream Volume", &mut v, f32::from(voice::volume_limit()));
                             let slider = Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=ui.cursor().top());
-                            rows.other_hovered |= ui.rect_contains_pointer(slider);
+                            rows.other_hovered |= eframe::pointer_over(ui, slider);
                             if changed || done {
                                 rows.pick = Some(Pick::StreamVolume(v, done));
                             }
@@ -1189,6 +1300,9 @@ impl RustCord {
                 }
                 rows.group();
                 rows.item(ui, Some(icon::ID), "Copy User ID", false, Pick::CopyId);
+                if self.rencord.enabled(rencord::plugins::copy_user_urls::ID).is_some() {
+                    rows.item(ui, Some(icon::LINK), "Copy User URL", false, Pick::CopyUrl);
+                }
             });
         });
         ctx.move_to_top(area.response.layer_id);
@@ -1290,16 +1404,17 @@ impl RustCord {
         }
     }
 
-    /// Block `user`, or unblock them.
-    pub(crate) fn set_blocked(&mut self, user: Id, on: bool) {
+    /// Block `user`, or unblock them. `location`: where the click was, as
+    /// Discord's client names it (see [`RustCord::relationship`]).
+    pub(crate) fn set_blocked(&mut self, user: Id, on: bool, location: &'static str) {
         self.social_own(user);
-        let path = format!("/users/@me/relationships/{user}");
+        self.did_risky(super::lock_window::Risky::Block);
         let name = self.store.users.get(&user).map(|u| crate::streamer::name(u).into_owned()).unwrap_or_default();
-        if on {
-            self.mod_send(Op::Block { on, name }, Method::PUT, path, Some(json!({ "type": 2 })), "");
-        } else {
-            self.mod_send(Op::Block { on, name }, Method::DELETE, path, None, "");
-        }
+        self.moderation.seq += 1;
+        let tag = format!("mod:{}", self.moderation.seq);
+        self.api_pending.insert(tag.clone());
+        self.backend.send(crate::backend::Command::Block { tag: tag.clone(), user, on, location });
+        self.moderation.pending.push((tag, Op::Block { on, name }));
     }
 
     /// Carry out a menu row.
@@ -1319,10 +1434,16 @@ impl RustCord {
                     self.compose.focus_composer = true;
                 }
             }
+            Pick::Ring(channel) => self.ring_person(channel, uid),
             Pick::Message => self.open_dm_with(uid, String::new()),
             // The full profile holds the note ("Only visible to you").
             Pick::AddNote => self.open_full_profile(user, Some(g)),
+            Pick::FakeMessage => match self.viewport_channel().or(self.current_channel) {
+                Some(ch) => self.open_fake_modal(ch, Some(user), crate::ui::fake_message_ui::FakeMode::Message),
+                None => self.toast(tr("Open a channel first."), true),
+            },
             Pick::FriendNickname => self.open_friend_nickname(uid),
+            Pick::Look => self.open_person_look(user),
             Pick::Volume(v, done) => self.set_user_volume(uid, v, done),
             Pick::StreamVolume(v, done) => self.set_watch_volume(uid, v / 100.0, done),
             Pick::LocalMute => self.toggle_local_mute(uid),
@@ -1338,7 +1459,7 @@ impl RustCord {
                 let nick = self.store.members.get(&(g, uid)).and_then(|m| m.nick.clone()).unwrap_or_default();
                 self.moderation.dialog = Some(Dialog::Nickname { guild: g, user, nick });
             }
-            Pick::Block(on) => self.set_blocked(uid, on),
+            Pick::Block(on) => self.set_blocked(uid, on, "GuildChannelUserContextMenu"),
             Pick::Role(role, add) => self.mod_set_role(g, uid, role, add),
             Pick::ServerMute(on) => self.mod_send(Op::Quiet("change their server mute"), Method::PATCH, member, Some(json!({ "mute": on })), ""),
             Pick::ServerDeaf(on) => self.mod_send(Op::Quiet("change their server deafen"), Method::PATCH, member, Some(json!({ "deaf": on })), ""),
@@ -1359,6 +1480,7 @@ impl RustCord {
             Pick::Kick => self.moderation.dialog = Some(Dialog::Kick { guild: g, user, reason: String::new() }),
             Pick::Ban => self.moderation.dialog = Some(Dialog::Ban { guild: g, user, reason: None, other: String::new(), history: 3600, history_open: false, error: false }),
             Pick::CopyId => self.ctx.copy_text(uid.to_string()),
+            Pick::CopyUrl => self.ctx.copy_text(rencord::plugins::copy_user_urls::profile_url(uid)),
             Pick::ModView => self.open_mod_view(g, user),
             Pick::Transfer => self.moderation.dialog = Some(Dialog::Transfer { guild: g, user, ack: false }),
         }
@@ -1376,7 +1498,7 @@ impl RustCord {
         let mut recount: Option<(Id, u32)> = None;
         // Transfer Ownership: start it, send it (code, verification), or email the code again.
         let mut transfer_start: Option<(Id, User)> = None;
-        let mut transfer_send: Option<(Id, User, Option<String>, Option<(String, String, String)>)> = None;
+        let mut transfer_send = None;
         let mut transfer_resend: Option<(Id, User)> = None;
         let busy = self.mod_transfer_busy();
         match &mut dialog {
@@ -1622,62 +1744,21 @@ impl RustCord {
                 close = (close || a.cancel) && !busy;
                 if (a.go || enter) && !busy {
                     *error = None;
-                    transfer_send = Some((g, user.clone(), Some(code.trim().to_string()), None));
+                    transfer_send = Some((g, user.clone(), code.trim().to_string()));
                 }
                 if resend && !busy {
                     transfer_resend = Some((g, user.clone()));
-                }
-            }
-            Dialog::TransferMfa { guild, user, code, ticket, methods, kind, typed, error } => {
-                let (g, uid) = (*guild, user.id);
-                let mut enter = false;
-                let a = modal(ctx, &t, "Verify it's you", ("Confirm", Btn::Primary, !busy && !typed.trim().is_empty()), |ui| {
-                    if methods.len() > 1 {
-                        for m in methods.iter() {
-                            let title = match m.as_str() {
-                                "totp" => "Authenticator app code",
-                                "backup" => "Backup code",
-                                _ => "Password",
-                            };
-                            if radio_row(ui, &t, title, kind == m) && kind != m {
-                                *kind = m.clone();
-                                typed.clear();
-                            }
-                        }
-                        ui.add_space(12.0);
-                    }
-                    let (title, secret) = match kind.as_str() {
-                        "totp" => ("6-DIGIT CODE FROM YOUR AUTHENTICATOR APP", false),
-                        "backup" => ("8-DIGIT BACKUP CODE", false),
-                        _ => ("PASSWORD", true),
-                    };
-                    label(ui, &t, title);
-                    let r = secret_box(ui, &t, egui::Id::new(("mod_transfer_mfa", uid.0)), typed, secret);
-                    if ui.memory(|m| m.focused().is_none()) {
-                        r.request_focus();
-                    }
-                    enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                    if let Some(e) = error.as_deref() {
-                        ui.add_space(6.0);
-                        ui.add(Label::new(RichText::new(e).size(13.0).color(t.danger)).wrap());
-                    }
-                });
-                close = (close || a.cancel) && !busy;
-                if (a.go || enter) && !busy && !typed.trim().is_empty() {
-                    *error = None;
-                    let answer = super::settings::mfa_answer(kind, typed);
-                    transfer_send = Some((g, user.clone(), code.clone(), Some((ticket.clone(), kind.clone(), answer))));
                 }
             }
         }
         if let Some((g, user)) = transfer_start {
             self.mod_transfer(g, user);
         }
-        if let Some((g, user, code, mfa)) = transfer_send {
-            self.mod_transfer_send(g, user, code, mfa);
+        if let Some((g, user, code)) = transfer_send {
+            self.mod_transfer_send(g, user, Some(code));
         }
         if let Some((g, user)) = transfer_resend {
-            self.mod_send_verified(Op::TransferCode { guild: g, user, resend: true }, Method::PUT, format!("/guilds/{g}/pincode"), None, None);
+            self.mod_send_form(Op::TransferCode { guild: g, user, resend: true }, Method::PUT, format!("/guilds/{g}/pincode"), None);
         }
         if let Some((g, days)) = recount {
             self.mod_send(Op::PruneCount { guild: g, days }, Method::GET, format!("/guilds/{g}/prune?days={days}"), None, "");

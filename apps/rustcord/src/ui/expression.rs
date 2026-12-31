@@ -10,6 +10,8 @@
 //! thousands of downloads and decodes the moment it opened.) Pictures show
 //! a still frame; only the hovered one plays.
 
+use super::gif_star::StarGif;
+use super::picker_keys::{self, Fill, Mark};
 use super::{acronym, animating, paint_cover, paint_text_emoji, ANIMATE_EMOJI};
 use crate::app::RustCord;
 use crate::backend::Command;
@@ -40,6 +42,16 @@ use std::time::{Duration, Instant};
 /// section headers and a 48 px strip at the bottom for the hovered item.
 const W: f32 = 498.0;
 const H: f32 = 486.0;
+
+fn picker_rect(screen: Rect, anchor: Pos2, width: f32) -> Rect {
+    let bounds = screen.shrink(8.0);
+    let right = anchor.x.min(bounds.right()).max(bounds.left() + W.min(bounds.width().max(0.0)));
+    let bottom = (anchor.y - 8.0).min(bounds.bottom()).max(bounds.top() + 280.0_f32.min(bounds.height().max(0.0)));
+    let w = width.max(W).min(right - bounds.left());
+    let h = H.min(bottom - bounds.top());
+    Rect::from_min_max(pos2(right - w, bottom - h), pos2(right, bottom))
+}
+
 /// The reaction picker (emoji only, no tabs).
 pub(super) const REACT_W: f32 = 430.0;
 pub(super) const REACT_H: f32 = 440.0;
@@ -51,6 +63,8 @@ const SECTION_HEADER: f32 = 33.0;
 const EMPTY_UPSELL: f32 = 54.0;
 /// A grid cell (an emoji with 4 px around it).
 const CELL: f32 = 48.0;
+/// Stickers in a row.
+const STICKER_COLS: usize = 4;
 /// Segoe Fluent Icons.
 const GLYPH_RECENT: &str = "\u{E823}";
 /// The tag Discord's sticker packs are kept under.
@@ -168,13 +182,18 @@ fn super_reaction_toggle(ui: &mut Ui, t: &Theme, rect: Rect, on: &mut bool, nitr
     }
 }
 
+/// The widget of a picker's search box.
+fn search_id(salt: &str) -> egui::Id {
+    egui::Id::new(("expr_search", salt))
+}
+
 /// Discord's picker search box: magnifier, hint, clear button, accent ring
 /// while typing. It keeps the cursor while the picker is open. Returns
 /// whether the text changed (typed or cleared) and whether Enter was pressed
 /// in it.
 pub(super) fn search_field(ui: &mut Ui, t: &Theme, text: &mut String, hint: &str, salt: &str, focus: bool) -> (bool, bool) {
     let rect = ui.max_rect();
-    let id = egui::Id::new(("expr_search", salt));
+    let id = search_id(salt);
     let focused = ui.memory(|m| m.has_focus(id));
     // (Discord's: black at 12 % over the picker, and a grey line at 20 %.)
     ui.painter().rect(rect, 8.0, rgba(0, 0, 0, 31), Stroke::new(1.0_f32, if focused { t.accent } else { rgba(151, 151, 159, 51) }));
@@ -314,6 +333,11 @@ pub(super) fn forget_sections(ctx: &egui::Context) {
     });
 }
 
+/// How many items each section shows: none while it's folded.
+fn items_shown<T>(sections: &[Section<T>], collapsed: &HashSet<u64>) -> Vec<usize> {
+    sections.iter().map(|s| if collapsed.contains(&s.key) { 0 } else { s.items.len() }).collect()
+}
+
 /// Where each section starts, and the total height.
 struct GridLayout {
     cols: usize,
@@ -340,8 +364,10 @@ fn grid_layout<T>(sections: &[Section<T>], width: f32, cols: usize, collapsed: &
 
 /// A virtualised grid of sections: only headers and rows in view are laid
 /// out. `cell(ui, rect, section, item)` draws one item. `jump` scrolls a
-/// section to the top. Returns (the section at the top, a header clicked,
-/// the row an empty section shows in view, for its caller to fill).
+/// section to the top, `reveal` brings an item into view. Returns (the
+/// section at the top, a header clicked, the row an empty section shows in
+/// view, for its caller to fill).
+#[allow(clippy::too_many_arguments)]
 fn section_grid<T>(
     ui: &mut Ui,
     t: &Theme,
@@ -350,6 +376,7 @@ fn section_grid<T>(
     g: &GridLayout,
     collapsed: &HashSet<u64>,
     jump: Option<usize>,
+    reveal: Option<picker_keys::Cell>,
     mut cell: impl FnMut(&mut Ui, Rect, usize, usize),
 ) -> (usize, Option<u64>, Option<(usize, Rect)>) {
     let mut area = crate::ui::scroll::vertical().id_salt(id).auto_shrink([false, false]);
@@ -361,6 +388,14 @@ fn section_grid<T>(
         ui.set_height(g.total);
         let origin = ui.max_rect().min;
         let width = g.cell * g.cols as f32;
+        if let Some((si, i)) = reveal {
+            // (With its section's name, when it's in the first row.)
+            let row = i / g.cols;
+            let header = header_height(&sections[si]);
+            let top = g.tops[si] + header + row as f32 * g.cell;
+            let above = if row == 0 { header } else { 0.0 };
+            ui.scroll_to_rect(Rect::from_min_max(origin + vec2(0.0, top - above), origin + vec2(width, top + g.cell)), None);
+        }
         for (si, s) in sections.iter().enumerate() {
             let top = g.tops[si];
             let bottom = g.tops.get(si + 1).copied().unwrap_or(g.total);
@@ -590,21 +625,57 @@ pub(super) fn sticker_uri(ctx: &egui::Context, id: discord::model::Id, format: u
     still
 }
 
+fn sticker_motion(requested: bool, mode: u8, fast: bool, hovered: impl FnOnce() -> bool) -> bool {
+    mode != 2 && if fast { hovered() } else { requested }
+}
+
+#[test]
+fn fast_stickers_require_the_pointer_even_with_an_open_popout() {
+    assert!(!sticker_motion(true, 1, true, || false));
+    assert!(sticker_motion(false, 1, true, || true));
+    assert!(!sticker_motion(true, 2, true, || true));
+    assert!(sticker_motion(true, 0, false, || false));
+}
+
 /// Draw a sticker into `rect` (a faint tile until it has loaded).
 pub(super) fn paint_sticker(ui: &Ui, rect: egui::Rect, id: discord::model::Id, format: u8, play: bool, tint: Option<Color32>) {
+    // A popout or keyboard selection normally counts as interaction.
+    // In High Performance Mode only the picture under the pointer plays.
+    let play = sticker_motion(play, super::sticker_animation(), super::high_performance(), || eframe::pointer_over(ui, rect));
     match sticker_uri(ui.ctx(), id, format, rect.width(), play) {
         Some(uri) => {
-            let img = egui::Image::new(uri).show_loading_spinner(false).maintain_aspect_ratio(true);
+            let img = egui::Image::new(uri).show_loading_spinner(false);
             let img = match tint {
                 Some(c) => img.tint(c),
                 None => img,
             };
-            img.paint_at(ui, rect);
+            // (One that isn't square keeps its shape.)
+            super::paint_contained(ui, rect, img);
         }
         None => {
             ui.painter().rect_filled(rect, 8.0, overlay(0.04));
         }
     }
+}
+
+/// A sticker in a list above the message box, as Discord draws it: the 40 px
+/// sticker (playing while highlighted), its name and what it matched, and its
+/// server or pack on the right.
+pub(super) fn paint_sticker_hit(ui: &Ui, p: &egui::Painter, t: &Theme, row: Rect, s: &StickerHit, highlighted: bool) {
+    let small = FontId::proportional(12.0);
+    let mid = row.center().y;
+    let pic = Rect::from_min_size(pos2(row.left() + 8.0, mid - 20.0), vec2(40.0, 40.0));
+    paint_sticker(ui, pic, s.id, s.format, highlighted && super::sticker_animation() != 2, None);
+    let x = pic.right() + 8.0;
+    let from = p.layout_no_wrap(s.from.clone(), small.clone(), t.interactive_normal);
+    let name_clip = Rect::from_min_max(row.min, pos2((row.right() - 8.0 - from.size().x - 16.0).max(x + 40.0), row.bottom()));
+    let np = p.with_clip_rect(name_clip);
+    let name_y = if s.similar.is_some() { mid - 7.0 } else { mid };
+    np.text(pos2(x, name_y), Align2::LEFT_CENTER, &s.name, FontId::proportional(16.0), t.header_primary);
+    if let Some(similar) = &s.similar {
+        np.text(pos2(x, mid + 11.0), Align2::LEFT_CENTER, crate::i18n::trf("Similar to: {queryMatch}", &[("queryMatch", similar)]), small, t.interactive_normal);
+    }
+    p.with_clip_rect(row).galley(pos2(row.right() - 8.0 - from.size().x, mid - from.size().y / 2.0), from, t.interactive_normal);
 }
 
 // ---- poster frames (GIF / MP4 first frames) ---------------------------------
@@ -675,7 +746,7 @@ fn first_frame(bytes: &[u8]) -> Result<ColorImage, String> {
     {
         // An MP4 clip: decode one frame and stop.
         // (As `shrink` does a picture's, from the decoder's memory.)
-        let scale = |f: &crate::video::FrameRows| f.thumbnail(MAX_POSTER).unwrap_or_else(|| crate::net_images::rgba_into_image(f.size, f.rgba()));
+        let scale = |f: &crate::video::FrameRows| f.thumbnail(MAX_POSTER).unwrap_or_else(|| f.picture());
         crate::video::mp4_first_frame(bytes, &scale)?.ok_or_else(|| "no video frames".to_string())
     }
     #[cfg(not(any(windows, target_os = "linux")))]
@@ -738,6 +809,7 @@ impl ImageLoader for Posters {
 
 /// A sticker the ":" list offers: its server's or pack's name, and the
 /// text it matched when that isn't its name ("Similar to: …").
+#[derive(Clone)]
 pub(super) struct StickerHit {
     pub id: Id,
     pub name: String,
@@ -812,21 +884,21 @@ impl EmojiItem {
 }
 
 /// A GIF in a grid.
-struct Tile {
+pub(super) struct Tile {
     /// What gets sent.
-    send: String,
-    still: String,
+    pub(super) send: String,
+    pub(super) still: String,
     /// The animation's key (`<file>#anim`).
-    moving: String,
-    w: f32,
-    h: f32,
+    pub(super) moving: String,
+    pub(super) w: f32,
+    pub(super) h: f32,
     fav: FavoriteGif,
 }
 
 impl Tile {
-    fn from_gif(g: &Gif) -> Self {
-        let src = g.animated().to_string();
-        let video = src.split(['?', '#']).next().is_some_and(|p| p.ends_with(".mp4"));
+    pub(super) fn from_gif(g: &Gif) -> Self {
+        let picture = g.gif_src.as_deref().filter(|p| !p.is_empty() && !crate::video::clips_play());
+        let src = picture.unwrap_or_else(|| g.animated()).to_string();
         // Without a still from Discord, the tile shows the clip's first frame
         // (decoded small, off the UI thread), never the whole animation.
         let still = match g.preview.as_deref().filter(|s| !s.is_empty()) {
@@ -839,13 +911,34 @@ impl Tile {
             moving: format!("{src}#anim"),
             w: g.width,
             h: g.height,
-            fav: FavoriteGif { url: g.url.clone(), format: if video { 2 } else { 1 }, src, width: g.width as u32, height: g.height as u32, order: 0 },
+            fav: StarGif::of_result(g).favourite(),
         }
     }
 
     fn from_favourite(f: &FavoriteGif) -> Self {
-        Self { send: f.url.clone(), still: poster(&f.src), moving: format!("{}#anim", f.src), w: f.width as f32, h: f.height as f32, fav: f.clone() }
+        let src = playable(&f.src);
+        Self { send: f.url.clone(), still: poster(&src), moving: format!("{src}#anim"), w: f.width as f32, h: f.height as f32, fav: f.clone() }
     }
+}
+
+/// `src`, or, where clips can't play, the WebP Tenor has of the same GIF (the
+/// end of an ID says which of its files it names).
+fn playable(src: &str) -> Cow<'_, str> {
+    match tenor_webp(src) {
+        Some(picture) if !crate::video::clips_play() => picture.into(),
+        _ => src.into(),
+    }
+}
+
+/// `https://media.tenor.com/<id>AAAPo/name.mp4` (also behind Discord's proxy,
+/// `…/https/media.tenor.com/…`) as `https://media.tenor.com/<id>AAAAx/name.webp`.
+fn tenor_webp(src: &str) -> Option<String> {
+    const HOST: &str = "media.tenor.com/";
+    let path = src.split(['?', '#']).next()?;
+    let (id, name) = path[path.find(HOST)? + HOST.len()..].split_once('/')?;
+    let gif = ["AAAPo", "AAAP1", "AAAP2", "AAAPs"].iter().find_map(|clip| id.strip_suffix(clip))?;
+    let (name, _) = name.rsplit_once('.')?;
+    Some(format!("https://{HOST}{gif}AAAAx/{name}.webp"))
 }
 
 enum GifAction {
@@ -866,23 +959,25 @@ const HOVER_SETTLE: f64 = 0.14;
 /// (see [`crate::video::thumb_key`]). A clip not started yet waits while the
 /// grid scrolls, so flinging past fifty tiles doesn't decode fifty clips.
 /// Every clip asked for goes into `played`, to be let go with the picker.
-fn tile_frame(ui: &Ui, rect: Rect, moving: &str, scrolling: bool, played: &mut Vec<String>) -> Option<String> {
+pub(super) fn tile_frame(ui: &Ui, rect: Rect, moving: &str, scrolling: bool, played: &mut Vec<String>) -> Option<String> {
     let ppp = ui.ctx().pixels_per_point();
     let key = crate::video::thumb_key(moving, rect.width() * ppp, rect.height() * ppp);
     if scrolling && !crate::video::known(&key) {
         return None;
     }
-    let frame = playing(ui, &key);
+    let frame = crate::video::current_frame(ui.ctx(), &key, true);
     played.push(key);
     frame
 }
 
-/// Two-column masonry of GIFs. With `autoplay` (Discord's "Play GIFs when
-/// Discord is focused") every tile in view plays, as in Discord; otherwise
-/// tiles show a still and the hovered one plays once the pointer rests on
-/// it. The hovered tile gets a star (favourite) when `favs` is loaded.
+/// Two-column masonry of GIFs. With Discord's "Play GIFs when Discord is
+/// focused" every tile in view plays, as in Discord; otherwise (or in High
+/// Performance Mode) tiles show a still and the hovered one plays once the
+/// pointer rests on it. The hovered tile gets a star (favourite) when `favs`
+/// is loaded.
 #[allow(clippy::too_many_arguments)]
-fn masonry(ui: &mut Ui, t: &Theme, salt: &str, tiles: &[Tile], favs: Option<&Frecency>, autoplay: bool, action: &mut Option<GifAction>, played: &mut Vec<String>) {
+fn masonry(ui: &mut Ui, t: &Theme, salt: &str, tiles: &[Tile], mut library: Option<&mut super::gif_folders::Library>, favs: Option<&Frecency>, action: &mut Option<GifAction>, played: &mut Vec<String>) {
+    let autoplay = super::gif_plays_now(false);
     crate::ui::scroll::vertical().id_salt(("gif_grid", salt)).auto_shrink([false, false]).show(ui, |ui| {
         let gap = 6.0;
         let col_w = ((ui.available_width() - gap) / 2.0).floor();
@@ -902,25 +997,26 @@ fn masonry(ui: &mut Ui, t: &Theme, salt: &str, tiles: &[Tile], favs: Option<&Fre
             if !ui.is_rect_visible(rect) {
                 continue;
             }
-            let resp = ui.interact(rect, ui.id().with(("gif_tile", i)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+            let resp = ui.interact(rect, ui.id().with(("gif_tile", i)), if library.is_some() { Sense::click_and_drag() } else { Sense::click() }).on_hover_cursor(egui::CursorIcon::PointingHand);
+            if let Some(lib) = library.as_deref_mut() { lib.tile(&resp, &tile.fav.url); }
             let hot = resp.hovered();
             ui.painter().rect_filled(rect, 6.0, overlay(0.06));
             if tile.still.ends_with(POSTER) {
                 played.push(tile.still.clone());
             }
-            let mut play = autoplay;
+            let mut pointed_at = false;
             if hot {
                 any_hot = true;
                 if rest.0 != i || scrolling {
                     rest = (i, now);
                 }
                 if now - rest.1 >= HOVER_SETTLE {
-                    play = true;
+                    pointed_at = true;
                 } else if !autoplay {
                     ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(HOVER_SETTLE));
                 }
             }
-            let frame = if play { tile_frame(ui, rect, &tile.moving, scrolling, played) } else { None };
+            let frame = if super::gif_plays_now(pointed_at) { tile_frame(ui, rect, &tile.moving, scrolling, played) } else { None };
             let uri = frame.unwrap_or_else(|| tile.still.clone());
             egui::Image::new(uri).rounding(6.0).show_loading_spinner(false).paint_at(ui, rect);
             if !hot {
@@ -931,7 +1027,7 @@ fn masonry(ui: &mut Ui, t: &Theme, salt: &str, tiles: &[Tile], favs: Option<&Fre
             if let Some(f) = favs {
                 let fav = f.is_favorite_gif(&tile.fav.url);
                 let sr = Rect::from_min_size(pos2(rect.right() - 34.0, rect.top() + 6.0), vec2(28.0, 28.0));
-                on_star = ui.rect_contains_pointer(sr);
+                on_star = eframe::pointer_over(ui, sr);
                 ui.painter().rect_filled(sr, 6.0, Color32::from_black_alpha(if on_star { 210 } else { 150 }));
                 let (glyph, c) = if fav { (GLYPH_STAR_FILLED, GOLD) } else { (GLYPH_STAR, if on_star { GOLD } else { Color32::WHITE }) };
                 ui.painter().text(sr.center(), Align2::CENTER_CENTER, glyph, icon_font(15.0), c);
@@ -955,11 +1051,9 @@ fn paint_trending(p: &egui::Painter, c: Pos2, color: Color32) {
     p.add(egui::Shape::line(vec![c + vec2(-5.0, 3.0), c + vec2(-1.5, -0.5), c + vec2(1.0, 2.0), c + vec2(5.0, -2.5)], s));
 }
 
-/// The GIF tab's first page: Favourites, Trending GIFs and category tiles.
 /// The GIF picker's first page: Favourites, Trending and Discord's categories,
 /// each over a clip (`(still, clip)`) that plays like the grid's tiles.
-#[allow(clippy::too_many_arguments)]
-fn gif_home(ui: &mut Ui, t: &Theme, fav_bg: Option<(String, String)>, trending_bg: Option<(String, String)>, cats: &[(String, String)], autoplay: bool, action: &mut Option<GifAction>, played: &mut Vec<String>) {
+fn gif_home(ui: &mut Ui, t: &Theme, fav_bg: Option<(String, String)>, trending_bg: Option<(String, String)>, cats: &[(String, String)], action: &mut Option<GifAction>, played: &mut Vec<String>) {
     crate::ui::scroll::vertical().id_salt("gif_home").auto_shrink([false, false]).show(ui, |ui| {
         let gap = 8.0;
         let w = ((ui.available_width() - gap) / 2.0).floor();
@@ -987,7 +1081,7 @@ fn gif_home(ui: &mut Ui, t: &Theme, fav_bg: Option<(String, String)>, trending_b
                 }
                 // (Cropped to fill the tile: decoded as wide as the tile, at least.)
                 let cover = Rect::from_min_size(rect.min, vec2(rect.width(), rect.width().max(rect.height())));
-                let frame = if autoplay { tile_frame(ui, cover, &moving, scrolling, played) } else { None };
+                let frame = if super::gif_plays_now(hot) { tile_frame(ui, cover, &moving, scrolling, played) } else { None };
                 paint_cover(ui, rect, frame.as_deref().unwrap_or(&still), rounding);
             }
             let shade = if i == 0 {
@@ -1030,7 +1124,9 @@ fn spinner_in(ui: &mut Ui, rect: Rect) {
 
 /// Unicode emoji name ("thumbsup"), for Frequently Used.
 fn unicode_name(e: &str) -> &'static str {
-    CATEGORIES.iter().flat_map(|(_, items)| items.iter()).find(|(emoji, _)| *emoji == e).map(|(_, n)| *n).unwrap_or("")
+    let listed = CATEGORIES.iter().flat_map(|(_, items)| items.iter()).find(|(emoji, _)| *emoji == e).map(|(_, n)| *n);
+    // (The table spells some with a variation selector, 👍 among them.)
+    listed.or_else(|| crate::emoji::shortcode_of(e)).unwrap_or("")
 }
 
 impl RustCord {
@@ -1061,11 +1157,10 @@ impl RustCord {
                     opened_frame: frame,
                     tab_frame: frame,
                     sticker_search: String::new(),
-                    sticker_hovered: None,
                     emoji_search: String::new(),
-                    emoji_hovered: None,
                     gif_page: GifPage::Home,
                     favourites_search: String::new(),
+                    gif_library: None,
                 });
                 self.enter_tab(tab);
             }
@@ -1258,9 +1353,8 @@ impl RustCord {
         let frame = ctx.cumulative_pass_nr();
         let focus = frame <= tab_frame + 1;
         let screen = ctx.screen_rect();
-        let w = W.min(screen.width() - 16.0);
-        let h = H.min(anchor.y - screen.top() - 16.0).max(280.0);
-        let pos = pos2(anchor.x - w, anchor.y - h - 8.0);
+        let panel = picker_rect(screen, anchor, self.prefs.expression_picker_width);
+        let (pos, w, h) = (panel.min, panel.width(), panel.height());
         let mut switch = None;
         let area = egui::Area::new(egui::Id::new("expression_picker"))
             .order(Order::Foreground)
@@ -1278,6 +1372,17 @@ impl RustCord {
                         ExpressionTab::Gifs => self.gif_tab(ui, &t, &rects, focus),
                         ExpressionTab::Stickers => self.sticker_tab(ui, &t, &rects, focus),
                         ExpressionTab::Emoji => self.emoji_tab(ui, &t, &rects, focus),
+                    }
+                    let edge = Rect::from_center_size(full.left_center(), vec2(4.0, h));
+                    let grip = ui.interact(edge, ui.id().with("resize"), Sense::drag()).on_hover_cursor(CursorIcon::ResizeHorizontal);
+                    if grip.dragged() {
+                        ctx.set_cursor_icon(CursorIcon::ResizeHorizontal);
+                        if let Some(p) = grip.interact_pointer_pos() {
+                            self.prefs.expression_picker_width = picker_rect(screen, anchor, panel.right() - p.x).width().max(W);
+                        }
+                    }
+                    if grip.drag_stopped() {
+                        self.save_prefs();
                     }
                 });
             });
@@ -1325,11 +1430,11 @@ impl RustCord {
             let tile = Tile::from_gif(&g);
             (tile.still, tile.moving)
         });
-        // Discord's "Play GIFs when Discord is focused" (and RustCord focused,
-        // reduced motion off: `playing` checks those).
-        let autoplay = self.discord_setting("gif_auto_play", true);
         let mut action = None;
         let mut played = Vec::new();
+        let mut save = None;
+        let local = self.store.me_id().filter(|_| page == GifPage::Favourites)
+            .and_then(|me| self.rencord.enabled("BetterGifPicker").map(|plugin| (plugin, format!("folders:{me}"))));
         {
             let (Some(g), Some(p)) = (self.gif_picker.as_mut(), self.compose.expression.as_mut()) else { return };
             let favs = self.compose.frecency.as_ref();
@@ -1356,7 +1461,7 @@ impl RustCord {
                 search_field(&mut sui, t, &mut p.favourites_search, "Search Favourites", "gif_favourites", focus);
             } else {
                 // (Typing waits for a pause; Enter searches at once.)
-                let (changed, enter) = search_field(&mut sui, t, &mut g.search, "Search Tenor", "gifs", focus);
+                let (changed, enter) = search_field(&mut sui, t, &mut g.search, "Search Klipy", "gifs", focus);
                 if enter {
                     g.edited = Instant::now().checked_sub(std::time::Duration::from_secs(1)).or(Some(Instant::now()));
                 } else if changed {
@@ -1371,18 +1476,25 @@ impl RustCord {
                     None if frecency_busy => spinner_in(&mut bui, body),
                     None => centred_note(ui, t, body, crate::i18n::tr("Couldn't load your favourite GIFs.")),
                     Some(f) => {
+                        let library = local.as_ref().map(|(plugin, key)| p.gif_library.get_or_insert_with(|| super::gif_folders::Library::load(&plugin.settings.text(key))));
+                        let mut library = library;
+                        if let Some(lib) = library.as_deref_mut() {
+                            lib.bar(&mut bui, t);
+                            save = lib.save(&f.favorite_gifs);
+                        }
+                        let body = bui.available_rect_before_wrap();
                         let q = p.favourites_search.trim().to_lowercase();
                         let tiles: Vec<Tile> = f
                             .favorite_gifs
                             .iter()
-                            .filter(|g| q.is_empty() || g.url.to_lowercase().contains(&q) || g.src.to_lowercase().contains(&q))
+                            .filter(|g| library.as_ref().map_or_else(|| q.is_empty() || g.url.to_lowercase().contains(&q) || g.src.to_lowercase().contains(&q), |lib| lib.matches(&g.url, &g.src, &q)))
                             .map(Tile::from_favourite)
                             .collect();
                         if tiles.is_empty() {
-                            let note = if q.is_empty() { crate::i18n::tr("No favourites yet: hover a GIF and click its star.") } else { crate::i18n::tr("No favourites match that search.") };
+                            let note = if !f.favorite_gifs.is_empty() && q.is_empty() { crate::i18n::tr("This folder is empty.") } else if q.is_empty() { crate::i18n::tr("No favourites yet: hover a GIF and click its star.") } else { crate::i18n::tr("No favourites match that search.") };
                             centred_note(ui, t, body, note);
                         } else {
-                            masonry(&mut bui, t, "favourites", &tiles, favs, autoplay, &mut action, &mut played);
+                            masonry(&mut bui, t, "favourites", &tiles, library, favs, &mut action, &mut played);
                         }
                     }
                 }
@@ -1394,12 +1506,18 @@ impl RustCord {
                     Some(Ok(list)) => {
                         let tiles: Vec<Tile> = list.iter().map(Tile::from_gif).collect();
                         let salt = if searching { "results" } else { "trending" };
-                        masonry(&mut bui, t, salt, &tiles, favs, autoplay, &mut action, &mut played);
+                        masonry(&mut bui, t, salt, &tiles, None, favs, &mut action, &mut played);
                     }
                 }
             } else {
-                let fav_bg = favs.and_then(|f| f.favorite_gifs.first()).map(|g| (poster(&g.src), format!("{}#anim", g.src)));
-                gif_home(&mut bui, t, fav_bg, trending_bg, &cats, autoplay, &mut action, &mut played);
+                let fav_bg = favs.and_then(|f| f.favorite_gifs.first()).map(|g| (poster(&playable(&g.src)), format!("{}#anim", playable(&g.src))));
+                gif_home(&mut bui, t, fav_bg, trending_bg, &cats, &mut action, &mut played);
+            }
+        }
+
+        if let (Some(json), Some((_, key))) = (save, local) {
+            if let Some(i) = self.rencord.entries().iter().position(|e| e.meta.id == "BetterGifPicker") {
+                self.rencord.set_setting(i, &key, rencord::SettingValue::Text(json));
             }
         }
 
@@ -1636,9 +1754,14 @@ impl RustCord {
         let Some(p) = self.compose.expression.as_mut() else { return };
         let channel = p.channel;
         let mut search = std::mem::take(&mut p.sticker_search);
-        let mut shown = p.sticker_hovered;
+        let mem = egui::Id::new("expr_stickers");
+        let mut mark = Mark::load(ui, mem.with("mark"), focus);
+        let keys = mark.take_keys(ui, search_id("stickers"));
         let mut sui = ui.new_child(UiBuilder::new().max_rect(r.search));
-        let (_, enter) = search_field(&mut sui, t, &mut search, "Find the perfect sticker", "stickers", focus);
+        let (changed, _) = search_field(&mut sui, t, &mut search, "Find the perfect sticker", "stickers", focus);
+        if changed {
+            mark.restart();
+        }
 
         let fake = self.fake_nitro().is_some_and(|o| o.sticker_bypass);
         let sections = self.sticker_sections(channel, &search, fake);
@@ -1649,36 +1772,37 @@ impl RustCord {
         let locked = |s: &StickerItem| !fake && !nitro && s.guild.is_some_and(|g| Some(g) != here);
         // Discord's "Sticker animation" setting: 2 = never.
         let animate = super::sticker_animation() != 2;
-        let (mut send, mut hovered, mut manage) = (None, None, None);
+        let (mut send, mut manage) = (None, None);
         if sections.is_empty() {
+            mark.walk(&keys, &[], STICKER_COLS);
             let msg = if search.trim().is_empty() { crate::i18n::tr("No stickers here yet") } else { crate::i18n::tr("No stickers match that search") };
             centred_note(ui, t, r.body, msg);
         } else {
             let (rail_r, grid_r) = split_body(r.body);
             ui.painter().rect_filled(rail_r, 0.0, sunken(t));
-            let mem = egui::Id::new("expr_stickers");
             let mut collapsed: HashSet<u64> = ui.ctx().data(|d| d.get_temp(mem.with("collapsed"))).unwrap_or_default();
             let active: usize = ui.ctx().data(|d| d.get_temp(mem.with("active"))).unwrap_or(0);
             let mut rui = ui.new_child(UiBuilder::new().max_rect(rail_r));
-            let jump = rail(&mut rui, t, mem.with("rail"), &sections, active);
-            let layout = grid_layout(&sections, grid_r.width(), 4, &collapsed);
+            // (A new search starts at the top.)
+            let jump = rail(&mut rui, t, mem.with("rail"), &sections, active).or(changed.then_some(0));
+            let layout = grid_layout(&sections, grid_r.width(), STICKER_COLS, &collapsed);
+            let reveal = mark.walk(&keys, &items_shown(&sections, &collapsed), STICKER_COLS);
+            let mut fill = Fill::default();
             let mut gui = ui.new_child(UiBuilder::new().max_rect(grid_r));
-            let (active, toggled, empty) = section_grid(&mut gui, t, mem.with("grid"), &sections, &layout, &collapsed, jump, |ui, cell, si, i| {
+            let (active, toggled, empty) = section_grid(&mut gui, t, mem.with("grid"), &sections, &layout, &collapsed, jump, reveal, |ui, cell, si, i| {
                 let s = &sections[si].items[i];
                 let lock = locked(s);
                 let resp = ui.interact(cell, mem.with(("cell", si, i)), Sense::click());
                 super::expression_favorites::context_click(&resp, || super::expression_favorites::FavTarget::Sticker(s.id));
-                let hot = resp.hovered();
-                if hot {
-                    hovered = Some(s.id);
-                    if !lock {
-                        ui.painter().rect_filled(cell.shrink(2.0), 8.0, overlay(0.1));
-                    }
+                if resp.hovered() {
+                    mark.point((si, i));
                 }
+                let marked = mark.cell() == Some((si, i));
+                fill.cell(ui, cell.shrink(2.0), marked);
                 let inner = cell.shrink(8.0);
-                // Discord's picker plays a sticker while it's hovered (unless
-                // sticker animation is off).
-                paint_sticker(ui, inner, s.id, s.format, hot && animate, lock.then(|| crate::style::rgba(255, 255, 255, 90)));
+                // Discord's picker plays the marked sticker (unless sticker
+                // animation is off).
+                paint_sticker(ui, inner, s.id, s.format, marked && animate, lock.then(|| crate::style::rgba(255, 255, 255, 90)));
                 if resp.on_hover_cursor(if lock { CursorIcon::NotAllowed } else { CursorIcon::PointingHand }).clicked() && !lock {
                     send = Some(s.id);
                 }
@@ -1690,8 +1814,9 @@ impl RustCord {
                 }
                 ui.ctx().data_mut(|d| d.insert_temp(mem.with("collapsed"), collapsed));
             }
-            if enter && !search.trim().is_empty() {
-                send = sections.iter().flat_map(|s| s.items.iter()).find(|s| !locked(s)).map(|s| s.id);
+            fill.paint(8.0, overlay(0.1));
+            if keys.pick.is_some() {
+                send = mark.cell().map(|(si, i)| &sections[si].items[i]).filter(|s| !locked(s)).map(|s| s.id);
             }
             // The empty server's row: a sticker, two lines and "Manage Stickers"
             // (Discord's: a 54 px tile, 4 px in, 4 px corners).
@@ -1716,13 +1841,8 @@ impl RustCord {
                 }
             }
         }
-        // Footer: the hovered sticker (else the last one, else the first).
-        if hovered.is_some() {
-            shown = hovered;
-        }
-        let all = || sections.iter().flat_map(|s| s.items.iter());
-        let item = shown.and_then(|id| all().find(|s| s.id == id)).or_else(|| all().next());
-        match item {
+        mark.keep(ui, mem.with("mark"));
+        match mark.cell().map(|(si, i)| &sections[si].items[i]) {
             Some(s) => {
                 let g = s.guild.and_then(|g| self.store.guilds.get(&g));
                 // (One of Discord's packs: its name and cover.)
@@ -1742,7 +1862,6 @@ impl RustCord {
 
         if let Some(p) = self.compose.expression.as_mut() {
             p.sticker_search = search;
-            p.sticker_hovered = shown;
         }
         if let Some(id) = send {
             self.send_sticker(channel, id);
@@ -1754,6 +1873,10 @@ impl RustCord {
     }
 
     pub(super) fn send_sticker(&mut self, channel: Id, id: Id) {
+        if !self.schedules(channel) && self.slowmode_holds(channel) {
+            self.close_expression();
+            return;
+        }
         match self.fake_nitro_sticker(channel, id) {
             // (FakeNitro sent it as a link or a GIF.)
             Some(true) => {}
@@ -1762,15 +1885,29 @@ impl RustCord {
                 return;
             }
             None => {
-                let mut body = json!({ "content": "", "sticker_ids": [id.to_string()], "nonce": Id::from_timestamp_ms(crate::app::now_ms()).0.to_string() });
-                // Replying: the sticker is the reply, like a GIF or text would be.
-                if let Some(r) = self.reply.take_if(|r| r.channel == channel) {
-                    body["message_reference"] = json!({ "message_id": r.msg.to_string(), "channel_id": channel.to_string() });
-                    if !r.mention {
-                        body["allowed_mentions"] = json!({ "parse": ["users", "roles", "everyone"], "replied_user": false });
-                    }
+                let later = self.schedules(channel);
+                let at = if later { self.take_schedule() } else { None };
+                if later && at.is_none() {
+                    self.close_expression();
+                    return;
                 }
-                self.api("sticker:send", Method::POST, format!("/channels/{channel}/messages"), Some(body));
+                // Replying: the sticker is the reply, like a GIF or text would be.
+                let reply = self.reply.take_if(|r| r.channel == channel);
+                let guild_id = self.store.channels.get(&channel).and_then(|c| c.guild_id);
+                let message_reference = reply.as_ref().map(|r| discord::model::MessageReference { guild_id, channel_id: channel, message_id: r.msg, ..Default::default() });
+                let allowed_mentions = reply.filter(|r| !r.mention).map(|_| discord::model::AllowedMentions::all_but_reply());
+                if let Some(at) = at {
+                    self.schedule(discord::model::OutgoingMessage { channel_id: channel, stickers: vec![id], message_reference, allowed_mentions, ..Default::default() }, at);
+                } else {
+                    let mut body = json!({ "content": "", "sticker_ids": [id.to_string()], "nonce": crate::app::new_nonce().to_string() });
+                    if let Some(replied) = message_reference {
+                        body["message_reference"] = json!(replied);
+                    }
+                    if let Some(allowed) = allowed_mentions {
+                        body["allowed_mentions"] = json!(allowed);
+                    }
+                    self.api("sticker:send", Method::POST, format!("/channels/{channel}/messages"), Some(body));
+                }
             }
         }
         // Discord only learns what you use from the client: remember it here.
@@ -1963,6 +2100,7 @@ impl RustCord {
     /// Emoji tab, and the reaction picker on its own) for an emoji going to
     /// `channel` (`reacting`: for a reaction, ranked by the reactions you
     /// give). Returns a pick, and whether Shift was held (pick several).
+    /// The arrow keys and Enter work as in `picker_keys`.
     /// Emoji that need Nitro there show a lock and can't be picked (Discord
     /// opens a Nitro ad instead; RustCord doesn't copy that).
     #[allow(clippy::too_many_arguments)]
@@ -1975,7 +2113,6 @@ impl RustCord {
         rules: EmojiRules,
         reacting: bool,
         search: &mut String,
-        shown: &mut Option<(String, String, Option<Id>)>,
         hint: &str,
         focus: bool,
         burst: Option<&mut bool>,
@@ -1991,16 +2128,22 @@ impl RustCord {
             }
             None => tone_button.left() - 12.0,
         };
+        let mem = egui::Id::new(("expr_emoji", salt));
+        let mut mark = Mark::load(ui, mem.with("mark"), focus);
+        let keys = mark.take_keys(ui, search_id(salt));
         let mut sui = ui.new_child(UiBuilder::new().max_rect(r.search.with_max_x(search_right)));
-        let (changed, enter) = search_field(&mut sui, t, search, hint, salt, focus);
+        let (changed, _) = search_field(&mut sui, t, search, hint, salt, focus);
+        if changed {
+            mark.restart();
+        }
         let sections = self.emoji_sections(search, rules, reacting);
-        let (mut picked, mut hovered, mut anim_now) = (None, None, None);
+        let (mut picked, mut anim_now) = (None, None);
         if sections.is_empty() {
+            mark.walk(&keys, &[], 1);
             centred_note(ui, t, r.body, crate::i18n::tr("No emoji match that search."));
         } else {
             let (rail_r, grid_r) = split_body(r.body);
             ui.painter().rect_filled(rail_r, 0.0, sunken(t));
-            let mem = egui::Id::new(("expr_emoji", salt));
             let mut collapsed: HashSet<u64> = ui.ctx().data(|d| d.get_temp(mem.with("collapsed"))).unwrap_or_default();
             let active: usize = ui.ctx().data(|d| d.get_temp(mem.with("active"))).unwrap_or(0);
             let mut rui = ui.new_child(UiBuilder::new().max_rect(rail_r));
@@ -2010,20 +2153,22 @@ impl RustCord {
             let jump = rail(&mut rui, t, mem.with("rail"), &sections, active).or(pending).or(changed.then_some(0));
             let cols = ((grid_r.width() / CELL).floor() as usize).max(6);
             let layout = grid_layout(&sections, grid_r.width(), cols, &collapsed);
+            let reveal = mark.walk(&keys, &items_shown(&sections, &collapsed), cols);
+            let mut fill = Fill::default();
             let mut gui = ui.new_child(UiBuilder::new().max_rect(grid_r));
-            let (active, toggled, _) = section_grid(&mut gui, t, mem.with("grid"), &sections, &layout, &collapsed, jump, |ui, cell, si, i| {
-                let section = &sections[si];
-                let e = &section.items[i];
+            let (active, toggled, _) = section_grid(&mut gui, t, mem.with("grid"), &sections, &layout, &collapsed, jump, reveal, |ui, cell, si, i| {
+                let e = &sections[si].items[i];
                 let lock = e.locked();
                 // (Locked ones too: they can still be favourited.)
                 let resp = ui.interact(cell, mem.with(("cell", si, i)), Sense::click());
                 super::expression_favorites::context_click(&resp, || e.favorite_target());
-                let mut uri = e.still();
                 if resp.hovered() {
-                    ui.painter().rect_filled(cell, 4.0, t.bg_hover);
-                    // (Search results mix servers: the emoji's own then.)
-                    let from = section.guild.or_else(|| self.emoji_guild(e).filter(|_| matches!(section.key, SEARCH_RESULTS | SEARCH_LOCKED)));
-                    hovered = Some((uri.clone(), e.label(), from));
+                    mark.point((si, i));
+                }
+                let marked = mark.cell() == Some((si, i));
+                fill.cell(ui, cell, marked);
+                let mut uri = e.still();
+                if marked {
                     if let Some(key) = e.moving() {
                         if let Some(f) = playing(ui, &key) {
                             uri = f;
@@ -2050,22 +2195,28 @@ impl RustCord {
                 }
                 ui.ctx().data_mut(|d| d.insert_temp(mem.with("collapsed"), collapsed));
             }
-            if enter && !search.trim().is_empty() {
-                picked = sections.iter().flat_map(|s| s.items.iter()).find(|e| !e.locked()).map(|e| (e.picked(), false));
+            fill.paint(4.0, t.bg_hover);
+            if let Some(keep) = keys.pick {
+                picked = mark.cell().map(|(si, i)| &sections[si].items[i]).filter(|e| !e.locked()).map(|e| (e.picked(), keep));
             }
         }
         track_animation(ui.ctx(), salt, anim_now);
-        if hovered.is_some() {
-            *shown = hovered;
-        }
-        match shown.as_ref() {
-            Some((url, name, guild)) => {
-                let g = guild.and_then(|g| self.store.guilds.get(&g));
-                let sub = g.map(|g| crate::i18n::trf("from {name}", &[("name", &g.guild.name)])).unwrap_or_default();
+        mark.keep(ui, mem.with("mark"));
+        match mark.cell() {
+            Some((si, i)) => {
+                let (section, e) = (&sections[si], &sections[si].items[i]);
+                // (Search results mix servers: the emoji's own then.)
+                let from = section.guild.or_else(|| self.emoji_guild(e).filter(|_| matches!(section.key, SEARCH_RESULTS | SEARCH_LOCKED)));
+                let g = from.and_then(|g| self.store.guilds.get(&g));
+                let sub = match g {
+                    Some(g) => crate::i18n::trf("from {name}", &[("name", &g.guild.name)]),
+                    None if mark.untouched() => crate::i18n::tr("Hold Shift to pick several.").to_string(),
+                    None => String::new(),
+                };
                 let badge = g.map(|g| guild_badge(&g.guild));
-                footer(ui, t, r.footer, Some(url), name, &sub, badge.as_ref());
+                footer(ui, t, r.footer, Some(&e.still()), &e.label(), &sub, badge.as_ref());
             }
-            None => footer(ui, t, r.footer, None, crate::i18n::tr("Shift-click to pick several."), "", None),
+            None => footer(ui, t, r.footer, None, "", "", None),
         }
         skin_tone_selector(ui, t, tone_button, salt);
         // Discord's button under the rail: straight to the standard emoji,
@@ -2088,16 +2239,14 @@ impl RustCord {
         let Some(p) = self.compose.expression.as_mut() else { return };
         let channel = p.channel;
         let mut search = std::mem::take(&mut p.emoji_search);
-        let mut shown = p.emoji_hovered.take();
         let rules = self.message_emoji_rules(Some(channel));
-        let picked = self.emoji_panel(ui, t, r, "expr", rules, false, &mut search, &mut shown, "Find the perfect emoji", focus, None);
+        let picked = self.emoji_panel(ui, t, r, "expr", rules, false, &mut search, "Find the perfect emoji", focus, None);
         if let Some(p) = self.compose.expression.as_mut() {
             p.emoji_search = search;
-            p.emoji_hovered = shown;
         }
         if let Some((value, keep)) = picked {
             // The composer path of `pick_emoji` (draft text, Frequently Used).
-            self.emoji_picker = Some(EmojiPicker { target: PickerTarget::Insert { channel }, pos: Pos2::ZERO, search: String::new(), opened_frame: 0, hovered: None, burst: false });
+            self.emoji_picker = Some(EmojiPicker { target: PickerTarget::Insert { channel }, pos: Pos2::ZERO, search: String::new(), opened_frame: 0, burst: false });
             self.pick_emoji(value, false);
             self.emoji_picker = None;
             if !keep {
@@ -2105,5 +2254,28 @@ impl RustCord {
                 self.compose.focus_composer = true;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drawer_fits_between_the_anchor_and_the_window_edge() {
+        let size = |w, h, wanted| picker_rect(Rect::from_min_size(Pos2::ZERO, vec2(w, h)), pos2(w, h), wanted).size();
+        assert_eq!(size(900.0, 600.0, 120.0), vec2(W, H));
+        assert_eq!(size(900.0, 600.0, 1400.0), vec2(884.0, H));
+        assert_eq!(size(340.0, 260.0, 720.0), vec2(324.0, 244.0));
+    }
+
+    #[test]
+    fn a_tenor_clip_has_a_moving_picture_too() {
+        let webp = "https://media.tenor.com/HRoyFo-2OaUAAAAx/dance.webp";
+        assert_eq!(tenor_webp("https://media.tenor.com/HRoyFo-2OaUAAAPo/dance.mp4").as_deref(), Some(webp));
+        assert_eq!(tenor_webp("https://media.tenor.com/HRoyFo-2OaUAAAPs/dance.webm").as_deref(), Some(webp));
+        assert_eq!(tenor_webp("https://images-ext-1.discordapp.net/external/sig/https/media.tenor.com/HRoyFo-2OaUAAAPo/dance.mp4?width=498").as_deref(), Some(webp));
+        assert_eq!(tenor_webp("https://media.tenor.com/HRoyFo-2OaUAAAAC/dance.gif"), None, "it moves as it is");
+        assert_eq!(tenor_webp("https://static.klipy.com/ii/8c/clip.mp4"), None);
     }
 }

@@ -50,7 +50,7 @@ const FEATURE_COST: [(&str, u32); 6] = [
     ("GUILD_TAGS_BADGE_PACK_CREEPY_CRAWLIES", 2),
 ];
 const FAQ_URL: &str = "https://support.discord.com/hc/en-us/articles/360028038352";
-const VIDEO_URL: &str = "https://cdn.discordapp.com/assets/content/f0b9a61f96ee69dc341c22c04fe6458660d9317caae3d381c05cf8348fca5b95.mp4";
+pub const VIDEO_URL: &str = "https://cdn.discordapp.com/assets/content/f0b9a61f96ee69dc341c22c04fe6458660d9317caae3d381c05cf8348fca5b95.mp4";
 const BADGE_PACKS_IMAGE: &str = "https://cdn.discordapp.com/assets/content/8dd1f75ba9ef2e0587c9963de0964edc7577f98385e85372e9dc600d353dd3b1.png";
 
 /// Discord's --guild-boosting-pink-refresh.
@@ -732,7 +732,7 @@ enum Badge {
 fn card_frame(ui: &Ui, t: &Theme, base: Rect, id: egui::Id, active: bool, warning: bool) -> (Rect, f32, egui::Response) {
     let hit = Rect::from_min_max(base.min - vec2(0.0, 4.0), base.max);
     let resp = ui.interact(hit, id, Sense::click());
-    let over = ui.rect_contains_pointer(hit);
+    let over = eframe::pointer_over(ui, hit);
     let h = ui.ctx().animate_bool_with_time(id.with("hover"), over, 0.2);
     let r = base.translate(vec2(0.0, -4.0 * h));
     if h > 0.0 {
@@ -950,7 +950,7 @@ impl RustCord {
             for u in chunk {
                 self.store.members_requested.insert((gid, *u));
             }
-            self.backend.send(crate::backend::Command::RequestMembers { guild: gid, users: chunk.to_vec() });
+            self.backend.send(crate::backend::Command::RequestMembers { guild: gid, users: chunk.to_vec(), presences: false });
         }
         self.guild_pages.boosts.data = Some(data);
     }
@@ -1361,7 +1361,7 @@ impl RustCord {
                 scroll = scroll.clamp(0.0, max_scroll);
                 let (row, _) = ui.allocate_exact_size(vec2(full, LEVEL_H + 8.0 + if overflow { 8.0 } else { 0.0 }), Sense::hover());
                 let strip = Rect::from_min_max(pos2(left, row.top() - 32.0), pos2(left + w, row.bottom() + 40.0));
-                let over_row = ui.rect_contains_pointer(Rect::from_min_max(pos2(left, row.top()), pos2(left + w, row.bottom())));
+                let over_row = eframe::pointer_over(ui, Rect::from_min_max(pos2(left, row.top()), pos2(left + w, row.bottom())));
                 if overflow && over_row {
                     let dx = ui.input(|i| i.smooth_scroll_delta.x);
                     if dx != 0.0 {
@@ -1548,10 +1548,7 @@ impl RustCord {
                 Act::Faq => self.ctx.open_url(egui::OpenUrl::new_tab(FAQ_URL)),
                 Act::Video => {
                     // Discord's explainer, in the app's own video pop-up.
-                    let mut v = crate::quest_video::QuestVideo::start(&self.ctx, Id(0), crate::i18n::tr("How Boosting Works").into(), VIDEO_URL.into(), 30.0, 0.0, (1920, 1080));
-                    v.report = false;
-                    v.plain = true;
-                    self.quest_video = Some(v);
+                    self.play_quest_video(crate::quest_video::QuestVideo::clip(crate::i18n::tr("How Boosting Works").into(), VIDEO_URL.into(), (1920, 1080)));
                 }
                 Act::LevelPerks(n) => self.guild_pages.boosts.modal = Some((gid, Modal::Level(n))),
                 Act::Perk(sku) => self.guild_pages.boosts.modal = Some((gid, Modal::Perk(sku))),

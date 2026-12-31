@@ -72,6 +72,11 @@ impl Watch {
         super::thread::dev_game().or(Some(FRONT_GAME.load(SeqCst)).filter(|pid| *pid != 0))
     }
 
+    /// Whether a game seen before is still running.
+    pub fn running(&self, game: isize) -> bool {
+        NSRunningApplication::runningApplicationWithProcessIdentifier(game as i32).is_some()
+    }
+
     /// Registered Games or the detected game changed: the app in front is looked at again.
     pub fn set_rules(&self, rules: Rules) {
         if let Ok(mut r) = RULES.lock() {
@@ -411,7 +416,7 @@ impl Layer for MacLayer {
         Some(&mut self.pixels)
     }
 
-    fn show(&mut self, screen: &Screen, rect: [i32; 4]) {
+    fn show(&mut self, screen: &Screen, rect: [i32; 4], _: Option<[i32; 4]>) {
         let (w, h) = self.size;
         let Some(image) = image(&self.pixels, w, h) else { return };
         // From the screen's pixels (top down) to AppKit's points (bottom up).

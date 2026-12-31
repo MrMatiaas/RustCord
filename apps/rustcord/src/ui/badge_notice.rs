@@ -15,6 +15,7 @@ impl RustCord {
         self.screen == Screen::Main
             && self.store.me.is_some()
             && !self.prefs.share_rustcord
+            && !self.do_not_track()
             && !self.prefs.badge_offered
             && (self.demo || crate::registry::url().is_some())
     }
@@ -32,7 +33,7 @@ impl RustCord {
             (t.accent, Color32::WHITE),
             Color32::from_white_alpha(30),
             crate::i18n::tr("Get the RustCord badge: show other RustCord users that you use RustCord, and see theirs."),
-            crate::i18n::tr("Turn On"),
+            Some(crate::i18n::tr("Turn On")),
         );
         if !answer.action && !answer.dismiss {
             return;

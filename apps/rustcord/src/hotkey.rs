@@ -1,7 +1,7 @@
 //! Keys read system-wide (also while RustCord isn't the focused window):
-//! Push-to-Talk's shortcut, the Toggle Mute / Toggle Deafen / Toggle
-//! Screen Share / Toggle Streamer Mode keybinds, and the game overlay's
-//! Toggle Overlay Lock while the overlay is over a game.
+//! Push-to-Talk's shortcut, the Push to Mute / Toggle Mute / Toggle Deafen /
+//! Toggle Screen Share / Toggle Streamer Mode keybinds, and the game
+//! overlay's Toggle Overlay Lock while the overlay is over a game.
 //! Windows and Linux; on macOS nothing is ever pressed.
 //!
 //! One small thread looks at the keys (GetAsyncKeyState on Windows, the input
@@ -11,7 +11,7 @@
 //! send; with only shortcuts to watch, every 20 ms. With nothing to watch,
 //! it is parked until something is set.
 
-use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -24,10 +24,12 @@ static PTT_MODE: Mutex<()> = Mutex::new(());
 /// The key thread, once started (`None` if it couldn't start).
 static WATCHER: OnceLock<Option<std::thread::Thread>> = OnceLock::new();
 
-/// Custom Keybinds' toggles (Discord's TOGGLE_MUTE, TOGGLE_DEAFEN,
-/// TOGGLE_GO_LIVE_STREAMING and TOGGLE_STREAMER_MODE).
+/// Custom Keybinds' shortcuts (Discord's PUSH_TO_MUTE, which works while it
+/// is held, and TOGGLE_MUTE, TOGGLE_DEAFEN, TOGGLE_GO_LIVE_STREAMING and
+/// TOGGLE_STREAMER_MODE).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Toggle {
+    PushToMute,
     Mute,
     Deafen,
     ScreenShare,
@@ -35,7 +37,7 @@ pub enum Toggle {
 }
 
 impl Toggle {
-    pub const ALL: [Toggle; 4] = [Toggle::Mute, Toggle::Deafen, Toggle::ScreenShare, Toggle::StreamerMode];
+    pub const ALL: [Toggle; 5] = [Toggle::PushToMute, Toggle::Mute, Toggle::Deafen, Toggle::ScreenShare, Toggle::StreamerMode];
 
     fn index(self) -> usize {
         self as usize
@@ -48,16 +50,21 @@ impl Toggle {
 
 /// The toggle keybinds, in [`Toggle::ALL`]'s order: the virtual key with the
 /// modifier bits (`overlay::MOD_*`) shifted above it; 0 = not set.
-static TOGGLE_KEYS: [AtomicU32; 4] = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
+static TOGGLE_KEYS: [AtomicU32; Toggle::ALL.len()] = [const { AtomicU32::new(0) }; Toggle::ALL.len()];
+/// Push to Mute's shortcut is held.
+static MUTING: AtomicBool = AtomicBool::new(false);
 /// The game overlay's lock shortcut, packed like the toggles; set only while
 /// the overlay is over a game (`overlay/win.rs`).
 static OVERLAY_LOCK_KEY: AtomicU32 = AtomicU32::new(0);
 /// The overlay's lock shortcut among a look's hits, past the [`Toggle::bit`]s.
 const OVERLAY_LOCK: u8 = 1 << Toggle::ALL.len();
+/// How many shortcuts are watched: the toggles and the overlay's lock.
+const WATCHED: usize = Toggle::ALL.len() + 1;
 /// Toggle keybinds pressed since RustCord's frame last looked ([`Toggle::bit`]s).
 static PRESSED: AtomicU8 = AtomicU8::new(0);
 /// Push to Talk went on (`true`) or off since RustCord's frame last looked,
 /// in order and when, for Discord's PTT Activate / PTT Deactivate sounds.
+/// (Push to Mute has the same two: off as it's pressed, on as it's let go.)
 static PTT_EDGES: Mutex<Vec<(bool, Instant)>> = Mutex::new(Vec::new());
 /// An edge older than this when the frame looks is dropped: a window that
 /// drew no frames for a while mustn't play sounds from back then.
@@ -81,11 +88,6 @@ impl Pressed {
 
     pub fn has(self, which: Toggle) -> bool {
         self.0 & which.bit() != 0
-    }
-
-    /// The ones `leave_out` doesn't name.
-    pub fn without(self, leave_out: impl Fn(Toggle) -> bool) -> Self {
-        Toggle::ALL.into_iter().filter(|t| self.has(*t) && leave_out(*t)).fold(self, |left, t| Self(left.0 & !t.bit()))
     }
 }
 
@@ -118,7 +120,7 @@ fn push_edge(on: bool) {
 /// order, as (virtual key, `overlay::MOD_*` modifier bits); `None` for one
 /// not set. Cheap when nothing changed (it's called with every settings change).
 #[cfg(any(windows, target_os = "linux"))]
-pub fn set_toggle_keys(keys: [Option<(u32, u32)>; 4]) {
+pub fn set_toggle_keys(keys: [Option<(u32, u32)>; Toggle::ALL.len()]) {
     let mut changed = false;
     for (slot, combo) in TOGGLE_KEYS.iter().zip(keys) {
         changed |= slot.swap(pack(combo), Ordering::AcqRel) != pack(combo);
@@ -129,7 +131,7 @@ pub fn set_toggle_keys(keys: [Option<(u32, u32)>; 4]) {
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
-pub fn set_toggle_keys(_: [Option<(u32, u32)>; 4]) {}
+pub fn set_toggle_keys(_: [Option<(u32, u32)>; Toggle::ALL.len()]) {}
 
 /// The game overlay's Toggle Overlay Lock, as (virtual key, `overlay::MOD_*`
 /// bits), while the overlay is over a game; `None` stops watching it. A
@@ -152,13 +154,15 @@ fn pack(combo: Option<(u32, u32)>) -> u32 {
 
 /// The shortcuts watched, as (hit bit, (key, modifiers)) while set: the
 /// toggle keybinds in [`Toggle::ALL`]'s order, then the overlay's lock.
-fn watched_keys() -> [(u8, Option<(u32, u32)>); 5] {
+fn watched_keys() -> [(u8, Option<(u32, u32)>); WATCHED] {
     let unpack = |slot: &AtomicU32| {
         let v = slot.load(Ordering::Acquire);
         (v != 0).then_some((v & 0xffff, v >> 16))
     };
-    let [mute, deafen, share, streamer] = Toggle::ALL.map(|which| (which.bit(), unpack(&TOGGLE_KEYS[which.index()])));
-    [mute, deafen, share, streamer, (OVERLAY_LOCK, unpack(&OVERLAY_LOCK_KEY))]
+    std::array::from_fn(|i| match Toggle::ALL.get(i) {
+        Some(which) => (which.bit(), unpack(&TOGGLE_KEYS[which.index()])),
+        None => (OVERLAY_LOCK, unpack(&OVERLAY_LOCK_KEY)),
+    })
 }
 
 /// Closes the input devices when no shortcut is watched: Settings opens them
@@ -184,8 +188,14 @@ fn held_modifiers() -> u32 {
     0
 }
 
-/// How long you keep sending after letting go (Discord's default release delay).
-const RELEASE_MS: u64 = 20;
+/// Push to Talk's release delay, in ms: Discord's range, and the default.
+/// (Discord's is 20, but RustCord always sent for about 200 ms more, so word
+/// endings came through.)
+pub const RELEASE_MIN_MS: u32 = 20;
+pub const RELEASE_MAX_MS: u32 = 2000;
+pub const RELEASE_DEFAULT_MS: u32 = 200;
+/// How long you keep sending after letting go.
+static RELEASE_MS: AtomicU32 = AtomicU32::new(RELEASE_DEFAULT_MS);
 /// How often the keys are looked at: with Push to Talk on, and with only a
 /// toggle keybind set (a key press lasts far longer).
 const PTT_POLL: Duration = Duration::from_millis(8);
@@ -194,11 +204,25 @@ const TOGGLE_POLL: Duration = Duration::from_millis(20);
 #[cfg(windows)]
 pub fn pressed(vk: u32) -> bool {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    #[cfg(any(debug_assertions, feature = "dev-hooks"))]
+    if vk != 0 && DEV_KEY.load(Ordering::Acquire).to_le_bytes().contains(&(vk as u8)) {
+        return true;
+    }
     vk != 0 && unsafe { GetAsyncKeyState(vk as i32) } as u16 & 0x8000 != 0
 }
 
+/// Dev aid (`globalkey` of `RUSTCORD_DEV_INPUT`): a key that counts as held in
+/// this window, without one pressed on the PC (a second one in the next byte);
+/// 0: none.
+#[cfg(any(debug_assertions, feature = "dev-hooks"))]
+pub static DEV_KEY: AtomicU32 = AtomicU32::new(0);
+
 #[cfg(target_os = "linux")]
 pub fn pressed(vk: u32) -> bool {
+    #[cfg(any(debug_assertions, feature = "dev-hooks"))]
+    if vk != 0 && DEV_KEY.load(Ordering::Acquire).to_le_bytes().contains(&(vk as u8)) {
+        return true;
+    }
     crate::evdev_keys::pressed(vk)
 }
 
@@ -235,9 +259,8 @@ pub fn any_pressed(before: &mut Before) -> Option<u32> {
     (4..=254u32).filter(|vk| !matches!(vk, 7 | 0x10..=0x12) && !before.has(*vk)).find(|vk| pressed(*vk))
 }
 
-/// Whether a key on its own types or edits text: a toggle shortcut on one
-/// stays quiet while you write in RustCord, and Settings says that it
-/// answers whenever the key is typed elsewhere.
+/// Whether a key on its own types or edits text: Settings says that a toggle
+/// shortcut on one answers whenever the key is typed.
 pub fn types_text(vk: u32) -> bool {
     matches!(vk, 0x08 | 0x09 | 0x0d | 0x20..=0x28 | 0x2e | 0x30..=0x5a | 0x60..=0x6f | 0xba..=0xc0 | 0xdb..=0xdf | 0xe2)
 }
@@ -257,17 +280,6 @@ fn is_mouse_button(vk: u32) -> bool {
 /// toggle shortcut may be on its own.
 fn is_modifier_key(vk: u32) -> bool {
     (0xa0..=0xa5).contains(&vk)
-}
-
-/// The one left or right Shift, Ctrl or Alt pressed since recording began (for
-/// recording it as a shortcut on its own): `Some(0)` while more than one is.
-#[cfg(any(windows, target_os = "linux"))]
-pub fn modifier_key_down(before: &Before) -> Option<u32> {
-    // AltGr is Right Alt with a Left Ctrl that Windows adds.
-    let right_alt = pressed(0xa5);
-    let mut down = (0xa0..=0xa5u32).filter(|vk| pressed(*vk) && !before.has(*vk) && !(right_alt && *vk == 0xa2));
-    let first = down.next()?;
-    Some(if down.next().is_some() { 0 } else { first })
 }
 
 /// The keys and buttons down right now besides `key` (a Shift, Ctrl or Alt
@@ -294,7 +306,19 @@ fn others_down(key: u32) -> [u64; 4] {
 pub const MOD_MIDDLE: u32 = 0x10;
 pub const MOD_MOUSE4: u32 = 0x20;
 pub const MOD_MOUSE5: u32 = 0x40;
-const MOUSE_MODS: u32 = MOD_MIDDLE | MOD_MOUSE4 | MOD_MOUSE5;
+
+/// Shift, Ctrl, Alt and Super among a shortcut's modifier bits.
+const KEYBOARD_MODS: u32 = crate::overlay::MOD_ALT | crate::overlay::MOD_CONTROL | crate::overlay::MOD_SHIFT | crate::overlay::MOD_SUPER;
+
+/// Where a shortcut of two keys (`*` with `-`, Right Shift with Right Ctrl) has
+/// its second one: its code, above the modifier bits. The higher code is
+/// always the key, so the order they are pressed in doesn't matter.
+const SECOND_KEY: u32 = 8;
+
+/// The key held with a shortcut's key (0: none), from its modifiers.
+pub fn second_key(mods: u32) -> u32 {
+    mods >> SECOND_KEY & 0xff
+}
 
 /// A mouse button's modifier bit (0 for anything else).
 fn button_bit(vk: u32) -> u32 {
@@ -306,73 +330,123 @@ fn button_bit(vk: u32) -> u32 {
     }
 }
 
-/// Whether pressing a shortcut takes pressing `vk`: its key, or one of the
-/// mouse buttons held with it.
+/// Whether pressing a shortcut takes pressing `vk`: its key, the second one,
+/// or one of the mouse buttons held with it.
 pub fn combo_uses((key, mods): (u32, u32), vk: u32) -> bool {
-    vk != 0 && (key == vk || mods & button_bit(vk) != 0)
+    vk != 0 && (key == vk || second_key(mods) == vk || mods & button_bit(vk) != 0)
 }
 
-/// Whether a toggle keybind (System → Custom Keybinds) is this key with
+/// Whether all keys and mouse buttons of a shortcut are down (its Shift, Ctrl
+/// and Alt bits aside).
+fn all_down((key, mods): (u32, u32), key_down: impl Fn(u32) -> bool) -> bool {
+    let with = second_key(mods);
+    key_down(key) && (with == 0 || key_down(with)) && MOUSE_BUTTONS.into_iter().all(|vk| mods & button_bit(vk) == 0 || key_down(vk))
+}
+
+/// Whether a toggle keybind (System → Custom Keybinds) answers this key with
 /// exactly these `overlay::MOD_*` modifiers. RustCord's own shortcut on it
 /// then stays quiet: both would answer the one press.
 pub fn is_toggle(vk: u32, mods: u32) -> bool {
-    vk != 0 && TOGGLE_KEYS.iter().any(|slot| slot.load(Ordering::Acquire) == (vk & 0xffff) | mods << 16)
+    TOGGLE_KEYS.iter().any(|slot| {
+        let packed = slot.load(Ordering::Acquire);
+        answers((packed & 0xffff, packed >> 16), vk, mods, pressed)
+    })
 }
 
-/// The mouse buttons of a shortcut, its key's and the ones held with it, as bits.
-#[cfg(any(windows, target_os = "linux", test))]
-fn buttons((key, mods): (u32, u32)) -> u32 {
-    button_bit(key) | mods & MOUSE_MODS
+/// Whether the press of `vk` with these modifiers completes a shortcut: its
+/// other key and its mouse buttons are down already.
+fn answers(combo: (u32, u32), vk: u32, mods: u32, key_down: impl Fn(u32) -> bool) -> bool {
+    combo_uses(combo, vk) && combo.1 & KEYBOARD_MODS == mods & KEYBOARD_MODS && all_down(combo, |k| k == vk || key_down(k))
 }
 
-/// The mouse buttons down, as a shortcut with `keyboard` modifiers: the
-/// highest one is the key, the others modifiers.
-#[cfg(any(windows, target_os = "linux", test))]
-fn mouse_combo(down: impl Fn(u32) -> bool, keyboard: u32) -> Option<(u32, u32)> {
-    MOUSE_BUTTONS.into_iter().filter(|vk| down(*vk)).fold(None, |combo, vk| Some((vk, combo.map_or(keyboard, |(key, mods)| mods | button_bit(key)))))
+/// A shortcut of nothing but mouse buttons: it counts with any Shift, Ctrl or
+/// Alt held.
+fn only_buttons((key, mods): (u32, u32)) -> bool {
+    is_mouse_button(key) && mods & KEYBOARD_MODS == 0
 }
 
-/// Recording a toggle shortcut, one look at what is pressed (`now`, from
-/// [`toggle_combo_pressed`]): the shortcut once it is complete. Mouse
-/// buttons are kept until they are all let go, so a second one can join the
-/// first; `best` holds the most of them pressed together so far.
-#[cfg(any(windows, target_os = "linux", test))]
-pub fn record_step(best: &mut Option<(u32, u32)>, now: Option<(u32, u32)>) -> Option<(u32, u32)> {
-    match now {
-        Some(c) if is_mouse_button(c.0) => {
-            if best.is_none_or(|b| buttons(c).count_ones() >= buttons(b).count_ones()) {
-                *best = Some(c);
+/// What is held down for a shortcut right now, as (key, modifiers): one or two
+/// keys and the middle and side mouse buttons, with the `keyboard` modifiers,
+/// or one or two of Shift, Ctrl and Alt themselves. Key 0: more of them than
+/// a shortcut has. (Escape is no shortcut: it stops the recording.)
+fn combo_down(down: impl Fn(u32) -> bool, keyboard: u32) -> Option<(u32, u32)> {
+    let keys: Vec<u32> = (0x08..=0xfe).filter(|vk| !matches!(vk, 0x10..=0x12 | 0x1b | 0x5b | 0x5c | 0xa0..=0xa5) && down(*vk)).collect();
+    let buttons: Vec<u32> = MOUSE_BUTTONS.into_iter().filter(|vk| down(*vk)).collect();
+    let bits = |of: &[u32]| of.iter().fold(keyboard, |mods, vk| mods | button_bit(*vk));
+    Some(match (&keys[..], &buttons[..]) {
+        ([key], with) => (*key, bits(with)),
+        ([second, key], with) => (*key, bits(with) | second << SECOND_KEY),
+        ([], [with @ .., key]) => (*key, bits(with)),
+        ([], []) => {
+            // AltGr is Right Alt with a Left Ctrl that Windows adds.
+            let alone: Vec<u32> = (0xa0..=0xa5).filter(|vk| down(*vk) && !(*vk == 0xa2 && down(0xa5))).collect();
+            match alone[..] {
+                [] => return None,
+                [key] => (key, 0),
+                [second, key] => (key, second << SECOND_KEY),
+                _ => (0, 0),
             }
-            None
         }
-        _ => best.take().or(now),
+        _ => (0, 0),
+    })
+}
+
+/// A shortcut being recorded in Settings: one or two keys with or without
+/// Shift, Ctrl and Alt, one or two of these on their own, or middle and side
+/// mouse buttons. It is complete once all of it is let go, so a second key
+/// can join the first.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Recording {
+    before: Before,
+    /// The most that was pressed together so far.
+    best: Option<(u32, u32)>,
+}
+
+impl Recording {
+    /// One look at the keys and the mouse buttons: the shortcut, once complete.
+    pub fn look(&mut self) -> Option<(u32, u32)> {
+        self.before.look(others_down(0));
+        let before = self.before;
+        self.step(combo_down(|vk| pressed(vk) && !before.has(vk), held_modifiers()))
+    }
+
+    /// What has been pressed for it so far.
+    pub fn so_far(&self) -> Option<(u32, u32)> {
+        self.best
+    }
+
+    fn step(&mut self, now: Option<(u32, u32)>) -> Option<(u32, u32)> {
+        let size = |(_, mods): (u32, u32)| (mods & 0xff).count_ones() + u32::from(second_key(mods) != 0);
+        let Some(now) = now else { return self.best.take() };
+        if now.0 != 0 && self.best.is_none_or(|best| size(now) >= size(best)) {
+            self.best = Some(now);
+        }
+        None
     }
 }
 
-/// A Toggle Mute / Toggle Deafen shortcut being pressed right now (for
-/// recording it, through [`record_step`]), as (key, modifiers): any key with
-/// or without Shift, Ctrl and Alt, as in Discord, or middle and side mouse
-/// buttons. (Shift, Ctrl or Alt on its own is recorded when it's let go: see
-/// [`modifier_key_down`].)
-#[cfg(any(windows, target_os = "linux"))]
-pub fn toggle_combo_pressed(before: &mut Before) -> Option<(u32, u32)> {
-    before.look(others_down(0));
-    let fresh = |vk| pressed(vk) && !before.has(vk);
-    mouse_combo(fresh, held_modifiers()).or_else(|| Some((crate::overlay::key_down(fresh)?, held_modifiers())))
+/// Whether a press of one shortcut would also set off the other: its keys and
+/// mouse buttons are all part of the other's, with the same Shift, Ctrl and
+/// Alt, or with none for mouse buttons (which count with any held). Push to
+/// Mute works with whatever else is held, so for it the other's only have to
+/// include its own ([`combo_held`]).
+#[cfg(any(windows, target_os = "linux", test))]
+pub fn combos_overlap(a: (Toggle, (u32, u32)), b: (Toggle, (u32, u32))) -> bool {
+    let keyboard = |c: (u32, u32)| c.1 & KEYBOARD_MODS;
+    let fires = |(which, x): (Toggle, (u32, u32)), y: (u32, u32)| {
+        let more_held = which == Toggle::PushToMute || only_buttons(x);
+        all_down(x, |vk| combo_uses(y, vk)) && (keyboard(x) == keyboard(y) || (more_held && keyboard(x) & keyboard(y) == keyboard(x)))
+    };
+    fires(a, b.1) || fires(b, a.1)
 }
 
-/// Whether a press of one toggle shortcut would also set off the other: the
-/// same key with the same modifiers, or mouse buttons that are all part of
-/// the other's, either with the same Shift, Ctrl and Alt or with none (which
-/// counts with any held).
-#[cfg(any(windows, target_os = "linux", test))]
-pub fn combos_overlap(a: (u32, u32), b: (u32, u32)) -> bool {
-    let keyboard = |c: (u32, u32)| c.1 & !MOUSE_MODS;
-    let fires = |x: (u32, u32), y: (u32, u32)| match buttons(x) {
-        0 => x == y,
-        bits => bits & buttons(y) == bits && (keyboard(x) == 0 || keyboard(x) == keyboard(y)),
-    };
-    fires(a, b) || fires(b, a)
+/// Whether the overlay takes its lock shortcut from the game while one is in
+/// front (Windows): one key with Shift, Ctrl or Alt, or one that types
+/// nothing. Of the others the game needs the keys too, so they are only
+/// watched.
+pub fn taken_from_game((key, mods): (u32, u32)) -> bool {
+    let one_key = mods & !KEYBOARD_MODS == 0 && !is_modifier_key(key) && !is_mouse_button(key);
+    !cfg!(windows) || (one_key && (mods != 0 || !types_text(key)))
 }
 
 /// What the key thread keeps about the watched shortcuts between looks.
@@ -385,7 +459,21 @@ struct Held {
     alone: u8,
     /// ...and, by watched shortcut, the other keys that were down already
     /// (keys held in a game, such as W, don't count as pressed with it).
-    before: [[u64; 4]; 5],
+    before: [[u64; 4]; WATCHED],
+}
+
+/// Push to Mute's shortcut is held right now. Only this computer knows: the
+/// call still lists you as unmuted, as with Discord's.
+pub fn push_to_mute_held() -> bool {
+    MUTING.load(Ordering::Acquire)
+}
+
+/// Whether a shortcut that works while it is held is: its keys, the mouse
+/// buttons and the Shift, Ctrl and Alt in it are all down. (Others held with
+/// them don't matter, as with Push to Talk: Shift, to run in a game.)
+fn combo_held(combo: (u32, u32), key_down: impl Fn(u32) -> bool, modifiers: impl Fn() -> u32) -> bool {
+    let keyboard = combo.1 & KEYBOARD_MODS;
+    all_down(combo, key_down) && modifiers() & keyboard == keyboard
 }
 
 /// Whether `vk` is the Push-to-Talk key right now.
@@ -393,12 +481,21 @@ pub fn is_push_to_talk(vk: u32) -> bool {
     vk != 0 && PTT_KEY.load(Ordering::Acquire) == vk
 }
 
-/// Whether `vk` is the Push-to-Talk key or part of a toggle keybind (its key
-/// with any modifiers, or a mouse button held with it), so RustCord leaves
+/// Whether `vk` is the Push-to-Talk key or part of a toggle keybind (a key of
+/// it with any modifiers, or a mouse button held with it), so RustCord leaves
 /// its own use of it alone.
 pub fn is_bound(vk: u32) -> bool {
     let part_of = |v: u32| v != 0 && combo_uses((v & 0xffff, v >> 16), vk);
     is_push_to_talk(vk) || TOGGLE_KEYS.iter().any(|slot| part_of(slot.load(Ordering::Acquire)))
+}
+
+/// Whether the middle mouse button is one you hold to talk, or part of Push
+/// to Mute's shortcut: it then neither scrolls nor opens links.
+pub fn holds_middle_button() -> bool {
+    let ptt = PTT_KEY.load(Ordering::Acquire);
+    let mute = TOGGLE_KEYS[Toggle::PushToMute.index()].load(Ordering::Acquire);
+    // (With Push to Talk on, Push to Mute does nothing.)
+    if ptt != 0 { ptt == MIDDLE_BUTTON } else { combo_uses((mute & 0xffff, mute >> 16), MIDDLE_BUTTON) }
 }
 
 /// The side mouse buttons' codes: Mouse 4 (back) and Mouse 5 (forward).
@@ -483,6 +580,11 @@ pub fn set_push_to_talk(key: Option<u32>) {
     }
 }
 
+/// Push to Talk's release delay (Voice & Video → Input Mode), in ms.
+pub fn set_release_delay(ms: u32) {
+    RELEASE_MS.store(ms.clamp(RELEASE_MIN_MS, RELEASE_MAX_MS), Ordering::Release);
+}
+
 /// Starts the key thread the first time; wakes it if it is parked.
 fn wake_watcher() {
     let watcher = WATCHER.get_or_init(|| match std::thread::Builder::new().name("rustcord-keys".into()).spawn(watch) {
@@ -506,7 +608,7 @@ fn watch() {
     // The shortcuts' keys between looks, and the shortcuts they were looked
     // at with.
     let mut held = Held::default();
-    let mut seen = [None; 5];
+    let mut seen = [None; WATCHED];
     loop {
         let ptt = PTT_KEY.load(Ordering::Acquire);
         let keys = watched_keys();
@@ -524,6 +626,14 @@ fn watch() {
             sending = false;
             push_edge(false);
         }
+        // Push to Mute: the microphone is off while its shortcut is held.
+        // (Not with Push to Talk on, as in Discord: letting go of that key is
+        // enough.)
+        let mute = ptt == 0 && keys[Toggle::PushToMute.index()].1.is_some_and(|combo| combo_held(combo, pressed, held_modifiers));
+        if mute != MUTING.swap(mute, Ordering::AcqRel) {
+            voice::set_held_mute(mute);
+            push_edge(!mute);
+        }
         if ptt == 0 && keys.iter().all(|(_, combo)| combo.is_none()) {
             (released_at, held) = (None, Held::default());
             // (Unparked by set_push_to_talk / set_toggle_keys /
@@ -539,7 +649,7 @@ fn watch() {
                 true
             } else {
                 let since = *released_at.get_or_insert_with(Instant::now);
-                sending && since.elapsed() < Duration::from_millis(RELEASE_MS)
+                sending && since.elapsed() < Duration::from_millis(RELEASE_MS.load(Ordering::Acquire).into())
             };
             if want != sending {
                 // (Checked again under the lock: the mode may have changed
@@ -553,7 +663,7 @@ fn watch() {
             }
         }
         let hit = toggle_hits(&keys, &mut held, pressed, held_modifiers, others_down);
-        let toggles = hit & !OVERLAY_LOCK;
+        let toggles = hit & !(OVERLAY_LOCK | Toggle::PushToMute.bit());
         if toggles != 0 {
             PRESSED.fetch_or(toggles, Ordering::AcqRel);
             if let Some(ctx) = CTX.get() {
@@ -568,20 +678,22 @@ fn watch() {
     }
 }
 
-/// One look at the watched shortcuts: the ones (their bits) whose key (and
-/// mouse buttons) went down since the last look while exactly their modifiers are held (a
+/// One look at the watched shortcuts: the ones (their bits) whose keys and
+/// mouse buttons are all down since the last look while exactly their modifiers are held (a
 /// mouse button set on its own counts with any: Shift held to run in a
-/// game mustn't stop it). Shift, Ctrl or Alt set on its own counts when
-/// it's let go, if no other key or button went down meanwhile: so Alt+Tab,
+/// game mustn't stop it). Shift, Ctrl or Alt set on its own, or two of them,
+/// counts when it's let go, if no other key or button went down meanwhile: so Alt+Tab,
 /// Ctrl+C or a capital letter doesn't toggle. `held` keeps the keys' state
 /// between looks; `others` gives the other keys down ([`others_down`]).
 fn toggle_hits(keys: &[(u8, Option<(u32, u32)>)], held: &mut Held, key_down: impl Fn(u32) -> bool, modifiers: impl Fn() -> u32, others: impl Fn(u32) -> [u64; 4]) -> u8 {
     let mut hit = 0;
     for (i, &(bit, combo)) in keys.iter().enumerate() {
         match combo {
-            Some((key, 0)) if is_modifier_key(key) => {
-                if key_down(key) {
-                    let now = others(key);
+            Some((key, mods)) if is_modifier_key(key) => {
+                let with = second_key(mods);
+                if all_down((key, mods), &key_down) {
+                    let mut now = others(key);
+                    now[with as usize / 64] &= !(1 << (with % 64));
                     if held.down & bit == 0 {
                         held.alone |= bit;
                         held.before[i] = now;
@@ -602,11 +714,8 @@ fn toggle_hits(keys: &[(u8, Option<(u32, u32)>)], held: &mut Held, key_down: imp
                     held.alone &= !bit;
                 }
             }
-            // (Mouse buttons held with it: all of them down too.)
-            Some((key, mods)) if key_down(key) && MOUSE_BUTTONS.into_iter().all(|vk| mods & button_bit(vk) == 0 || key_down(vk)) => {
-                let mods = mods & !MOUSE_MODS;
-                let held_mods = |m: u32| m == mods || (mods == 0 && is_mouse_button(key));
-                if held.down & bit == 0 && held_mods(modifiers()) {
+            Some(combo) if all_down(combo, &key_down) => {
+                if held.down & bit == 0 && (only_buttons(combo) || modifiers() == combo.1 & KEYBOARD_MODS) {
                     hit |= bit;
                 }
                 held.down |= bit;
@@ -644,6 +753,44 @@ mod tests {
         assert_eq!(look(&mut down, true, 4), 0);
         assert_eq!(look(&mut down, false, 0), 0);
         assert_eq!(look(&mut down, true, 4), Toggle::Mute.bit());
+    }
+
+    #[test]
+    fn push_to_mute_holds_while_all_of_its_shortcut_is_down() {
+        const V: u32 = 0x56;
+        let held = |combo, down: &[u32], mods: u32| combo_held(combo, |vk| down.contains(&vk), || mods);
+        // V alone, also with Shift held to run in a game.
+        assert!(held((V, 0), &[V], 0) && held((V, 0), &[V], 4));
+        assert!(!held((V, 0), &[], 0) && !held((V, 0), &[0x57], 0));
+        // Ctrl + V: not without Ctrl, and no longer once either is let go.
+        assert!(held((V, 2), &[V], 2) && held((V, 2), &[V], 2 | 4));
+        assert!(!held((V, 2), &[V], 0) && !held((V, 2), &[], 2) && !held((V, 2), &[V], 4));
+        // Mouse 4 + Mouse 5, and Left Alt on its own.
+        assert!(held((6, MOD_MOUSE4), &[5, 6], 0) && !held((6, MOD_MOUSE4), &[6], 0));
+        assert!(held((0xa4, 0), &[0xa4], 1) && !held((0xa4, 0), &[], 0));
+        // The five toggles and the overlay's lock are all different.
+        let bits: Vec<u8> = watched_keys().iter().map(|(bit, _)| *bit).collect();
+        assert_eq!(bits, [1, 2, 4, 8, 16, 32]);
+        assert_eq!(bits[Toggle::PushToMute.index()], Toggle::PushToMute.bit());
+        assert_eq!(bits[WATCHED - 1], OVERLAY_LOCK);
+    }
+
+    /// RustCord's own Ctrl+Shift+M, with a shortcut for everywhere on these keys.
+    #[test]
+    fn a_shortcut_for_everywhere_quiets_the_own_one_only_when_it_answers() {
+        use crate::overlay::{MOD_CONTROL, MOD_SHIFT};
+        const M: u32 = 0x4d;
+        const K: u32 = 0x4b;
+        let own = MOD_CONTROL | MOD_SHIFT;
+        let down = |held: &'static [u32]| move |vk: u32| held.contains(&vk);
+        assert!(answers((M, own), M, own, down(&[])));
+        assert!(!answers((M, MOD_CONTROL), M, own, down(&[])));
+        assert!(!answers((0, 0), M, own, down(&[])));
+        // With a mouse button, or a second key, held as well.
+        assert!(!answers((M, own | MOD_MOUSE5), M, own, down(&[])));
+        assert!(answers((M, own | MOD_MOUSE5), M, own, down(&[6])));
+        assert!(!answers((M, own | K << SECOND_KEY), M, own, down(&[])));
+        assert!(answers((M, own | K << SECOND_KEY), M, own, down(&[K])));
     }
 
     #[test]
@@ -701,39 +848,130 @@ mod tests {
         assert!(types_text(0x4d) && types_text(0x20) && !types_text(0x70) && !types_text(0x13) && !types_text(5));
     }
 
+    /// What is recorded when these are held, one look after the other, and
+    /// then all let go.
+    fn recorded(looks: &[&[u32]]) -> Option<(u32, u32)> {
+        let mut recording = Recording::default();
+        for held in looks {
+            let any = |vks: [u32; 2]| vks.iter().any(|vk| held.contains(vk));
+            let mods = [([0xa4, 0xa5], 1), ([0xa2, 0xa3], 2), ([0xa0, 0xa1], 4)].into_iter().filter(|(vks, _)| any(*vks)).fold(0, |m, (_, bit)| m | bit);
+            assert_eq!(recording.step(combo_down(|vk| held.contains(&vk), mods)), None, "still held");
+        }
+        let done = recording.step(None);
+        assert_eq!(recording.step(None), None, "recorded once");
+        done
+    }
+
     #[test]
-    fn recording_keeps_every_mouse_button_pressed_until_they_are_let_go() {
-        let mut best = None;
+    fn recording_keeps_everything_pressed_until_it_is_let_go() {
+        const M: u32 = 0x4d;
         // Mouse 5, then Mouse 4 too, then Mouse 5 let go first.
-        assert_eq!(record_step(&mut best, Some((6, 0))), None);
-        assert_eq!(record_step(&mut best, Some((6, MOD_MOUSE4))), None);
-        assert_eq!(record_step(&mut best, Some((5, 0))), None);
-        assert_eq!(record_step(&mut best, None), Some((6, MOD_MOUSE4)));
-        assert_eq!(best, None);
-        // One button: recorded once it is let go.
-        assert_eq!(record_step(&mut best, Some((5, 2))), None);
-        assert_eq!(record_step(&mut best, None), Some((5, 2)));
-        // A key combination: at once.
-        assert_eq!(record_step(&mut best, Some((0x4d, 4))), Some((0x4d, 4)));
-        // The pressed buttons, the highest one as the key.
-        let held = |set: &'static [u32]| mouse_combo(|vk| set.contains(&vk), 0);
-        assert_eq!(held(&[5, 6]), Some((6, MOD_MOUSE4)));
-        assert_eq!(held(&[MIDDLE_BUTTON, 5]), Some((5, MOD_MIDDLE)));
-        assert_eq!(held(&[]), None);
+        assert_eq!(recorded(&[&[6], &[5, 6], &[5]]), Some((6, MOD_MOUSE4)));
+        assert_eq!(recorded(&[&[MIDDLE_BUTTON, 5]]), Some((5, MOD_MIDDLE)));
+        assert_eq!(recorded(&[&[0xa2], &[0xa2, 5]]), Some((5, 2)));
+        // A key, alone and with Shift, whichever is let go first.
+        assert_eq!(recorded(&[&[M]]), Some((M, 0)));
+        assert_eq!(recorded(&[&[0xa1], &[0xa1, M], &[M]]), Some((M, 4)));
+        // `*` and `-`, with Ctrl too, and with a mouse button.
+        assert_eq!(recorded(&[&[0x6d], &[0x6a, 0x6d], &[0x6a]]), Some((0x6d, 0x6a << SECOND_KEY)));
+        assert_eq!(recorded(&[&[0xa2], &[0xa2, 0x6a], &[0xa2, 0x6a, 0x6d]]), Some((0x6d, 2 | 0x6a << SECOND_KEY)));
+        assert_eq!(recorded(&[&[5], &[5, M]]), Some((M, MOD_MOUSE4)));
+        // Right Shift and Right Ctrl, together and one alone; AltGr is one.
+        assert_eq!(recorded(&[&[0xa1], &[0xa1, 0xa3], &[0xa3]]), Some((0xa3, 0xa1 << SECOND_KEY)));
+        assert_eq!(recorded(&[&[0xa4]]), Some((0xa4, 0)));
+        assert_eq!(recorded(&[&[0xa2, 0xa5]]), Some((0xa5, 0)));
+        // More than a shortcut has: what was held before that.
+        assert_eq!(recorded(&[&[M], &[M, 0x4e], &[M, 0x4e, 0x4f]]), Some((0x4e, M << SECOND_KEY)));
+        assert_eq!(recorded(&[&[0xa0, 0xa2, 0xa4]]), None);
+        // Escape and the Windows keys are none.
+        assert_eq!(recorded(&[&[0x1b], &[0x5b]]), None);
+    }
+
+    #[test]
+    fn two_keys_together_toggle_once_and_neither_does_alone() {
+        const STAR: u32 = 0x6a;
+        const MINUS: u32 = 0x6d;
+        // `*` + `-` on the number pad (as somebody had it in Discord).
+        let both = (MINUS, STAR << SECOND_KEY);
+        let keys = [(Toggle::Mute.bit(), Some(both))];
+        let mut down = Held::default();
+        let look = |down: &mut Held, held: &[u32], mods: u32| toggle_hits(&keys, down, |vk| held.contains(&vk), || mods, none);
+        for first in [STAR, MINUS] {
+            assert_eq!(look(&mut down, &[first], 0), 0);
+            assert_eq!(look(&mut down, &[STAR, MINUS], 0), Toggle::Mute.bit());
+            assert_eq!(look(&mut down, &[STAR, MINUS], 0), 0, "held: no repeat");
+            // One let go and pressed again: once more, as in Discord.
+            assert_eq!(look(&mut down, &[first], 0), 0);
+            assert_eq!(look(&mut down, &[STAR, MINUS], 0), Toggle::Mute.bit());
+            assert_eq!(look(&mut down, &[], 0), 0);
+        }
+        // With Shift held it is another shortcut.
+        assert_eq!(look(&mut down, &[STAR, MINUS], 4), 0);
+        assert!(combo_uses(both, STAR) && combo_uses(both, MINUS) && !combo_uses(both, 0x6b));
+        assert!(combo_held(both, |vk| vk == STAR || vk == MINUS, || 4) && !combo_held(both, |vk| vk == MINUS, || 0));
+        assert_eq!(crate::overlay::shortcut_keys(both.0, both.1 | 2).len(), 3);
+        // Saved and read back whole.
+        #[cfg(windows)]
+        assert_eq!((pack(Some(both)) & 0xffff, pack(Some(both)) >> 16), both);
+        // `-` alone would go off on the way to both; `+` wouldn't.
+        let overlap = |a, b| combos_overlap((Toggle::Mute, a), (Toggle::Deafen, b));
+        assert!(overlap(both, (MINUS, 0)) && overlap((STAR, 0), both) && overlap(both, both));
+        assert!(!overlap(both, (0x6b, 0)) && !overlap(both, (MINUS, 2)) && !overlap(both, (0x6b, STAR << SECOND_KEY)));
+    }
+
+    #[test]
+    fn right_shift_and_right_ctrl_together_answer_when_let_go() {
+        const SHIFT: u32 = 0xa1;
+        const CTRL: u32 = 0xa3;
+        let keys = [(OVERLAY_LOCK, Some((CTRL, SHIFT << SECOND_KEY)))];
+        let bits = |held: &[u32], but: u32| {
+            held.iter().filter(|vk| **vk != but).fold([0u64; 4], |mut b, vk| {
+                b[*vk as usize / 64] |= 1 << (vk % 64);
+                b
+            })
+        };
+        let mut held = Held::default();
+        let mut look = |down: &[u32]| toggle_hits(&keys, &mut held, |vk| down.contains(&vk), || 6, |key| bits(down, key));
+        for first in [SHIFT, CTRL] {
+            assert_eq!(look(&[first]), 0);
+            assert_eq!(look(&[SHIFT, CTRL]), 0);
+            assert_eq!(look(&[first]), OVERLAY_LOCK);
+            assert_eq!(look(&[]), 0);
+        }
+        // Ctrl + Shift + T is a shortcut of the program in front.
+        assert_eq!(look(&[SHIFT, CTRL]), 0);
+        assert_eq!(look(&[SHIFT, CTRL, 0x54]), 0);
+        assert_eq!(look(&[SHIFT, CTRL]), 0);
+        assert_eq!(look(&[]), 0);
+        // Either one alone.
+        assert_eq!(look(&[CTRL]), 0);
+        assert_eq!(look(&[]), 0);
+        assert_eq!(crate::overlay::shortcut_keys(CTRL, SHIFT << SECOND_KEY), ["RIGHT SHIFT", "RIGHT CTRL"]);
+        // The overlay takes simple shortcuts from the game, not keys it needs.
+        if cfg!(windows) {
+            assert!(taken_from_game((0xc0, 4)) && taken_from_game((0x70, 0)) && taken_from_game((0x2d, 0)));
+            assert!(!taken_from_game((CTRL, SHIFT << SECOND_KEY)) && !taken_from_game((0x4d, 0)) && !taken_from_game((5, 0)) && !taken_from_game((0x4d, 2 | MOD_MOUSE4)));
+        }
     }
 
     #[test]
     fn shortcuts_with_mouse_buttons_overlap_when_one_press_sets_off_both() {
         let both = (6, MOD_MOUSE4);
-        assert!(combos_overlap((6, 0), both), "Mouse 5 alone fires on the way to both");
-        assert!(combos_overlap(both, (5, 0)));
-        assert!(combos_overlap(both, (6, MOD_MOUSE4 | 2)), "both, and Ctrl + both");
-        assert!(!combos_overlap((5, 2), (6, MOD_MOUSE4 | 4)), "Ctrl + Mouse 4, Shift + both");
-        assert!(!combos_overlap((6, 0), (5, MOD_MIDDLE)));
-        assert!(!combos_overlap(both, (0x4d, 4)));
+        let overlap = |a, b| combos_overlap((Toggle::Mute, a), (Toggle::Deafen, b));
+        assert!(overlap((6, 0), both), "Mouse 5 alone fires on the way to both");
+        assert!(overlap(both, (5, 0)));
+        assert!(overlap(both, (6, MOD_MOUSE4 | 2)), "both, and Ctrl + both");
+        assert!(!overlap((5, 2), (6, MOD_MOUSE4 | 4)), "Ctrl + Mouse 4, Shift + both");
+        assert!(!overlap((6, 0), (5, MOD_MIDDLE)));
+        assert!(!overlap(both, (0x4d, 4)));
         // Unchanged: keys, and one mouse button.
-        assert!(combos_overlap((0x4d, 4), (0x4d, 4)) && !combos_overlap((0x4d, 4), (0x4d, 2)));
-        assert!(combos_overlap((5, 0), (5, 2)) && !combos_overlap((5, 4), (5, 2)));
+        assert!(overlap((0x4d, 4), (0x4d, 4)) && !overlap((0x4d, 4), (0x4d, 2)));
+        assert!(overlap((5, 0), (5, 2)) && !overlap((5, 4), (5, 2)));
+        // M and Ctrl + M toggle two things, but M held to mute is held in both.
+        let with_mute = |mute, other| combos_overlap((Toggle::PushToMute, mute), (Toggle::Mute, other)) && combos_overlap((Toggle::Mute, other), (Toggle::PushToMute, mute));
+        assert!(!overlap((0x4d, 0), (0x4d, 2)) && with_mute((0x4d, 0), (0x4d, 2)));
+        assert!(with_mute((5, 4), (5, 4 | 2)) && with_mute((5, 4), (6, MOD_MOUSE4 | 4 | 2)));
+        assert!(!with_mute((0x4d, 2), (0x4d, 4)) && !with_mute((0x4d, 2), (0x4d, 0)) && !with_mute((0x4d, 0), (0x4e, 2)));
         assert_eq!(crate::overlay::shortcut_keys(6, MOD_MOUSE4 | 2), ["CTRL", "MOUSE 4", "MOUSE 5"]);
     }
 
@@ -821,32 +1059,20 @@ mod windows_keys {
         key(true);
         assert_eq!(any_pressed(&mut before), Some(M), "the Push to Talk recorder");
         key(false);
-        println!("ok: the Push to Talk recorder");
 
-        let (mut before, mut best) = (Before::default(), None);
-        assert_eq!(record_step(&mut best, toggle_combo_pressed(&mut before)), None);
+        let mut recording = Recording::default();
+        assert_eq!(recording.look(), None);
         key(true);
-        assert_eq!(record_step(&mut best, toggle_combo_pressed(&mut before)), Some((M, 0)), "the toggle recorder");
+        assert_eq!(recording.look(), None);
         key(false);
-        println!("ok: the toggle recorder");
+        assert_eq!(recording.look(), Some((M, 0)), "the keybind recorder");
 
-        set_push_to_talk(Some(M));
-        std::thread::sleep(Duration::from_millis(100));
-        take_push_to_talk_changes();
+        let keys = [(Toggle::Mute.bit(), Some((M, 0)))];
+        let keys: [(u8, Option<(u32, u32)>); WATCHED] = std::array::from_fn(|i| keys.get(i).copied().unwrap_or((0, None)));
+        let mut held = Held::default();
+        assert_eq!(toggle_hits(&keys, &mut held, pressed, held_modifiers, others_down), 0);
         key(true);
-        assert!(take_push_to_talk_changes().into_iter().any(|on| on), "Push to Talk held");
+        assert_eq!(toggle_hits(&keys, &mut held, pressed, held_modifiers, others_down), Toggle::Mute.bit());
         key(false);
-        assert!(take_push_to_talk_changes().into_iter().any(|on| !on), "Push to Talk let go");
-        set_push_to_talk(None);
-        println!("ok: Push to Talk held and let go");
-
-        set_toggle_keys([Some((M, 0)), None, None, None]);
-        std::thread::sleep(Duration::from_millis(100));
-        take_toggles();
-        key(true);
-        key(false);
-        assert!(take_toggles().has(Toggle::Mute), "Toggle Mute");
-        set_toggle_keys([None; 4]);
-        println!("ok: Toggle Mute");
     }
 }

@@ -43,11 +43,12 @@ impl<Op: Clone + 'static> Calls<Op> {
     }
 
     /// Hand the calls Discord has answered to `done` (run after the frame,
-    /// with `&mut RustCord`).
+    /// with `&mut RustCord`). One that's neither answered nor under way was
+    /// lost with its session (Ctrl + R, another account).
     pub(super) fn poll(&mut self, app: &RustCord, acts: &mut Vec<Act>, done: fn(&mut RustCord, Op, Result<Value, String>)) {
         self.0.retain(|(tag, op)| {
             if app.api_result(tag).is_none() {
-                return true;
+                return app.api_busy(tag);
             }
             let (tag, op) = (tag.clone(), op.clone());
             acts.push(Act::Run(Box::new(move |app: &mut RustCord| {
@@ -538,7 +539,7 @@ impl RustCord {
         if !ui.is_rect_visible(r) {
             return;
         }
-        let hovered = ui.rect_contains_pointer(r);
+        let hovered = eframe::pointer_over(ui, r);
         ui.painter().rect_filled(r, 8.0, overlay(if hovered { 0.1 } else { 0.06 }));
         let format = super::vu64(v, "format_type") as u8;
         let img = Rect::from_center_size(pos2(r.center().x, r.top() + 58.0), vec2(96.0, 96.0));
@@ -696,7 +697,7 @@ fn sticker_fields(ui: &mut Ui, t: &Theme, form: &mut StickerForm) {
 
 /// "Browse": pick the sticker file (after the frame: the file dialog blocks).
 fn pick_sticker(app: &mut RustCord, g: Id) {
-    let Some(path) = rfd::FileDialog::new().set_title(tr("Upload Sticker")).add_filter(tr("Stickers"), &["png", "apng", "gif"]).pick_file() else {
+    let Some(path) = crate::file_dialog::new().set_title(tr("Upload Sticker")).add_filter(tr("Stickers"), &["png", "apng", "gif"]).pick_file() else {
         return;
     };
     match Upload::read(&path, STICKER_MAX_BYTES, sticker_kind, "Stickers must be PNG, APNG or GIF files.") {
@@ -905,7 +906,7 @@ impl RustCord {
             if !ui.is_rect_visible(row) {
                 continue;
             }
-            let hovered = ui.rect_contains_pointer(row);
+            let hovered = eframe::pointer_over(ui, row);
             if hovered {
                 ui.painter().rect_filled(row.shrink2(vec2(0.0, 2.0)), 6.0, overlay(0.06));
             }
@@ -1034,14 +1035,15 @@ fn sound_fields(ui: &mut Ui, t: &Theme, form: &mut SoundForm, server: &[GuildEmo
     super::section(ui, t, "Sound Volume");
     ui.horizontal(|ui| {
         ui.spacing_mut().slider_width = (ui.available_width() - 56.0).max(80.0);
-        ui.add(egui::Slider::new(&mut form.volume, 0.0..=100.0).show_value(false));
+        let r = ui.add(egui::Slider::new(&mut form.volume, 0.0..=100.0).step_by(1.0).show_value(false));
+        crate::ui::slider_keys::focus(&r);
         ui.label(RichText::new(format!("{:.0}%", form.volume)).size(14.0).color(t.text_normal));
     });
 }
 
 /// "Browse": pick the sound file (after the frame: the file dialog blocks).
 fn pick_sound(app: &mut RustCord, g: Id) {
-    let Some(path) = rfd::FileDialog::new().set_title(tr("Upload Sound")).add_filter(tr("Sounds"), &["mp3", "ogg"]).pick_file() else {
+    let Some(path) = crate::file_dialog::new().set_title(tr("Upload Sound")).add_filter(tr("Sounds"), &["mp3", "ogg"]).pick_file() else {
         return;
     };
     let f = match Upload::read(&path, SOUND_MAX_BYTES, sound_kind, "Sounds must be MP3 or OGG files.") {

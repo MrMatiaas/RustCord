@@ -39,19 +39,30 @@
 mod activity;
 mod agc;
 mod audio;
+// (macOS shares no device's sound.)
+#[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(dead_code))]
+mod call_microphone;
 mod ogg_opus;
 mod ogg_writer;
+mod past_effects;
 mod capture;
+mod congestion;
 mod crypto;
 mod echo;
 mod health;
 mod jitter;
 mod mic;
+mod mic_app;
 mod mic_sound;
 mod mixer;
+mod limiter;
+mod effects;
+pub use effects::{VoiceEffects, set_voice_effects};
+pub use limiter::{set_volume_limit, volume_limit};
 mod presentation;
 mod regions;
 mod screen;
+mod sent_clock;
 mod settings;
 mod stats;
 mod stream;
@@ -72,6 +83,7 @@ mod video_feedback;
 mod video_playout;
 mod video_receive;
 mod video_rgba;
+mod video_send;
 mod video_sps;
 mod voice_message;
 // Exercise the exact vendored HPKE SHAKE adapter (see vendor/hpke-rs/SEREIN-PATCH.md).
@@ -87,15 +99,20 @@ use tokio::sync::{oneshot, watch};
 use transport::{Controls, Credentials, Status};
 use zeroize::Zeroizing;
 
-pub use audio::call_input_level_db;
+pub use audio::{call_input_level_db, call_microphone_problem, MicrophoneProblem};
+pub use mic_app::AppAudio;
 pub use ogg_opus::{OPUS_RATE, OggOpus};
 pub use regions::{RegionLatency, RegionServers, rank_regions};
+/// What started RustCord, so that a shared window of it never brings the call: noted at the
+/// start, and handed on to a RustCord that takes over from this one.
+#[cfg(target_os = "windows")]
+pub use screen::{note_what_started_this, tell_successor};
 pub use voice_message::{Recorder as VoiceMessageRecorder, Recording as VoiceMessage, Source as VoiceMessageSource, Status as VoiceMessageStatus};
 pub(crate) use presentation::{PlaybackFrame, Presentation};
 pub use settings::{
-    AudioDevice, AudioDevices, AudioSettings, MicTest, audio_devices, audio_settings,
-    set_audio_settings, set_fullscreen_fix, set_macos_cameras, set_push_to_talk,
-    set_video_hardware_acceleration,
+    AudioDevice, AudioDevices, AudioSettings, MicTest, MicTestProblem, audio_devices, audio_settings,
+    set_audio_settings, set_fullscreen_fix, set_held_mute, set_macos_cameras, set_push_to_talk,
+    set_takes_nv12, set_video_hardware_acceleration, video_hardware_acceleration,
 };
 
 /// The browser user agent voice sockets open with (the app's, set once at
@@ -103,6 +120,12 @@ pub use settings::{
 /// discord.com as their origin.
 pub fn set_user_agent(user_agent: String) {
     let _ = transport::USER_AGENT.set(user_agent);
+}
+
+/// The certificate authorities this PC trusts besides the public ones, for the
+/// voice sockets (set once at startup, like the user agent).
+pub fn trust(certificates: &'static [rustls::pki_types::CertificateDer<'static>]) {
+    let _ = transport::TRUSTED.set(certificates);
 }
 
 /// Microphone level (dBFS) above which audio is sent and you show as speaking.
@@ -170,6 +193,8 @@ pub enum VoiceEvent {
     UserLeft(u64),
     /// Voice gateway heartbeat round trip in milliseconds.
     Ping(u32),
+    /// Receiver feedback for sent audio. Loss is a fraction in units of 1/256.
+    Quality { jitter_ms: u32, loss: u8 },
     /// Where connecting stands, for the log and the status line: "connecting" (opening the
     /// voice WebSocket), "discovering" (UDP address discovery), "securing" (transport key
     /// received, DAVE group negotiation), "waiting for a peer" (secured, alone in the
@@ -270,6 +295,11 @@ impl Shared {
             audio.set_ready(ready);
         }
     }
+    /// Queue live application audio (mono 48 kHz) for the outgoing voice; dropped while the
+    /// call isn't capturing.
+    fn push_mic_samples(&self, samples: &[f32]) -> usize {
+        self.lock_audio().as_ref().map_or(0, |audio| audio.push_mic_samples(samples))
+    }
     /// Stop the media loop and close the devices. Idempotent.
     fn stop(&self) {
         drop(self.lock_controls().take());
@@ -328,20 +358,38 @@ impl VoiceHandle {
             .is_some_and(|audio| audio.play_mic_sound(sound))
     }
 
+    /// Capture another application's live playback (named as [`stream_audio_apps`] lists it)
+    /// and mix it into your outgoing voice (RustCord's MicSoundboard plugin), mixed with the
+    /// microphone and soundboard sounds at `volume` (`0.0..=2.0`, 1.0 unchanged). The sound
+    /// goes out after the send gate like a mic sound, and nothing is sent while you are muted
+    /// or deafened. Linux only; elsewhere, or when the sound server can't be reached, returns
+    /// a short user-facing error. Dropping the returned handle stops the capture.
+    pub fn start_app_audio(&self, app: &str, volume: f32) -> Result<AppAudio, String> {
+        mic_app::start(self.shared.clone(), app, volume)
+    }
+
     /// Stop playback; while deafened nothing is sent either. Undeafening restores the
     /// previous mute state.
     pub fn set_self_deaf(&self, deaf: bool) {
         self.shared.update(|controls| controls.deafened = deaf);
     }
 
-    /// Per-user playback volume, `0.0..=2.0` (1.0 is unchanged). Non-finite values are ignored.
-    pub fn set_user_volume(&self, user_id: u64, volume: f32) {
-        if user_id == 0 || !volume.is_finite() {
+    /// Per-user playback volume, `0.0..=5.0` (1.0 is unchanged); `None` follows
+    /// [`Self::set_default_volume`]. Non-finite values are ignored.
+    pub fn set_user_volume(&self, user_id: u64, volume: Option<f32>) {
+        if user_id == 0 || volume.is_some_and(|v| !v.is_finite()) {
             return;
         }
-        let percent = (volume.clamp(0.0, 2.0) * 100.0).round() as u16;
+        let percent = volume.map(|volume| volume_percent(volume, 5.0));
         self.shared
             .update(|controls| set_volume(&mut controls.user_volumes, user_id, percent));
+    }
+
+    /// The playback volume, `0.0..=2.0`, of everyone without one of their own.
+    pub fn set_default_volume(&self, volume: f32) {
+        if volume.is_finite() {
+            self.shared.update(|controls| controls.default_volume = volume_percent(volume, 2.0));
+        }
     }
 
     /// Outgoing voice bitrate in bit/s: the voice channel's `bitrate`, which Discord clients
@@ -517,19 +565,22 @@ fn forward(
         Status::UserJoined(user) => events.emit(VoiceEvent::UserJoined(user)),
         Status::UserLeft(user) => events.emit(VoiceEvent::UserLeft(user)),
         Status::Ping(ms) => events.emit(VoiceEvent::Ping(ms)),
+        Status::Quality { jitter_ms, loss } => events.emit(VoiceEvent::Quality { jitter_ms, loss }),
         Status::RemoteAudio => {}
     }
 }
 
-/// Store a playback percentage; 100% frees the slot. At most 64 users are tracked.
-fn set_volume(volumes: &mut [(u64, u16); 64], user: u64, percent: u16) {
+/// A playback volume as a percentage, at most `limit` times the original.
+fn volume_percent(volume: f32, limit: f32) -> u16 {
+    (volume.clamp(0.0, limit) * 100.0).round() as u16
+}
+
+/// Store a playback percentage; `None` gives the user's slot back (they play at the
+/// default). At most 64 users are tracked.
+fn set_volume(volumes: &mut [(u64, u16); 64], user: u64, percent: Option<u16>) {
     if let Some(slot) = volumes.iter_mut().find(|(id, _)| *id == user) {
-        *slot = if percent == 100 {
-            (0, 100)
-        } else {
-            (user, percent)
-        };
-    } else if percent != 100
+        *slot = percent.map_or((0, 100), |percent| (user, percent));
+    } else if let Some(percent) = percent
         && let Some(slot) = volumes.iter_mut().find(|(id, _)| *id == 0)
     {
         *slot = (user, percent);
@@ -739,23 +790,29 @@ impl fmt::Debug for StreamConfig {
 /// A monitor or window that can be shared.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScreenSource {
-    /// Opaque: `display:<handle>`, `window:<handle>`, or on Linux `portal` and `x11-desktop`.
+    /// Opaque: `display:<handle>`, `window:<handle>`, `portal`, or on Linux `x11-desktop`.
     pub id: String,
     pub name: String,
     pub is_window: bool,
     /// The desktop itself asks which screen or window to share (Linux's screen-sharing
-    /// portal), so the picker can't show it: see [`ScreenSource::pick`].
+    /// portal, macOS' own chooser), so the picker can't show it: see [`ScreenSource::pick`].
     pub system_picker: bool,
     /// The window is a game's (the application knows; [`screen_sources`] says no). Games
-    /// close their window and open another on the way in and out of fullscreen: the share
-    /// goes on in that one (Windows; see [`StreamHandle::followed`]). For anything else a new
-    /// window may be another document, and the share ends.
+    /// close their window and open another on the way in and out of fullscreen, and their
+    /// launcher hands over to the game itself: the share goes on in that one (Windows; see
+    /// [`StreamHandle::followed`]). For anything else a new window may be another document,
+    /// and the share ends.
     pub game: bool,
     /// What the desktop's picker approved, for as long as a clone of this source lives.
     picked: Option<screen::Pick>,
 }
 
 impl ScreenSource {
+    /// A capture card or camera ([`share_devices`]) rather than a screen or window.
+    pub fn is_device(&self) -> bool {
+        self.id.starts_with("camera:")
+    }
+
     /// The desktop has to be asked first ([`ScreenSource::pick`]) before this can be shared.
     pub fn needs_pick(&self) -> bool {
         self.system_picker && self.picked.is_none()
@@ -771,25 +828,47 @@ impl ScreenSource {
         if !self.needs_pick() {
             return Ok(Some(self.clone()));
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
+            #[cfg(target_os = "linux")]
             let pick = screen::Pick::open(true, cancel)?;
+            #[cfg(target_os = "macos")]
+            let pick = screen::Pick::open(&cancel)?;
             Ok(pick.map(|pick| ScreenSource {
                 picked: Some(pick),
                 ..self.clone()
             }))
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = cancel;
-            Err("The desktop's screen picker is available on Linux only".into())
+            Err("The desktop's screen picker is available on Linux and macOS only".into())
         }
     }
 }
 
-/// Monitors first, then windows (blocking, a few ms; call it off the UI thread). On Linux,
-/// the desktop's own picker (and on a native X11 session also its monitors). Windows and
-/// Linux only; elsewhere this returns an error.
+/// Whether [`screen_sources`] lists windows. On Linux the desktop's own picker chooses them,
+/// and so does macOS' where RustCord may not record the screen.
+pub fn lists_windows() -> bool {
+    #[cfg(target_os = "macos")]
+    return screen::lists_sources();
+    #[cfg(not(target_os = "macos"))]
+    !cfg!(target_os = "linux")
+}
+
+/// The process whose window a source shows.
+#[cfg(target_os = "macos")]
+pub fn window_process(source: &str) -> Option<u32> {
+    match screen::SourceId::parse(source)? {
+        screen::SourceId::Window(id) => screen::window_process(u32::try_from(id).ok()?),
+        _ => None,
+    }
+}
+
+/// Monitors first, then windows (blocking, a few ms, on macOS up to a second; call it off the
+/// UI thread). On Linux, the desktop's own picker (and on a native X11 session also its
+/// monitors); on macOS its own chooser where RustCord may not record the screen. Elsewhere this
+/// returns an error.
 pub fn screen_sources() -> Result<Vec<ScreenSource>, String> {
     let sources = screen::sources().map_err(String::from)?;
     Ok(sources
@@ -803,6 +882,24 @@ pub fn screen_sources() -> Result<Vec<ScreenSource>, String> {
             picked: None,
         })
         .collect())
+}
+
+/// The capture cards and cameras that can be shared like a screen (Discord's Devices), by
+/// name: nothing is opened, so no camera's light comes on. The sound input of the same device
+/// goes along, unless it is the microphone of the call (not on macOS). Blocking, tens of
+/// milliseconds: call it off the UI thread.
+pub fn share_devices() -> Vec<ScreenSource> {
+    cameras()
+        .into_iter()
+        .map(|device| ScreenSource {
+            id: device.id,
+            name: device.name,
+            is_window: false,
+            system_picker: false,
+            game: false,
+            picked: None,
+        })
+        .collect()
 }
 
 /// The other applications playing sound now, by name, for choosing which of them a share's
@@ -836,7 +933,8 @@ pub fn screen_thumbnail(source: &ScreenSource, max_width: u32) -> Option<VideoFr
     Some(VideoFrame {
         width: u32::try_from(width).ok()?,
         height: u32::try_from(height).ok()?,
-        rgba: Arc::new(rgba),
+        layout: PixelLayout::Rgba,
+        bytes: Arc::new(rgba),
         seq: SEQ.fetch_add(1, Ordering::Relaxed) + 1,
     })
 }
@@ -858,13 +956,24 @@ impl Default for StreamQuality {
     }
 }
 
-/// One decoded or captured RGBA8 frame (unpremultiplied, row-major, `width * height * 4`
-/// bytes). Cloning is cheap; the pixels are shared.
+/// What the bytes of a [`VideoFrame`] are, row by row and without gaps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PixelLayout {
+    /// Each pixel's red, green, blue and opacity (always 255).
+    Rgba,
+    /// As decoders have it: the brightness of each pixel, then the blueness and redness of
+    /// each two by two pixels, in limited-range BT.601. Both sides are even. Only for an
+    /// application that asked for it with [`set_takes_nv12`].
+    Nv12,
+}
+
+/// One decoded or captured frame. Cloning is cheap; the pixels are shared.
 #[derive(Clone)]
 pub struct VideoFrame {
     pub width: u32,
     pub height: u32,
-    pub rgba: Arc<Vec<u8>>,
+    pub layout: PixelLayout,
+    pub bytes: Arc<Vec<u8>>,
     /// Increases with every new frame.
     pub seq: u64,
 }
@@ -897,6 +1006,8 @@ pub struct StreamStats {
     pub engine: &'static str,
     /// Frames dropped / keyframes requested since start (diagnostics).
     pub dropped: u64,
+    /// Pictures decoded too late for presentation (watching only).
+    pub late: u64,
     pub keyframe_requests: u64,
 }
 
@@ -1002,23 +1113,22 @@ impl StreamInner {
         );
     }
     /// Blocking: finding the source enumerates windows, and the capture thread takes a moment
-    /// to switch. A source the desktop picks (Linux's portal) must have been picked
-    /// ([`ScreenSource::pick`]) first.
+    /// to switch. A source the desktop picks must have been picked ([`ScreenSource::pick`])
+    /// first.
     fn change(
         &self,
         source: &ScreenSource,
         quality: StreamQuality,
         with_audio: bool,
     ) -> Result<(), &'static str> {
-        let id = screen::SourceId::parse(&source.id)
-            .filter(|id| !matches!(id, screen::SourceId::Camera(_)))
-            .ok_or("Unknown screen source")?;
+        let id = screen::SourceId::parse(&source.id).ok_or("Unknown screen source")?;
         if source.needs_pick() {
             return Err("Choose what to share again");
         }
-        let mut settings =
-            screen::Settings::new(id, screen::source_size(id)?, quality, with_audio)?;
+        let size = screen::share_size(id, source.picked.as_ref(), quality)?;
+        let mut settings = screen::Settings::new(id, size, quality, with_audio)?;
         settings.follow = source.game;
+        settings.share = true;
         let outcome = self
             .worker
             .lock()
@@ -1077,10 +1187,23 @@ impl StreamHandle {
     }
     /// What is being sent: the encoded size, frames encoded and sent per second, the send
     /// bitrate, the encoder ("Media Foundation (hardware)", "NVENC (hardware)", "VA-API
-    /// (hardware)" or "OpenH264"), frames dropped before sending and keyframes viewers
-    /// requested. Zeros until capture starts.
+    /// (hardware)", "VideoToolbox (hardware)" or "OpenH264"), frames dropped before sending
+    /// and keyframes viewers requested. Zeros until capture starts.
     pub fn stats(&self) -> StreamStats {
         self.inner.preview.stats.snapshot()
+    }
+    /// Whether it has turned out that the stream can have no sound, once each time.
+    pub fn without_sound(&self) -> bool {
+        self.inner.preview.stats.sound.take_silent()
+    }
+    /// The shared program (its process ID) that can't be recorded, as long as nobody has said
+    /// whether the viewers are to hear everything this computer plays instead, except the call.
+    pub fn unheard_program(&self) -> Option<u32> {
+        self.inner.preview.stats.sound.question()
+    }
+    /// The answer to that for this program.
+    pub fn share_all_sound(&self, program: u32, everything: bool) {
+        self.inner.preview.stats.sound.answer(program, everything);
     }
 }
 impl Drop for StreamHandle {
@@ -1096,10 +1219,38 @@ pub struct WatchHandle {
 struct WatchInner {
     stopper: Stopper,
     output: video_receive::VideoSink,
-    /// Stream audio playback percentage, 0..=200.
+    /// Stream audio playback percentage, 0..=500.
     volume: Arc<AtomicU16>,
 }
 impl WatchHandle {
+    /// A stream nobody sends, to try the application offline: `fps` pictures a second
+    /// of stripes that wander sideways.
+    pub fn pretend(width: usize, height: usize, fps: u32, wake: impl Fn() + Send + Sync + 'static) -> Self {
+        let (stopper, _) = Stopper::new();
+        let output = video_receive::Output::new(wake);
+        let inner = Arc::new(WatchInner { stopper, output: output.clone(), volume: Arc::new(AtomicU16::new(100)) });
+        let watched = Arc::downgrade(&inner);
+        // Two pictures side by side: each frame starts a little further to the right.
+        let stride = width * 2;
+        let y: Vec<u8> = (0..height).flat_map(|_| (0..stride).map(|x| (x % 200) as u8 + 20)).collect();
+        let uv: Vec<u8> = (0..height.div_ceil(2)).flat_map(|_| (0..width).flat_map(|x| [(x / 20 % 2 * 80) as u8 + 90, 90])).collect();
+        std::thread::spawn(move || {
+            let mut presenter = video_receive::Presenter::new(output);
+            let mut next = std::time::Instant::now();
+            for shift in (0..width).step_by(4).cycle() {
+                if watched.upgrade().is_none_or(|w| w.stopper.stopping()) {
+                    return;
+                }
+                let chroma = video_rgba::Chroma::Interleaved { uv: &uv[shift..], stride };
+                let planes = video_rgba::Planes { width, height, y: &y[shift..], y_stride: stride, chroma };
+                let _ = presenter.show(&planes, 0, settings::takes_nv12());
+                next += std::time::Duration::from_secs(1) / fps.max(1);
+                std::thread::sleep(next.saturating_duration_since(std::time::Instant::now()));
+            }
+        });
+        Self { inner }
+    }
+
     /// The newest decoded frame (a cheap shared picture), at most 2560 wide: 1440p is
     /// delivered 1:1, wider streams (4K, ultrawide) are downscaled.
     pub fn latest_frame(&self) -> Option<VideoFrame> {
@@ -1111,10 +1262,15 @@ impl WatchHandle {
     pub fn stats(&self) -> StreamStats {
         self.inner.output.stats.snapshot()
     }
-    /// Stream audio volume, `0.0..=2.0` (1.0 is unchanged). Non-finite values are ignored.
+    /// How large the picture is on your screen, in pixels (width times height). The one who
+    /// streams needs no more bandwidth than that takes, as in Discord.
+    pub fn shown_at(&self, pixels: u32) {
+        self.inner.output.shown.store(pixels, Ordering::Relaxed);
+    }
+    /// Stream audio volume, `0.0..=5.0` (1.0 is unchanged). Non-finite values are ignored.
     pub fn set_volume(&self, volume: f32) {
         if volume.is_finite() {
-            let percent = (volume.clamp(0.0, 2.0) * 100.0).round() as u16;
+            let percent = (volume.clamp(0.0, 5.0) * 100.0).round() as u16;
             self.inner.volume.store(percent, Ordering::Relaxed);
         }
     }
@@ -1133,14 +1289,16 @@ impl Drop for WatchHandle {
 
 impl VoiceHandle {
     /// Go Live: capture `source`, encode H.264 (Media Foundation hardware encoder on Windows,
-    /// NVENC or VA-API through GStreamer on Linux, OpenH264 as the fallback) and send it on a
+    /// NVENC or VA-API through GStreamer on Linux, VideoToolbox on macOS, OpenH264 as the
+    /// fallback) and send it on a
     /// second voice connection that shares this call's DAVE identity. `with_audio` also sends
     /// the shared window's own sound, or with a screen what this computer plays, except
     /// RustCord itself (process loopback: Windows build
     /// 20348+ leaves out RustCord's process tree, Windows 10 from version 2004 captures every
     /// other application and mixes them; on older Windows the share continues without audio;
-    /// Linux captures every other application through PulseAudio or PipeWire and mixes them).
-    /// A Linux portal source captures what [`ScreenSource::pick`] approved, or opens the
+    /// Linux captures every other application through PulseAudio or PipeWire and mixes them;
+    /// macOS captures it since version 13).
+    /// A portal source captures what [`ScreenSource::pick`] approved; Linux opens the
     /// desktop's picker first if it wasn't picked. `wake` is called (from any thread) when a
     /// new preview frame is ready. Returns at once; failures, a cancelled picker included,
     /// arrive as `StreamEvent::Disconnected`.
@@ -1178,9 +1336,10 @@ impl VoiceHandle {
                 let id = screen::SourceId::parse(&source.id).ok_or("Unknown screen source")?;
                 // Source lookup and capture start enumerate windows: keep them off the runtime.
                 let (worker, video) = tokio::task::spawn_blocking(move || {
-                    let size = screen::source_size(id)?;
+                    let size = screen::share_size(id, source.picked.as_ref(), quality)?;
                     let mut settings = screen::Settings::new(id, size, quality, with_audio)?;
                     settings.follow = source.game;
+                    settings.share = true;
                     screen::Worker::start(settings, source.picked, preview, preview_wanted, followed)
                 })
                 .await
@@ -1413,7 +1572,7 @@ mod tests {
             // Controls after the end are harmless no-ops; disconnect is idempotent.
             handle.set_self_mute(true);
             handle.set_self_deaf(true);
-            handle.set_user_volume(5, 0.5);
+            handle.set_user_volume(5, Some(0.5));
             handle.disconnect();
             handle.disconnect();
             drop(handle);
@@ -1507,25 +1666,31 @@ mod tests {
     #[test]
     fn user_volumes_are_clamped_and_slots_reused() {
         let mut volumes = [(0, 100); 64];
-        set_volume(&mut volumes, 7, 50);
+        set_volume(&mut volumes, 7, Some(50));
         assert_eq!(volumes[0], (7, 50));
-        set_volume(&mut volumes, 7, 200);
+        set_volume(&mut volumes, 7, Some(200));
         assert_eq!(volumes[0], (7, 200));
-        set_volume(&mut volumes, 7, 100);
+        set_volume(&mut volumes, 7, Some(100));
+        assert_eq!(volumes[0], (7, 100), "100 % by choice, whatever the default");
+        set_volume(&mut volumes, 7, None);
         assert_eq!(volumes[0], (0, 100));
         for user in 1..=70 {
-            set_volume(&mut volumes, user, 10);
+            set_volume(&mut volumes, user, Some(10));
         }
         assert_eq!(volumes.iter().filter(|(id, _)| *id != 0).count(), 64);
-        // The handle converts 0.0..=2.0 to percentages, clamping out-of-range values.
+        // The handle converts 0.0..=5.0 to percentages, clamping out-of-range values.
         let (handle, receiver) = idle_handle();
-        handle.set_user_volume(9, 3.5);
-        handle.set_user_volume(10, -1.0);
-        handle.set_user_volume(11, 0.256);
-        handle.set_user_volume(12, f32::NAN);
+        handle.set_user_volume(9, Some(6.5));
+        handle.set_user_volume(10, Some(-1.0));
+        handle.set_user_volume(11, Some(0.256));
+        handle.set_user_volume(12, Some(f32::NAN));
+        assert_eq!(receiver.borrow().default_volume, 100);
+        handle.set_default_volume(0.4);
+        handle.set_default_volume(f32::NAN);
         handle.set_self_mute(true);
         let controls = *receiver.borrow();
-        assert!(controls.user_volumes.contains(&(9, 200)));
+        assert_eq!(controls.default_volume, 40);
+        assert!(controls.user_volumes.contains(&(9, 500)));
         assert!(controls.user_volumes.contains(&(10, 0)));
         assert!(controls.user_volumes.contains(&(11, 26)));
         assert!(!controls.user_volumes.iter().any(|(id, _)| *id == 12));

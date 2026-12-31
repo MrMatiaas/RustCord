@@ -16,7 +16,11 @@
 use std::collections::{BTreeMap, HashMap};
 
 mod palette;
+mod rules;
 mod surfaces;
+mod wallpaper;
+
+use rules::{declarations, declarations_flagged, each_rule, Rule};
 
 pub type Rgba = [u8; 4];
 
@@ -25,9 +29,9 @@ pub type Rgba = [u8; 4];
 /// `--normal-text`, …) and NotAnotherAnimeTheme (`--main-theme-color`) name
 /// their colours, as most of their look is set through Discord's class
 /// names; `--text-brand`, Discord's brand-coloured text, is the accent's last
-/// resort (Translucence's accent is only there). The message and card slots
-/// have no variable of Discord's: only a theme's rules for Discord's classes
-/// set them. A theme that sets no colour for cards gives them its menus'.
+/// resort (Translucence's accent is only there). The message slot has no
+/// variable of Discord's: only a theme's rules for Discord's classes set it.
+/// A theme that sets no colour for cards gives them its menus'.
 pub const SLOTS: &[(&str, &str, &[&str])] = &[
     ("bg_primary", "Chat background", &["--background-primary", "--background-base-lower", "--bg-base-primary"]),
     ("bg_secondary", "Channel list", &["--background-secondary", "--background-base-lowest", "--bg-base-secondary"]),
@@ -35,17 +39,19 @@ pub const SLOTS: &[(&str, &str, &[&str])] = &[
     ("bg_tertiary", "Server list", &["--background-tertiary", "--background-base-lowest", "--bg-base-tertiary"]),
     ("bg_floating", "Menus & popups", &["--background-floating", "--background-surface-high", "--bg-surface-overlay"]),
     ("surface_high", "Cards & profiles", &["--background-surface-high"]),
-    ("bg_hover", "Hovered item", &["--background-modifier-hover", "--bg-mod-faint"]),
-    ("bg_selected", "Selected item", &["--background-modifier-selected", "--bg-mod-strong"]),
+    ("bg_hover", "Hovered item", &["--background-modifier-hover", "--bg-mod-faint", "--background-mod-normal", "--background-mod-subtle"]),
+    ("bg_selected", "Selected item", &["--background-modifier-selected", "--bg-mod-strong", "--background-mod-strong"]),
     ("bg_message_hover", "Hovered message", &["--background-message-hover"]),
     ("bg_mentioned", "Mentioned message", &["--background-mentioned"]),
     ("bg_message", "Message", &[]),
-    ("bg_card", "Embeds", &[]),
-    ("input_bg", "Message box", &["--channeltextarea-background", "--input-background", "--bg-base-secondary"]),
+    ("bg_card", "Embeds", &["--card-background-default"]),
+    ("input_bg", "Message box", &["--channeltextarea-background", "--input-background", "--input-background-default", "--bg-base-secondary"]),
     ("text_normal", "Text", &["--text-normal", "--text-default", "--normal-text"]),
     ("text_muted", "Muted text", &["--text-muted", "--muted-text"]),
     ("header_primary", "Headings", &["--header-primary", "--text-strong"]),
     ("header_secondary", "Subheadings", &["--header-secondary", "--text-subtle"]),
+    ("channel_default", "Unselected channels", &["--channels-default"]),
+    ("border_subtle", "Borders", &["--border-subtle", "--border-faint"]),
     ("interactive_normal", "Channel names", &["--interactive-normal", "--interactive-icon-default"]),
     ("interactive_hover", "Hovered channel", &["--interactive-hover", "--interactive-icon-hover"]),
     ("interactive_active", "Selected channel", &["--interactive-active", "--interactive-icon-active"]),
@@ -79,7 +85,8 @@ pub struct Translation {
     pub variables_found: usize,
     pub warnings: Vec<String>,
     pub fonts: Fonts,
-    /// The picture the theme lays behind everything (an https:// link).
+    /// The picture the theme lays behind everything: an https:// link, or the
+    /// picture itself (`data:image/…;base64,…`).
     pub wallpaper: Option<String>,
     /// The theme puts its wallpaper on the page's root and lays its own
     /// see-through surfaces over it (Translucence, NotAnotherAnimeTheme):
@@ -167,20 +174,6 @@ pub fn meta(css: &str) -> Meta {
     m
 }
 
-/// The theme's wallpaper: `--background-image: url(https://…)`, as
-/// ClearVision and the "glass" themes name it. Only https:// pictures.
-fn wallpaper(vars: &HashMap<String, String>) -> Option<String> {
-    https_url(&resolve(vars.get("--background-image")?, vars, 0))
-}
-
-/// The https:// link of the first `url()` in a CSS value.
-fn https_url(value: &str) -> Option<String> {
-    let start = value.find("url(")? + 4;
-    let end = matching_paren(&value, start)?;
-    let url = value[start..end].trim().trim_matches(['"', '\'']).trim();
-    (url.starts_with("https://") && url.len() <= 2048 && !url.contains(char::is_whitespace)).then(|| url.to_string())
-}
-
 /// URLs from `@import` rules, for the client to fetch and prepend.
 pub fn extract_imports(css: &str) -> Vec<String> {
     let css = strip_comments(css);
@@ -212,12 +205,19 @@ pub fn translate(css: &str) -> Translation {
 pub fn translate_for(css: &str, base: &str) -> Translation {
     let css = strip_comments(css);
     let class = base_class(base);
-    let mut vars = collect_vars(&css, class);
+    let mut rules = rules::parse(&css, None);
+    let mut vars = collect_vars(&rules, class);
+    if css.contains("style(--") {
+        // (A theme with switches, `--panel-blur: off`, asks for them in
+        // `@container style(--panel-blur: on)`: what is off stays out.)
+        rules = rules::parse(&css, Some(&vars));
+        vars = collect_vars(&rules, class);
+    }
     let variables_found = vars.len();
     // Discord's own `:root` sets it (Accessibility → Saturation), and themes
     // scale their colours' saturation by it without a fallback.
     vars.entry("--saturation-factor".into()).or_insert_with(|| "1".into());
-    let mut t = Translation { variables_found, fonts: collect_fonts(&css, &vars), wallpaper: wallpaper(&vars), ..Default::default() };
+    let mut t = Translation { variables_found, fonts: collect_fonts(&rules, &vars), wallpaper: wallpaper::named(&vars), ..Default::default() };
 
     for (slot, label, candidates) in SLOTS {
         for var in *candidates {
@@ -233,8 +233,13 @@ pub fn translate_for(css: &str, base: &str) -> Translation {
             }
         }
     }
-    surfaces::translate(&css, class, &vars, &mut t);
-    palette::infer(&css, class, &vars, &mut t);
+    surfaces::translate(&rules, class, &vars, &mut t);
+    if t.wallpaper.is_none() {
+        // (Laid on elements RustCord can't follow: known by its name.)
+        t.wallpaper = wallpaper::guessed(&css, &vars);
+        t.clear_window &= t.wallpaper.is_none();
+    }
+    palette::infer(&rules, class, &vars, &mut t);
     layout_warnings(&vars, &mut t.warnings);
     t
 }
@@ -271,56 +276,23 @@ fn strip_comments(css: &str) -> String {
     out
 }
 
+/// Whether a rule is for the page itself, dark or either: one of its
+/// alternatives names the page's root or a theme class in its last part
+/// (`.theme-dark .sidebar_pog62O` is for the channel list), and no light
+/// theme there (`.theme-dark .layer_1Ixpg3 .theme-light` is a light island).
 fn is_root_like(selector: &str) -> bool {
-    let s = selector.to_ascii_lowercase();
-    let dark_or_global = [":root", "html", "body", ".theme-dark", ".theme-darker", ".theme-midnight", ".visual-refresh"]
-        .iter()
-        .any(|k| s.contains(k));
-    let light_only = s.contains(".theme-light") && !s.contains(".theme-dark");
-    dark_or_global && !light_only
-}
-
-/// Calls `f(selector, declarations)` for every innermost rule block, in
-/// order (the rules inside `@media` and the like included).
-fn each_rule<'a>(css: &'a str, mut f: impl FnMut(&'a str, &'a str)) {
-    let bytes = css.as_bytes();
-    let mut i = 0;
-    let mut selector_start = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'{' => {
-                // Find matching '}' for an innermost block (no nested '{').
-                let body_start = i + 1;
-                let mut j = body_start;
-                while j < bytes.len() && bytes[j] != b'}' && bytes[j] != b'{' {
-                    j += 1;
-                }
-                if j < bytes.len() && bytes[j] == b'}' {
-                    f(&css[selector_start..i], &css[body_start..j]);
-                    i = j + 1;
-                    selector_start = i;
-                    continue;
-                }
-                // A block containing nested blocks (@media etc): descend.
-                selector_start = i + 1;
-            }
-            b'}' => selector_start = i + 1,
-            _ => {}
-        }
-        i += 1;
-    }
-}
-
-/// A rule's declarations: (property, value without `!important`).
-fn declarations(body: &str) -> impl Iterator<Item = (&str, &str)> {
-    declarations_flagged(body).map(|(name, value, _)| (name, value))
-}
-
-/// [`declarations`], each with whether it is `!important`.
-fn declarations_flagged(body: &str) -> impl Iterator<Item = (&str, &str, bool)> {
-    body.split(';').filter_map(|decl| decl.split_once(':')).map(|(name, value)| {
-        let value = value.trim();
-        (name.trim(), value.trim_end_matches("!important").trim(), value.ends_with("!important"))
+    let lower = selector.to_ascii_lowercase();
+    rules::split_top(&lower, |c| c == ',').into_iter().any(|alt| {
+        let Some(last) = surfaces::compounds(alt).and_then(|parts| parts.last().copied()) else { return false };
+        let named = |k: &str| last.match_indices(k).any(|(i, _)| {
+            // (`body` isn't `.modalbody_1a2b3c`, nor `#app-mount` a longer name.)
+            let before = last[..i].chars().next_back();
+            let after = last[i + k.len()..].chars().next();
+            let word = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+            !(k.starts_with(char::is_alphabetic) && (word(before) || matches!(before, Some('.' | '#')))) && !word(after)
+        });
+        let dark = [":root", "html", "body", ".theme-dark", ".theme-darker", ".theme-midnight", ".visual-refresh", "#app-mount"].iter().any(|k| named(k)) || last == "*" || last.starts_with(".appmount_");
+        dark && (!named(".theme-light") || named(".theme-dark"))
     })
 }
 
@@ -355,7 +327,7 @@ fn for_base(selector: &str, class: &str) -> bool {
 /// dark rule counts (a theme made for one dark theme colours them all), and
 /// then the rules for the base theme, whose class is `class`, are laid over
 /// them in their order, so QuickCSS's `:root` still comes last.
-fn collect_vars(css: &str, class: &str) -> HashMap<String, String> {
+fn collect_vars(css: &[Rule], class: &str) -> HashMap<String, String> {
     let mut vars = HashMap::new();
     let mut take = |body: &str| {
         for (name, value) in declarations(body).filter(|(name, _)| name.starts_with("--")) {
@@ -389,7 +361,7 @@ pub struct Fonts {
 /// wins; then `--font-primary` (`--font-display` without it), the one
 /// Discord's own rules use; a `font-family` on `html`, `body` or `:root` comes
 /// last, as Discord's rules set most elements' font over it.
-fn collect_fonts(css: &str, vars: &HashMap<String, String>) -> Fonts {
+fn collect_fonts(css: &[Rule], vars: &HashMap<String, String>) -> Fonts {
     let (mut every, mut root) = (None, None);
     each_rule(css, |selector, body| {
         let every_element = selector.split(',').map(str::trim).any(|s| s == "*" || s.ends_with(" *"));
@@ -402,7 +374,7 @@ fn collect_fonts(css: &str, vars: &HashMap<String, String>) -> Fonts {
     });
     let var = |names: &[&str]| names.iter().find_map(|n| vars.get(*n)).cloned();
     let list = |value: Option<String>| value.map(|v| families(&resolve(&v, vars, 0))).unwrap_or_default();
-    Fonts { text: list(every.or_else(|| var(&["--font-primary", "--font-display"])).or(root)), code: list(var(&["--font-code"])) }
+    Fonts { text: list(every.or_else(|| var(&["--font-primary", "--font-display", "--font"])).or(root)), code: list(var(&["--font-code", "--code-font"])) }
 }
 
 /// `"Fira Sans", Arial, sans-serif` → its families, unquoted. At most 16,
@@ -627,6 +599,47 @@ impl<'a> Calc<'a> {
     }
 }
 
+/// The CSS named colours themes use for their text and panels.
+const NAMED_COLORS: &[(&str, [u8; 3])] = &[
+    ("white", [255, 255, 255]),
+    ("black", [0, 0, 0]),
+    ("lightgray", [211, 211, 211]),
+    ("lightgrey", [211, 211, 211]),
+    ("silver", [192, 192, 192]),
+    ("darkgray", [169, 169, 169]),
+    ("darkgrey", [169, 169, 169]),
+    ("gray", [128, 128, 128]),
+    ("grey", [128, 128, 128]),
+    ("dimgray", [105, 105, 105]),
+    ("dimgrey", [105, 105, 105]),
+    ("gainsboro", [220, 220, 220]),
+    ("whitesmoke", [245, 245, 245]),
+    ("red", [255, 0, 0]),
+    ("green", [0, 128, 0]),
+    ("blue", [0, 0, 255]),
+    ("yellow", [255, 255, 0]),
+    ("orange", [255, 165, 0]),
+    ("purple", [128, 0, 128]),
+    ("pink", [255, 192, 203]),
+    ("aqua", [0, 255, 255]),
+    ("cyan", [0, 255, 255]),
+    ("lime", [0, 255, 0]),
+    ("navy", [0, 0, 128]),
+    ("teal", [0, 128, 128]),
+    ("maroon", [128, 0, 0]),
+    ("olive", [128, 128, 0]),
+    ("fuchsia", [255, 0, 255]),
+    ("magenta", [255, 0, 255]),
+    ("crimson", [220, 20, 60]),
+    ("gold", [255, 215, 0]),
+    ("coral", [255, 127, 80]),
+    ("salmon", [250, 128, 114]),
+    ("indigo", [75, 0, 130]),
+    ("violet", [238, 130, 238]),
+    ("brown", [165, 42, 42]),
+    ("rebeccapurple", [102, 51, 153]),
+];
+
 /// Parse a CSS color. Supports hex, rgb[a](), hsl[a]() (both comma and space
 /// syntax, with `/ alpha`, and relative colours: `hsl(from #2780e6 h s l / .5)`)
 /// and a few keywords.
@@ -650,17 +663,19 @@ fn parse_color_in(input: &str, depth: u8) -> Option<Rgba> {
     if let Some(hex) = s.strip_prefix('#') {
         return parse_hex(hex);
     }
-    match s {
-        "transparent" => return Some([0, 0, 0, 0]),
-        "white" => return Some([255, 255, 255, 255]),
-        "black" => return Some([0, 0, 0, 255]),
-        _ => {}
+    if s == "transparent" {
+        return Some([0, 0, 0, 0]);
+    }
+    if let Some((_, [r, g, b])) = NAMED_COLORS.iter().find(|(name, _)| *name == s) {
+        return Some([*r, *g, *b, 255]);
     }
 
     let open = s.find('(')?;
     let func = &s[..open];
     let close = s.rfind(')')?;
-    let args: Vec<&str> = s[open + 1..close]
+    // (None when that `)` comes before the `(`.)
+    let inside = s.get(open + 1..close)?;
+    let args: Vec<&str> = inside
         .split(|c: char| c == ',' || c == '/' || c.is_whitespace())
         .filter(|a| !a.is_empty())
         .collect();
@@ -787,6 +802,11 @@ fn parse_alpha(a: &str) -> Option<u8> {
 }
 
 fn parse_hex(hex: &str) -> Option<Rgba> {
+    // (A theme can write anything here: `hex` is only cut between letters
+    // when each is one byte.)
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
     let digit = |i: usize| u8::from_str_radix(&hex[i..i + 1], 16).ok().map(|d| d * 17);
     let pair = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).ok();
     match hex.len() {
@@ -909,6 +929,29 @@ mod tests {
         assert_eq!(t.palette.get("bg_tertiary"), Some([1, 2, 3, 255]));
         assert_eq!(t.palette.get("bg_secondary"), None, "light-only rules are ignored");
         assert_eq!(t.fonts, Fonts::default(), "no font named");
+    }
+
+    #[test]
+    fn a_colour_with_its_brackets_the_wrong_way_round_is_none() {
+        assert_eq!(parse_color(")("), None);
+        assert_eq!(parse_color("1, 2, 3) rgb("), None);
+        // (An open bracket takes what follows it along, as in a browser.)
+        let t = translate(":root { --background-secondary: #112233; --background-primary: )(; }");
+        assert_eq!(t.palette.get("bg_primary"), None);
+        assert_eq!(t.palette.get("bg_secondary"), Some([0x11, 0x22, 0x33, 255]));
+    }
+
+    #[test]
+    fn a_hex_colour_with_other_letters_is_none() {
+        // As long as a colour in bytes, but cut inside a letter.
+        for hex in ["#\u{e9}1", "#1\u{e9}1", "#1\u{20ac}\u{20ac}1", "#+1+1+1"] {
+            assert_eq!(parse_color(hex), None, "{hex}");
+        }
+        // The rest of the theme still counts.
+        let css = ":root { --background-primary: #1\u{e9}111; --background-secondary: #112233; }";
+        let t = translate(css);
+        assert_eq!(t.palette.get("bg_primary"), None);
+        assert_eq!(t.palette.get("bg_secondary"), Some([0x11, 0x22, 0x33, 255]));
     }
 
     #[test]
@@ -1235,5 +1278,42 @@ mod tests {
         // Names stay names: whitespace folded, the absurd dropped.
         assert_eq!(families(&format!("  Comic   Sans MS ,, {} ", "x".repeat(65))), list(&["Comic Sans MS"]));
         assert_eq!(families(&"a,".repeat(40)).len(), 16);
+    }
+
+    #[test]
+    fn reads_css_named_colors() {
+        assert_eq!(parse_color("lightgray"), Some([211, 211, 211, 255]));
+        assert_eq!(parse_color("TRANSPARENT"), Some([0, 0, 0, 0]));
+        assert_eq!(parse_color("notacolor"), None);
+        let t = translate(":root { --text-normal: lightgray; }");
+        assert_eq!(t.palette.get("text_normal"), Some([211, 211, 211, 255]));
+    }
+
+    #[test]
+    fn reads_modern_discord_aliases_and_fonts() {
+        let css = r#"
+            :root, .theme-dark {
+                --font: "Lato";
+                --code-font: "Source Code Pro";
+                --background-mod-normal: rgba(114, 234, 248, 0.1);
+                --background-mod-strong: rgba(114, 234, 248, 0.16);
+                --input-background-default: #170d16;
+                --card-background-default: #231b25;
+            }
+        "#;
+        let t = translate(css);
+        assert_eq!(t.palette.get("bg_hover"), Some([114, 234, 248, 26]));
+        assert_eq!(t.palette.get("bg_selected"), Some([114, 234, 248, 41]));
+        assert_eq!(t.palette.get("input_bg"), Some([0x17, 0x0d, 0x16, 255]));
+        assert_eq!(t.palette.get("bg_card"), Some([0x23, 0x1b, 0x25, 255]));
+        assert_eq!(t.fonts.text, vec!["Lato".to_string()]);
+        assert_eq!(t.fonts.code, vec!["Source Code Pro".to_string()]);
+    }
+
+    #[test]
+    fn translates_channel_and_border_slots() {
+        let t = translate(":root, .theme-dark { --channels-default: #4a4a52; --border-subtle: rgba(255, 0, 60, 0.25); }");
+        assert_eq!(t.palette.get("channel_default"), Some([0x4a, 0x4a, 0x52, 255]));
+        assert_eq!(t.palette.get("border_subtle"), Some([255, 0, 60, 64]));
     }
 }

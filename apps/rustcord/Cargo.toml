@@ -11,6 +11,8 @@ discord = { path = "../../crates/discord" }
 rencord = { path = "../../crates/rencord" }
 nowplaying = { path = "../../crates/nowplaying" }
 voice = { path = "../../crates/voice" }
+# The errors of `discord`'s requests.
+anyhow = "1"
 chrono = "0.4"
 # The PC's time zone for the client identity (already in the graph through chrono).
 iana-time-zone = "0.1"
@@ -18,6 +20,8 @@ directories = "5"
 eframe = "0.29"
 # (Not its "file" feature: no picture is read from a file:// address, and a
 # message must never be able to make RustCord open one.)
+# Text on picture uploads and the Windows tray icon, also used by egui.
+ab_glyph = "0.2"
 egui_extras = { version = "0.29", features = ["image", "gif", "svg", "datepicker"] }
 # Pictures inside SVGs (Discord's Nitro Home art embeds PNGs): resvg is in
 # the build through egui_extras' "svg"; this turns on its decoders.
@@ -118,10 +122,15 @@ spellbook = "0.4"
 # The embedded web pages are WebKitGTK views there: GTK is started and pumped
 # by src/linux.rs. The version wry 0.57 uses.
 gtk = "0.18"
+# Letting go of a closed web page (`close_page` in src/linux.rs): wry's own version.
+webkit2gtk = { version = "=2.0.2", features = ["v2_38"] }
 # The window's X connection and winit's Xlib error hook (src/linux.rs): the
 # versions eframe 0.29 uses.
 winit = { version = "0.30", default-features = false, features = ["x11", "rwh_06"] }
 raw-window-handle = "0.6"
+# The mouse pointers' theme (src/linux.rs), through the libXcursor winit loads:
+# its own version.
+x11-dl = "2.21"
 # glibc's malloc_trim (src/diagnostics.rs), at the version already in the
 # build, and clips' frames in memory of their own (src/video.rs).
 libc = "0.2"
@@ -133,14 +142,16 @@ libc = "0.2"
 # The Dock icon's unread badge and the Edit menu (src/tray.rs), at the
 # versions wry already uses.
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "NSString", "NSArray", "NSBundle", "NSDictionary", "NSGeometry", "NSNotification", "NSOperation", "NSRange", "NSURL"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "NSString", "NSAppleEventDescriptor", "NSAppleEventManager", "NSArray", "NSBundle", "NSData", "NSDictionary", "NSGeometry", "NSNotification", "NSObject", "NSOperation", "NSProcessInfo", "NSRange", "NSURL"] }
 # (and the spell checker, src/spellcheck.rs, and the game overlay's panels,
 # src/overlay/mac.rs)
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "libc", "NSApplication", "NSColor", "NSCursor", "NSDockTile", "NSEvent", "NSGraphics", "NSMenu", "NSMenuItem", "NSPanel", "NSResponder", "NSRunningApplication", "NSScreen", "NSSpellChecker", "NSTrackingArea", "NSView", "NSWindow", "NSWorkspace"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "libc", "NSApplication", "NSColor", "NSCursor", "NSDockTile", "NSEvent", "NSGraphics", "NSImage", "NSMenu", "NSMenuItem", "NSPanel", "NSResponder", "NSRunningApplication", "NSScreen", "NSSpellChecker", "NSTrackingArea", "NSView", "NSWindow", "NSWorkspace"] }
 # The game overlay (src/overlay/mac.rs): its pictures, AppKit's notices and
 # the main thread's queue, at the versions the macOS build already has.
-objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFData"] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFArray", "CFData", "CFString"] }
 objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGColorSpace", "CGDataProvider", "CGImage"] }
+# macOS' own text reader, for the words in a picture (src/picture_text.rs).
+objc2-vision = { version = "0.3.2", default-features = false, features = ["std", "VNObservation", "VNRecognizeTextRequest", "VNRequest", "VNRequestHandler", "VNTypes", "objc2-core-foundation"] }
 block2 = "0.6.2"
 dispatch2 = { version = "0.3.1", default-features = false, features = ["std", "objc2"] }
 
@@ -157,15 +168,24 @@ windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_
     # The in-game overlay: which app is in front, and what it is (src/overlay/win.rs).
     "Win32_UI_Accessibility", "Win32_System_Threading",
     # Which games are running, with Detect Running Games on, and whose (src/games.rs).
-    "Win32_System_Diagnostics_ToolHelp", "Win32_System_RemoteDesktop"] }
-# The tray icon's mic and headphones, drawn from RustCord's icon font as egui
-# draws it (already in the graph through egui).
-ab_glyph = "0.2"
+    "Win32_System_Diagnostics_ToolHelp", "Win32_System_RemoteDesktop",
+    # Whether the PC runs on its battery, for Battery Saver (src/battery.rs).
+    "Win32_System_Power",
+    # The Process Viewer's graphics card figures (gpu_use.rs)
+    "Win32_System_Performance",
+    # Passkeys: only the types, the library is looked for at run time (src/passkey.rs).
+    "Win32_Networking_WindowsWebServices"] }
 # Video decoding (Media Foundation), the spell checker and COM helpers.
 windows = { version = "0.58", features = [
     "Foundation_Numerics",
     # CompressToFit's video conversion: Windows' own transcoder (src/compress/video.rs).
     "Media_Transcoding", "Media_MediaProperties", "Storage_FileProperties", "Storage_Streams",
+    # Windows' own text reader, for the words in a picture (src/picture_text.rs).
+    "Media_Ocr", "Graphics_Imaging", "Globalization", "Foundation_Collections",
+    # Windows' own voice, for Rencord's VcNarrator (src/narrator.rs).
+    "Media_SpeechSynthesis",
+    # Windows' own notifications (src/tray/toast.rs).
+    "Data_Xml_Dom", "UI_Notifications",
     "Win32_System_WinRT",
     "Win32_Foundation",
     # Windows' spell checker (the message box's spell checking).
@@ -174,8 +194,13 @@ windows = { version = "0.58", features = [
     "Win32_System_Com_StructuredStorage",
     "Win32_Graphics_Imaging",
     "Win32_Graphics_Dxgi_Common",
+    # Videos decoded on the graphics card (src/video.rs).
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
     "Win32_Media_MediaFoundation",
     "Win32_UI_Shell",
+    # The app icon on RustCord's shortcuts (src/desktop_icon.rs).
+    "Win32_Storage_FileSystem",
     # The taskbar button's unread badge (ITaskbarList3::SetOverlayIcon).
     "Win32_UI_WindowsAndMessaging",
 ] }

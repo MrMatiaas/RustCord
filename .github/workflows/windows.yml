@@ -9,15 +9,48 @@ on:
   push:
     branches: [main]
     tags: ["v*"]
+    paths-ignore: &no-app-code
+      # Nothing here ends up in RustCord for Windows. (A version tag always builds.)
+      - "*.md"
+      - "bucket/**"
+      - "docs/**"
+      - "packaging/linux/**"
+      - "packaging/macos/**"
+      - "packaging/winget/**"
+      - "server/**"
+      - "trailer/**"
+      - "website/**"
+      - ".github/ISSUE_TEMPLATE/**"
+      - ".github/web-client/**"
+      - ".github/*.*"
+      - ".github/workflows/build-cache.yml"
+      - ".github/workflows/linux.yml"
+      - ".github/workflows/macos.yml"
+      - ".github/workflows/package-managers.yml"
+      - ".github/workflows/web-client.yml"
+      - ".github/workflows/website.yml"
   pull_request:
+    paths-ignore: *no-app-code
   workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  # A newer push to the same branch or pull request stops the build before it. Version
+  # tags are never stopped: their build makes the release's files. (Nor does a push stop a
+  # build that was started by hand or by build-cache.yml.)
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+# The installer and the tests run side by side, each on its own machine: they compile
+# everything in different ways, so one gains nothing from waiting for the other.
 jobs:
   build:
-    strategy:
+    # The commit that starts a version ("RustCord 1.2.3: ...") is pushed with its tag, which
+    # builds the same code: once is enough.
+    if: &once ${{ github.event_name != 'push' || github.ref_type == 'tag' || !startsWith(github.event.head_commit.message, 'RustCord 0.') }}
+    strategy: &machines
       fail-fast: false
       matrix:
         include:
@@ -26,12 +59,18 @@ jobs:
           - runner: windows-11-arm
             arch: arm64
     runs-on: ${{ matrix.runner }}
+    env:
+      # Optimising all crates together takes more than half of the build. Only a version's
+      # files need it, and x64's come from the maintainer's PC.
+      CARGO_PROFILE_RELEASE_LTO: ${{ github.ref_type == 'tag' && matrix.arch == 'arm64' && 'thin' || 'off' }}
     steps:
-      - uses: actions/checkout@v7
+      - &checkout
+        uses: actions/checkout@v7
         with:
           persist-credentials: false
 
-      - name: Install NASM
+      - &nasm
+        name: Install NASM
         if: matrix.arch == 'x64'
         # BoringSSL (crates/discord's connection to Discord) builds its assembly
         # with it. (LLVM, for its bindings, is already on GitHub's image.)
@@ -39,14 +78,27 @@ jobs:
           choco install nasm --no-progress -y
           "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
-      - uses: dtolnay/rust-toolchain@stable
+      - &rust
+        uses: dtolnay/rust-toolchain@stable
 
-      - uses: Swatinem/rust-cache@v2
+      - &pack-tighter
+        if: github.event_name == 'workflow_dispatch'
+        uses: ./.github/actions/pack-tighter
+
+      - &cache
+        # The compiled dependencies, kept between runs. Only the runs that build-cache.yml
+        # starts store them: GitHub keeps 10 GB for the whole repository, and copies from every
+        # other run mostly pushed out the ones that were still needed.
+        uses: Swatinem/rust-cache@v2
+        with:
+          # (Cargo doesn't notice a change inside ARM64's CMake file.)
+          key: ${{ hashFiles('packaging/windows-arm64.*') }}
+          save-if: ${{ github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' }}
 
       - name: Check Cargo.lock is up to date
         # build-installer.cmd would quietly update it (a version bump needs
         # that on the maintainer's PC); here it must already match.
-        run: cargo fetch --locked
+        run: cargo fetch --locked --target ${{ matrix.arch == 'arm64' && 'aarch64' || 'x86_64' }}-pc-windows-msvc
 
       - name: Build the installer
         # RustCord, the uninstaller and the setup program, in release mode.
@@ -120,12 +172,35 @@ jobs:
             dist/*-arm64.exe.sha256
           if-no-files-found: error
 
+      - &leave-out-history
+        if: github.event_name == 'workflow_dispatch'
+        uses: ./.github/actions/leave-out-history
+
+  test:
+    if: *once
+    strategy: *machines
+    runs-on: ${{ matrix.runner }}
+    env:
+      # Without debug information the tests build faster and their cache is smaller. A
+      # failed test still says its file and line.
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - *checkout
+      - *nasm
+      - *rust
+      - *pack-tighter
+      - *cache
+
       - name: Test
         shell: cmd
         run: |
           if "${{ matrix.arch }}"=="arm64" call packaging\windows-arm64.cmd
           cargo test --locked --workspace || exit /b 1
           cargo test --locked -p egui-winit || exit /b 1
+          cargo test --locked -p egui --lib || exit /b 1
+          cargo test --locked -p eframe --lib || exit /b 1
+
+      - *leave-out-history
 
   release:
     needs: build

@@ -49,6 +49,8 @@ where
         return;
     };
     log::info!("rpc: serving Rich Presence on {name}");
+    // (Dropped with this task, which hangs up on the games.)
+    let mut games = tokio::task::JoinSet::new();
     let mut next = 1u64;
     loop {
         if let Err(e) = server.connect().await {
@@ -58,7 +60,8 @@ where
             next += 1;
             let (user, on_event) = (user.clone(), on_event.clone());
             let conn = server;
-            tokio::spawn(async move { handle(conn, id, user, on_event).await });
+            while games.try_join_next().is_some() {}
+            games.spawn(async move { handle(conn, id, user, on_event).await });
         }
         server = match ServerOptions::new().create(&name) {
             Ok(s) => s,
@@ -110,6 +113,8 @@ where
         }
     }
     log::info!("rpc: serving Rich Presence on {}", path.display());
+    // (Dropped with this task, which hangs up on the games.)
+    let mut games = tokio::task::JoinSet::new();
     let mut next = 1u64;
     loop {
         match listener.accept().await {
@@ -117,7 +122,8 @@ where
                 let id = next;
                 next += 1;
                 let (user, on_event) = (user.clone(), on_event.clone());
-                tokio::spawn(async move { handle(conn, id, user, on_event).await });
+                while games.try_join_next().is_some() {}
+                games.spawn(async move { handle(conn, id, user, on_event).await });
             }
             Err(e) => {
                 log::warn!("rpc: accept failed: {e}");
@@ -238,6 +244,33 @@ fn activity_type(a: &Value) -> u64 {
 /// The two asset fields that name a picture (the rest are texts and links).
 const IMAGE_KEYS: [&str; 2] = ["large_image", "small_image"];
 
+/// An activity's assets as the gateway takes them: texts and links pass
+/// through, image URLs and asset keys become media-proxy paths and asset IDs
+/// from `assets`. Pictures that aren't in `assets` are left out, as Discord's
+/// client does.
+fn gateway_assets(a: &Value, assets: &HashMap<String, String>) -> Option<Value> {
+    let src = a["assets"].as_object()?;
+    let mut dst = serde_json::Map::new();
+    for (k, v) in src {
+        if !IMAGE_KEYS.contains(&k.as_str()) {
+            // Hover texts, and the links the pictures open.
+            if matches!(k.as_str(), "large_text" | "small_text" | "large_url" | "small_url") && v.is_string() {
+                dst.insert(k.clone(), v.clone());
+            }
+            continue;
+        }
+        let Some(key) = v.as_str().filter(|s| !s.is_empty()) else { continue };
+        // Already what the gateway takes: an asset ID or a media-proxy path.
+        let ready = key.starts_with("mp:") || key.chars().all(|c| c.is_ascii_digit());
+        match (ready, assets.get(key)) {
+            (true, _) => drop(dst.insert(k.clone(), json!(key))),
+            (false, Some(resolved)) => drop(dst.insert(k.clone(), json!(resolved))),
+            (false, None) => {}
+        }
+    }
+    if dst.is_empty() { None } else { Some(Value::Object(dst)) }
+}
+
 /// Turn an RPC activity into a gateway one: the application's name and ID,
 /// timestamps in milliseconds, buttons as labels + `metadata.button_urls`,
 /// and its pictures the way the gateway wants them. A game names a picture
@@ -271,38 +304,68 @@ pub fn to_gateway(client_id: &str, name: &str, a: &Value, assets: &HashMap<Strin
     if !ts.is_empty() {
         out["timestamps"] = Value::Object(ts);
     }
-    if let Some(src) = a["assets"].as_object() {
-        let mut dst = serde_json::Map::new();
-        for (k, v) in src {
-            if !IMAGE_KEYS.contains(&k.as_str()) {
-                // Hover texts, and the links the pictures open.
-                if matches!(k.as_str(), "large_text" | "small_text" | "large_url" | "small_url") && v.is_string() {
-                    dst.insert(k.clone(), v.clone());
-                }
-                continue;
-            }
-            let Some(key) = v.as_str().filter(|s| !s.is_empty()) else { continue };
-            // Already what the gateway takes: an asset ID or a media-proxy path.
-            let ready = key.starts_with("mp:") || key.chars().all(|c| c.is_ascii_digit());
-            match (ready, assets.get(key)) {
-                (true, _) => drop(dst.insert(k.clone(), json!(key))),
-                (false, Some(resolved)) => drop(dst.insert(k.clone(), json!(resolved))),
-                (false, None) => {}
-            }
-        }
-        if !dst.is_empty() {
-            out["assets"] = Value::Object(dst);
-        }
+    if let Some(assets) = gateway_assets(a, assets) {
+        out["assets"] = assets;
     }
-    if let Some(buttons) = a["buttons"].as_array().filter(|b| !b.is_empty()) {
-        let labels: Vec<Value> = buttons.iter().filter_map(|b| b["label"].as_str()).take(2).map(|s| json!(s)).collect();
-        let urls: Vec<Value> = buttons.iter().filter_map(|b| b["url"].as_str()).take(2).map(|s| json!(s)).collect();
-        if !labels.is_empty() && labels.len() == urls.len() {
-            out["buttons"] = Value::Array(labels);
+    if let Some(buttons) = a["buttons"].as_array() {
+        // A button is nothing without both its label and its URL: a partial one is
+        // left out rather than paired with another's half.
+        let (labels, urls): (Vec<&str>, Vec<&str>) = buttons
+            .iter()
+            .filter_map(|b| Some((b["label"].as_str()?, b["url"].as_str()?)))
+            .take(2)
+            .unzip();
+        if !labels.is_empty() {
+            out["buttons"] = json!(labels);
             out["metadata"] = json!({ "button_urls": urls });
         }
     }
     out
+}
+
+/// Turn a CustomRPC activity (Vencord's local Activity shape) into a gateway
+/// one. Unlike a game's RPC activity, it keeps the configured application
+/// name, streaming URL, flags, clickable text links and already-millisecond
+/// timestamps. Its buttons are labels with `metadata.button_urls`, and its
+/// pictures resolve through `assets` like a game's.
+pub fn custom_to_gateway(a: &Value, assets: &HashMap<String, String>) -> Value {
+    let kind = a["type"].as_u64().filter(|t| matches!(t, 0 | 1 | 2 | 3 | 5)).unwrap_or(0);
+    let mut out = serde_json::Map::new();
+    out.insert("application_id".into(), json!(a["application_id"].as_str().unwrap_or("0")));
+    out.insert("name".into(), json!(a["name"].as_str().unwrap_or("")));
+    out.insert("type".into(), json!(kind));
+    for k in ["details", "state", "details_url", "state_url", "url"] {
+        if let Some(v) = a[k].as_str().filter(|s| !s.is_empty()) {
+            out.insert(k.into(), json!(v));
+        }
+    }
+    if let Some(flags) = a["flags"].as_u64() {
+        out.insert("flags".into(), json!(flags));
+    }
+    if let Some(ts) = a["timestamps"].as_object() {
+        let mut copy = serde_json::Map::new();
+        for k in ["start", "end"] {
+            if let Some(v) = ts.get(k).and_then(Value::as_u64) {
+                copy.insert(k.into(), json!(v));
+            }
+        }
+        if !copy.is_empty() {
+            out.insert("timestamps".into(), Value::Object(copy));
+        }
+    }
+    if let Some(assets) = gateway_assets(a, assets) {
+        out.insert("assets".into(), assets);
+    }
+    if let Some(party) = a["party"].as_object().filter(|p| !p.is_empty()) {
+        out.insert("party".into(), Value::Object(party.clone()));
+    }
+    let labels: Vec<Value> = a["buttons"].as_array().into_iter().flatten().filter_map(Value::as_str).take(2).map(|s| json!(s)).collect();
+    let urls: Vec<Value> = a["metadata"]["button_urls"].as_array().into_iter().flatten().filter_map(Value::as_str).take(2).map(|s| json!(s)).collect();
+    if !labels.is_empty() && labels.len() == urls.len() {
+        out.insert("buttons".into(), Value::Array(labels));
+        out.insert("metadata".into(), json!({ "button_urls": urls }));
+    }
+    Value::Object(out)
 }
 
 /// Image URLs an activity uses (they need converting to external assets).
@@ -450,6 +513,87 @@ mod tests {
         assert_eq!(g["metadata"]["button_urls"], json!(["https://example.com/w"]));
         assert_eq!(g["flags"], 1);
         assert_eq!(image_urls(&a), vec!["https://example.com/a.png".to_string()]);
+    }
+
+    #[test]
+    fn rpc_buttons_need_both_a_label_and_a_url() {
+        let assets = HashMap::new();
+        // A label without a URL and a URL without a label don't make a button between them.
+        let split = json!({ "buttons": [{ "label": "One" }, { "url": "https://example.com/two" }] });
+        let g = to_gateway("123", "Some Game", &split, &assets);
+        assert!(g["buttons"].is_null());
+        assert!(g["metadata"]["button_urls"].is_null());
+
+        // An incomplete button is skipped; the complete ones keep their own label and URL, up to two.
+        let mixed = json!({ "buttons": [
+            { "label": "One", "url": "https://example.com/1" },
+            { "label": "Two" },
+            { "label": "Three", "url": "https://example.com/3" },
+            { "label": "Four", "url": "https://example.com/4" },
+        ] });
+        let g = to_gateway("123", "Some Game", &mixed, &assets);
+        assert_eq!(g["buttons"], json!(["One", "Three"]));
+        assert_eq!(g["metadata"]["button_urls"], json!(["https://example.com/1", "https://example.com/3"]));
+    }
+
+    #[test]
+    fn custom_rpc_activity_keeps_its_links_buttons_and_resolves_pictures() {
+        let a = json!({
+            "application_id": "123",
+            "name": "My App",
+            "type": 1,
+            "flags": 1,
+            "details": "Line 1",
+            "details_url": "https://example.com/one",
+            "state": "Line 2",
+            "state_url": "https://example.com/two",
+            "url": "https://twitch.tv/channel",
+            "timestamps": { "start": 1_700_000_000_000u64, "end": 1_700_003_600_000u64 },
+            "assets": {
+                "large_image": "big_asset",
+                "large_text": "Large",
+                "large_url": "https://example.com/big",
+                "small_image": "https://i.imgur.com/abc.png",
+                "small_text": "Small",
+            },
+            "buttons": ["One", "Two"],
+            "metadata": { "button_urls": ["https://example.com/1", "https://example.com/2"] },
+            "party": { "size": [2, 5] },
+        });
+        let mut assets = HashMap::new();
+        assets.insert("big_asset".into(), "555".into());
+        assets.insert("https://i.imgur.com/abc.png".into(), "mp:external/abc".into());
+        let g = custom_to_gateway(&a, &assets);
+        assert_eq!(g["application_id"], "123");
+        assert_eq!(g["name"], "My App");
+        assert_eq!(g["type"], 1);
+        assert_eq!(g["flags"], 1);
+        assert_eq!(g["details"], "Line 1");
+        assert_eq!(g["details_url"], "https://example.com/one");
+        assert_eq!(g["state"], "Line 2");
+        assert_eq!(g["state_url"], "https://example.com/two");
+        assert_eq!(g["url"], "https://twitch.tv/channel");
+        assert_eq!(g["timestamps"], json!({ "start": 1_700_000_000_000u64, "end": 1_700_003_600_000u64 }));
+        assert_eq!(g["assets"]["large_image"], "555");
+        assert_eq!(g["assets"]["large_text"], "Large");
+        assert_eq!(g["assets"]["large_url"], "https://example.com/big");
+        assert_eq!(g["assets"]["small_image"], "mp:external/abc");
+        assert_eq!(g["buttons"], json!(["One", "Two"]));
+        assert_eq!(g["metadata"]["button_urls"], json!(["https://example.com/1", "https://example.com/2"]));
+        assert_eq!(g["party"], json!({ "size": [2, 5] }));
+        // A picture that didn't resolve is left out; mismatched buttons are dropped.
+        let bare = json!({
+            "application_id": "123",
+            "name": "App",
+            "assets": { "large_image": "missing" },
+            "buttons": ["One", "Two"],
+            "metadata": { "button_urls": ["https://example.com/1"] },
+        });
+        let g = custom_to_gateway(&bare, &assets);
+        assert!(g["assets"].is_null());
+        assert!(g["buttons"].is_null());
+        assert_eq!(g["application_id"], "123");
+        assert_eq!(g["name"], "App");
     }
 
     #[tokio::test]

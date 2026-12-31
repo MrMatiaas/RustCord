@@ -1,8 +1,11 @@
 //! Inline audio attachment player (one track at a time, like Discord), and Discord's own
 //! sounds: the call cues (mute, deafen, join, leave…) and the message sound.
 
+mod output;
+
+use std::sync::Mutex;
 use rodio::source::SeekError;
-use rodio::{ChannelCount, Decoder, DeviceSinkBuilder, MixerDeviceSink, Player as Sink, SampleRate, Source};
+use rodio::{ChannelCount, Decoder, Player as Sink, SampleRate, Source};
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::sync::Arc;
@@ -16,10 +19,26 @@ pub fn is_audio(filename: &str, content_type: Option<&str>) -> bool {
     [".mp3", ".wav", ".ogg", ".flac", ".m4a", ".aac"].iter().any(|e| f.ends_with(e))
 }
 
-/// Decode audio bytes. Symphonia can't always sniff a bare MP3 (no ID3 tag, which
+/// Decode audio bytes. A damaged file can make the decoder panic (an MP3 cut off
+/// right after its first frame does), which would close RustCord here.
+fn decode(bytes: Arc<[u8]>) -> Result<Contained<Decoder<Cursor<Arc<[u8]>>>>, String> {
+    crate::net_images::survive_panic("sound", || {
+        let source = decoder(bytes)?;
+        // (It panics here too, over a rate of 0.)
+        match source.sample_rate() {
+            rate if rate > MAX_RATE => Err(format!("{rate} samples a second")),
+            _ => Ok(Contained::new(source)),
+        }
+    })
+}
+
+/// More samples a second than any sound has. (rodio divides a second by them.)
+const MAX_RATE: SampleRate = SampleRate::new(768_000).expect("not 0");
+
+/// Symphonia can't always sniff a bare MP3 (no ID3 tag, which
 /// is how Discord serves soundboard sounds), so retry with format hints.
 /// always pass byte length + seekable so duration + seeking work on MP3s
-fn decode(bytes: Arc<[u8]>) -> Result<Decoder<Cursor<Arc<[u8]>>>, String> {
+fn decoder(bytes: Arc<[u8]>) -> Result<Decoder<Cursor<Arc<[u8]>>>, String> {
     if bytes.is_empty() {
         return Err("empty audio file".into());
     }
@@ -61,6 +80,72 @@ fn open(bytes: Arc<[u8]>) -> Result<Box<dyn Source + Send>, String> {
     match voice::OggOpus::new(&bytes) {
         Some(stream) => Ok(Box::new(OpusSource::new(stream))),
         None => decode(bytes).map(|d| Box::new(d) as Box<dyn Source + Send>),
+    }
+}
+
+/// A sound that ends where its decoder panics. It plays on the audio thread,
+/// which the panic would end, and every new one after it, as the sound stays in
+/// the mixer: RustCord's sounds would be gone until it is started again.
+struct Contained<S> {
+    source: S,
+    broken: bool,
+}
+
+impl<S> Contained<S> {
+    fn new(source: S) -> Self {
+        Self { source, broken: false }
+    }
+
+    /// What `read` gives; nothing once the decoder has panicked.
+    fn read<T>(&mut self, read: impl FnOnce(&mut S) -> Option<T>) -> Option<T> {
+        if self.broken {
+            return None;
+        }
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read(&mut self.source))).unwrap_or_else(|_| {
+            self.broken = true;
+            log::warn!("audio: the decoder crashed in the middle of a sound, which ends there");
+            None
+        })
+    }
+
+    /// What the decoder says about its sound, which can change on the way;
+    /// `otherwise` where it panics over that.
+    fn ask<T>(&self, about: impl FnOnce(&S) -> T, otherwise: T) -> T {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| about(&self.source))).unwrap_or(otherwise)
+    }
+}
+
+impl<S: Source> Iterator for Contained<S> {
+    type Item = f32;
+
+    fn next(&mut self) -> Option<f32> {
+        self.read(S::next)
+    }
+}
+
+impl<S: Source> Source for Contained<S> {
+    fn current_span_len(&self) -> Option<usize> {
+        if self.broken {
+            Some(0)
+        } else {
+            self.source.current_span_len()
+        }
+    }
+
+    fn channels(&self) -> ChannelCount {
+        self.ask(S::channels, ChannelCount::MIN)
+    }
+
+    fn sample_rate(&self) -> SampleRate {
+        self.ask(S::sample_rate, MAX_RATE).min(MAX_RATE)
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        self.source.total_duration()
+    }
+
+    fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
+        self.read(|source| Some(source.try_seek(pos))).unwrap_or(Err(SeekError::NotSupported { underlying_source: "a damaged sound" }))
     }
 }
 
@@ -148,7 +233,23 @@ pub fn waveform_bars(waveform: &str, bars: usize) -> Vec<f32> {
 pub struct Playing {
     pub url: String,
     sink: Sink,
+    position: Arc<Mutex<Position>>,
     pub duration: Option<Duration>,
+}
+
+// Player::try_seek waits for the device callback, which may have stopped.
+// Pass just the latest request to the decoder instead, even while paused.
+#[derive(Default)]
+struct Position {
+    at: Duration,
+    seek: Option<Duration>,
+}
+
+impl Playing {
+    fn position(&self) -> Duration {
+        let pos = self.position.lock().unwrap_or_else(|e| e.into_inner());
+        pos.seek.unwrap_or(pos.at)
+    }
 }
 
 /// The speakers are let go this long after the last sound stopped: an open
@@ -159,7 +260,7 @@ const CACHE_BYTES: usize = 32 << 20;
 
 #[derive(Default)]
 pub struct AudioPlayer {
-    output: Option<MixerDeviceSink>,
+    output: Option<output::Output>,
     /// Sounds started and left to play out (cues, the soundboard): kept to
     /// know when the output falls quiet.
     effects: Vec<(Option<u64>, Sink)>,
@@ -188,6 +289,16 @@ pub struct AudioPlayer {
     /// The looping call sound (outgoing "calling" or incoming "ringing").
     ring: Option<(Cue, Sink)>,
 }
+
+/// Whether RustCord can play a file, and why not.
+pub fn playable(bytes: Arc<[u8]>) -> Result<(), String> {
+    open(bytes).map(drop)
+}
+
+/// Whose effect a message sound of your own is: nobody's (no account is 0).
+const OWN_SOUND: u64 = 0;
+/// And a spoken line's (no account is 1 either).
+const SPOKEN: u64 = 1;
 
 /// The sounds Discord's client plays, when it plays them. They are Discord's own files,
 /// fetched from Discord (`discord.com/assets`) once and cached; they are not part of
@@ -246,7 +357,7 @@ impl Cue {
         Cue::Ringing,
     ];
 
-    /// Every sound RustCord plays: the voice cues above and the message sound.
+    /// The voice cues above and the default message sound.
     pub const FILES: [Cue; 18] = {
         let mut files = [Cue::Message; 18];
         let mut i = 0;
@@ -326,15 +437,19 @@ impl Cue {
         })
     }
 
-    /// The cue whose sound file `url` is.
-    pub fn from_url(url: &str) -> Option<Cue> {
-        Cue::FILES.into_iter().find(|c| c.url() == url)
+    // Both message sounds share the same volume control.
+    fn sounds() -> impl Iterator<Item = (&'static str, String)> {
+        Cue::FILES.into_iter().map(|c| (c.name(), c.url()))
+            .chain(std::iter::once(("message3", "https://discord.com/assets/4f53c2f31ea0cdd8.mp3".to_owned())))
     }
 
-    /// Where the downloaded sound is kept.
-    fn file(self) -> Option<std::path::PathBuf> {
-        crate::paths::cache_dir().map(|d| d.join("sounds").join(format!("{}.mp3", self.asset().0)))
+    pub fn from_url(url: &str) -> Option<&'static str> {
+        Self::sounds().find(|(_, u)| u == url).map(|(name, _)| name)
     }
+}
+
+fn sound_file(name: &str) -> Option<std::path::PathBuf> {
+    crate::paths::cache_dir().map(|d| d.join("sounds").join(format!("{name}.mp3")))
 }
 
 /// A media player's volume: where its slider is (0 to 1) and whether it's
@@ -397,7 +512,7 @@ impl AudioPlayer {
             Some(p) if !p.sink.empty() => TrackState {
                 playing: !p.sink.is_paused(),
                 loading,
-                position: p.sink.get_pos(),
+                position: p.position(),
                 duration: p.duration,
             },
             Some(p) => TrackState { playing: false, loading, position: Duration::ZERO, duration: p.duration },
@@ -419,30 +534,29 @@ impl AudioPlayer {
             old.sink.stop();
         }
 
-        if self.output.is_none() {
-            let mut out = DeviceSinkBuilder::open_default_sink()
-                .map_err(|e| crate::i18n::trf("No audio output device: {e}", &[("e", &e)]))?;
-            out.log_on_drop(false);
-            self.output = Some(out);
-        }
-
-        let output = self.output.as_ref().expect("output initialised");
+        let output = self.open_output().ok_or_else(|| crate::i18n::tr("No audio output device"))?;
 
         let source = open(bytes).map_err(|e| crate::i18n::trf("Can't play this file: {e}", &[("e", &e)]))?;
         let duration = source.total_duration();
 
-        let sink = Sink::connect_new(output.mixer());
+        let sink = Sink::connect_new(&output);
         sink.set_volume(self.volume(url).gain());
-        sink.append(source);
-        sink.play(); // force start - connect_new can leave it paused on first open
-        // Parked when the speakers closed: on from where it was.
-        if let Some((_, at, _)) = self.parked.take().filter(|(u, _, _)| u == url) {
-            let _ = sink.try_seek(at);
-        }
+        let seek = self.parked.take().filter(|(u, _, _)| u == url).map(|(_, at, _)| at);
+        let position = Arc::new(Mutex::new(Position { at: Duration::ZERO, seek }));
+        let read = position.clone();
+        sink.append(source.track_position().periodic_access(Duration::from_millis(5), move |source| {
+            let seek = read.lock().unwrap_or_else(|e| e.into_inner()).seek.take();
+            if let Some(at) = seek {
+                let _ = source.try_seek(at);
+            }
+            read.lock().unwrap_or_else(|e| e.into_inner()).at = source.get_pos();
+        }));
+        sink.play();
 
         self.current = Some(Playing {
             url: url.to_string(),
             sink,
+            position,
             duration,
         });
         if let Some((_, fraction)) = self.start_at.take().filter(|(u, _)| u == url) {
@@ -453,21 +567,11 @@ impl AudioPlayer {
         Ok(())
     }
 
-    /// A paused sink playing `source` (a video's sound, decoded as it plays).
-    pub fn open_source_sink<S>(&mut self, source: S) -> Result<Sink, String>
-    where
-        S: Source + Send + 'static,
-    {
-        if self.output.is_none() {
-            let mut out = DeviceSinkBuilder::open_default_sink().map_err(|e| crate::i18n::trf("No audio output device: {e}", &[("e", &e)]))?;
-            out.log_on_drop(false);
-            self.output = Some(out);
-        }
-        let output = self.output.as_ref().expect("output initialised");
-        let sink = Sink::connect_new(output.mixer());
+    /// Only hand over the video decoder once the speakers are ready.
+    pub fn video_sink(&mut self) -> Option<Sink> {
+        let sink = Sink::connect_new(&self.open_output()?);
         sink.pause();
-        sink.append(source);
-        Ok(sink)
+        Some(sink)
     }
 
     /// Remember a downloaded audio file. Only the last few are kept: each
@@ -528,7 +632,7 @@ impl AudioPlayer {
 
         if let Some(p) = self.current.as_ref().filter(|p| p.url == url) {
             if let Some(d) = p.duration {
-                let _ = p.sink.try_seek(d.mul_f32(fraction));
+                p.position.lock().unwrap_or_else(|e| e.into_inner()).seek = Some(d.mul_f32(fraction));
             }
         }
     }
@@ -548,13 +652,27 @@ impl AudioPlayer {
         self.remembered
     }
 
+    /// Changing the mixer explicitly overrides individual players, including
+    /// those drawn earlier in the chat and the track currently playing.
+    pub fn mix_media(&mut self, level: f32) {
+        self.players.get_mut().clear();
+        let level = level.clamp(0.0, 1.0);
+        self.remembered = MediaVolume {
+            level: if level > 0.0 { level } else { self.remembered.level },
+            muted: level <= 0.0,
+        };
+        if let Some(p) = &self.current {
+            p.sink.set_volume(self.remembered.gain());
+        }
+    }
+
     /// Mute or unmute the player for `url` (only that one).
     pub fn toggle_mute(&mut self, url: &str) {
         let mut v = self.volume(url);
-        v.muted = !v.muted;
+        v.muted = !v.silent();
         // Unmuted at the bottom of the slider: back up, or nothing would play.
         if !v.muted && v.level <= 0.0 {
-            v.level = 1.0;
+            v.level = if self.remembered.level > 0.0 { self.remembered.level } else { 1.0 };
         }
         self.set_player_volume(url, v);
     }
@@ -581,30 +699,21 @@ impl AudioPlayer {
     }
 
     /// Keep a soundboard sound's sender so muting them stops it immediately.
-    pub fn play_user_effect(&mut self, bytes: Arc<[u8]>, volume: f32, user: Option<u64>) {
-        if self.output.is_none() {
-            match DeviceSinkBuilder::open_default_sink() {
-                Ok(mut out) => {
-                    out.log_on_drop(false);
-                    self.output = Some(out);
-                }
-                Err(e) => {
-                    log::warn!("soundboard: no audio output: {e}");
-                    return;
-                }
-            }
-        }
-        let Some(output) = self.output.as_ref() else { return };
+    pub fn play_user_effect(&mut self, bytes: Arc<[u8]>, volume: f32, user: Option<u64>) -> Option<Duration> {
+        let output = self.open_output()?;
         match open(bytes.clone()) {
             Ok(source) => {
-                let sink = Sink::connect_new(output.mixer());
+                let sink = Sink::connect_new(&output);
                 sink.set_volume(volume.clamp(0.0, 2.0));
+                let duration = source.total_duration().unwrap_or(Duration::from_secs(2));
                 sink.append(source);
                 self.effects.push((user, sink));
+                Some(duration)
             }
             Err(e) => {
                 let magic: String = bytes.iter().take(12).map(|b| if b.is_ascii_graphic() { *b as char } else { '.' }).collect();
                 log::warn!("soundboard: can't decode the sound ({} bytes, starts {magic:?}): {e}", bytes.len());
+                None
             }
         }
     }
@@ -624,16 +733,15 @@ impl AudioPlayer {
     /// Load Discord's cached sounds; returns the URLs of those still to download.
     pub fn load_cues(&mut self) -> Vec<String> {
         let mut missing = Vec::new();
-        for cue in Cue::FILES {
-            let name = cue.asset().0;
+        for (name, url) in Cue::sounds() {
             if self.cue_sounds.contains_key(name) {
                 continue;
             }
-            match cue.file().and_then(|p| std::fs::read(p).ok()).filter(|b| b.len() > 256) {
+            match sound_file(name).and_then(|p| std::fs::read(p).ok()).filter(|b| b.len() > 256) {
                 Some(bytes) => {
                     self.cue_sounds.insert(name, Arc::from(bytes));
                 }
-                None if !missing.contains(&cue.url()) => missing.push(cue.url()),
+                None if !missing.contains(&url) => missing.push(url),
                 None => {}
             }
         }
@@ -641,34 +749,24 @@ impl AudioPlayer {
     }
 
     /// A sound arrived from Discord: use it from now on and keep it on disk.
-    pub fn cue_downloaded(&mut self, cue: Cue, bytes: Arc<[u8]>) {
+    pub fn cue_downloaded(&mut self, name: &'static str, bytes: Arc<[u8]>) {
         if decode(bytes.clone()).is_err() {
-            log::warn!("voice cue: Discord's {} sound didn't decode; it stays silent", cue.asset().0);
+            log::warn!("voice cue: Discord's {} sound didn't decode; it stays silent", name);
             return;
         }
-        if let Some(path) = cue.file() {
+        if let Some(path) = sound_file(name) {
             if let Some(dir) = path.parent() {
                 let _ = std::fs::create_dir_all(dir);
             }
             let _ = std::fs::write(path, &bytes[..]);
         }
-        self.cue_sounds.insert(cue.asset().0, bytes);
+        self.cue_sounds.insert(name, bytes);
     }
 
-    fn open_output(&mut self) -> Option<&MixerDeviceSink> {
-        if self.output.is_none() {
-            match DeviceSinkBuilder::open_default_sink() {
-                Ok(mut out) => {
-                    out.log_on_drop(false);
-                    self.output = Some(out);
-                }
-                Err(e) => {
-                    log::warn!("voice cue: no audio output: {e}");
-                    return None;
-                }
-            }
-        }
-        self.output.as_ref()
+    fn open_output(&mut self) -> Option<rodio::mixer::Mixer> {
+        let output = self.output.get_or_insert_with(output::Output::default);
+        output.refresh();
+        output.available().then(|| output.mixer.clone())
     }
 
     /// Play one of Discord's sounds on the system's default speakers. Independent of the
@@ -676,15 +774,59 @@ impl AudioPlayer {
     /// Silent until Discord's file has been downloaded.
     /// `volume`: the output volume (1.0 = 100 %).
     pub fn cue(&mut self, cue: Cue, volume: f32) {
+        self.play_cue(cue.name(), cue.gain(volume));
+    }
+
+    pub fn message(&mut self, reading: bool, volume: f32) {
+        self.play_cue(if reading { "message3" } else { Cue::Message.name() }, Cue::Message.gain(volume));
+    }
+
+    fn play_cue(&mut self, name: &str, volume: f32) {
         if volume <= 0.0 {
             return;
         }
-        let Some(decoder) = self.cue_sounds.get(cue.asset().0).cloned().and_then(|bytes| decode(bytes).ok()) else { return };
+        let Some(decoder) = self.cue_sounds.get(name).cloned().and_then(|bytes| decode(bytes).ok()) else { return };
         let Some(output) = self.open_output() else { return };
-        let sink = Sink::connect_new(output.mixer());
-        sink.set_volume(cue.gain(volume));
+        let sink = Sink::connect_new(&output);
+        sink.set_volume(volume);
         sink.append(decoder);
         self.effects.push((None, sink));
+    }
+
+    /// A message sound of your own: its first ten seconds, in place of the
+    /// one still playing. `volume`: as it should be heard.
+    pub fn own_sound(&mut self, bytes: Arc<[u8]>, volume: f32) {
+        if volume <= 0.0 {
+            return;
+        }
+        let Ok(source) = open(bytes) else { return };
+        let Some(output) = self.open_output() else { return };
+        let sink = Sink::connect_new(&output);
+        sink.set_volume(volume);
+        sink.append(source.take_duration(Duration::from_secs(10)));
+        if let Some(i) = self.effects.iter().position(|(user, _)| *user == Some(OWN_SOUND)) {
+            self.effects.remove(i).1.stop();
+        }
+        self.effects.push((Some(OWN_SOUND), sink));
+    }
+
+    /// A spoken line, after the ones still being said: left out when enough of
+    /// them wait already.
+    pub fn say(&mut self, wav: Arc<[u8]>, volume: f32) {
+        let volume = volume.clamp(0.0, 2.0);
+        let Ok(source) = open(wav) else { return };
+        if let Some((_, sink)) = self.effects.iter().find(|(user, sink)| *user == Some(SPOKEN) && !sink.empty()) {
+            sink.set_volume(volume);
+            if sink.len() <= crate::narrator::WAITING {
+                sink.append(source);
+            }
+            return;
+        }
+        let Some(output) = self.open_output() else { return };
+        let sink = Sink::connect_new(&output);
+        sink.set_volume(volume);
+        sink.append(source);
+        self.effects.push((Some(SPOKEN), sink));
     }
 
     /// The looping call sound that should be playing now (`None`: silence). Cheap to call
@@ -704,7 +846,7 @@ impl AudioPlayer {
         let Some(cue) = cue else { return };
         let Some(decoder) = self.cue_sounds.get(cue.asset().0).cloned().and_then(|bytes| decode(bytes).ok()) else { return };
         let Some(output) = self.open_output() else { return };
-        let sink = Sink::connect_new(output.mixer());
+        let sink = Sink::connect_new(&output);
         sink.set_volume(cue.gain(volume));
         sink.append(decoder.repeat_infinite());
         self.ring = Some((cue, sink));
@@ -720,9 +862,10 @@ impl AudioPlayer {
         self.effects.retain(|(_, s)| !s.empty());
         let playing = self.current.as_ref().is_some_and(|p| !p.sink.empty() && !p.sink.is_paused());
         let busy = others || playing || self.ring.is_some() || !self.effects.is_empty() || self.waiting_for.is_some();
-        if self.output.is_none() || busy {
+        let output = self.output.as_mut()?;
+        if busy {
             self.quiet_since = None;
-            return None;
+            return Some(output.refresh());
         }
         let quiet = self.quiet_since.get_or_insert_with(Instant::now).elapsed();
         if quiet < OUTPUT_IDLE {
@@ -730,7 +873,8 @@ impl AudioPlayer {
         }
         if let Some(p) = self.current.take_if(|p| !p.sink.empty()) {
             // Paused: parked here, and played on from here (see `start`).
-            self.parked = Some((p.url, p.sink.get_pos(), p.duration));
+            let at = p.position();
+            self.parked = Some((p.url, at, p.duration));
         }
         self.output = None;
         self.quiet_since = None;
@@ -813,6 +957,66 @@ mod tests {
         assert_eq!(audio.effects.iter().map(|(user, _)| *user).collect::<Vec<_>>(), [Some(8), None]);
     }
 
+    #[test]
+    fn a_damaged_file_cant_be_played_and_nothing_else_happens() {
+        // An MP3 with nothing but the frame that describes it.
+        let mut mp3 = vec![0xff, 0xfb, 0x90, 0x00];
+        mp3.resize(4 + 32, 0);
+        mp3.extend(b"Info");
+        mp3.resize(417, 0);
+        assert!(playable(mp3.into()).is_err());
+
+        // And a WAV file with a rate no sound has.
+        let wav = |rate: u32| {
+            let mut file = b"RIFF\x34\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0".to_vec();
+            file.extend(rate.to_le_bytes());
+            file.extend(rate.wrapping_mul(2).to_le_bytes());
+            file.extend(b"\x02\0\x10\0data\x10\0\0\0");
+            file.extend([1; 16]);
+            playable(file.into())
+        };
+        assert_eq!(wav(48_000), Ok(()));
+        assert!(wav(0).is_err() && wav(4_000_000_000).is_err());
+    }
+
+    #[test]
+    fn a_sound_that_breaks_in_the_middle_ends_alone() {
+        struct Breaks(u32);
+        impl Iterator for Breaks {
+            type Item = f32;
+            fn next(&mut self) -> Option<f32> {
+                self.0 += 1;
+                assert!(self.0 <= 100, "(meant to panic)");
+                Some(0.25)
+            }
+        }
+        impl Source for Breaks {
+            fn current_span_len(&self) -> Option<usize> {
+                None
+            }
+            fn channels(&self) -> ChannelCount {
+                ChannelCount::new(2).unwrap()
+            }
+            fn sample_rate(&self) -> SampleRate {
+                assert!(self.0 <= 100, "(meant to panic)");
+                SampleRate::new(48_000).unwrap()
+            }
+            fn total_duration(&self) -> Option<Duration> {
+                None
+            }
+        }
+        let mut broken = Contained::new(Breaks(100));
+        assert_eq!((broken.next(), broken.next(), broken.current_span_len()), (None, None, Some(0)));
+        assert_eq!(broken.sample_rate(), MAX_RATE);
+
+        let (channels, rate) = (Breaks(0).channels(), Breaks(0).sample_rate());
+        let (mixer, heard) = rodio::mixer::mixer(channels, rate);
+        mixer.add(Contained::new(Breaks(0)));
+        mixer.add(rodio::buffer::SamplesBuffer::new(channels, rate, vec![0.5; 300]));
+        let heard: Vec<f32> = heard.collect();
+        assert_eq!(heard.len(), 300);
+        assert!(heard[..100].iter().all(|s| *s == 0.75) && heard[100..].iter().all(|s| *s == 0.5));
+    }
 
     #[test]
     fn a_waveform_is_drawn_with_as_many_bars_as_fit() {
@@ -843,10 +1047,11 @@ mod tests {
             let hash = cue.asset().1;
             assert!(hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()), "{cue:?}");
             assert!(cue.url().starts_with("https://discord.com/assets/") && cue.url().ends_with(".mp3"));
-            assert_eq!(Cue::from_url(&cue.url()).map(|c| c.asset()), Some(cue.asset()));
+            assert_eq!(Cue::from_url(&cue.url()), Some(cue.name()));
         }
         assert_eq!(Cue::FILES[..Cue::ALL.len()], Cue::ALL);
-        assert_eq!(Cue::from_url(&Cue::Message.url()), Some(Cue::Message));
+        assert_eq!(Cue::from_url(&Cue::Message.url()), Some("message1"));
+        assert_eq!(Cue::from_url("https://discord.com/assets/4f53c2f31ea0cdd8.mp3"), Some("message3"));
         assert_eq!(Cue::from_url("https://discord.com/assets/other.mp3"), None);
     }
 
@@ -929,6 +1134,18 @@ mod tests {
     }
 
     #[test]
+    fn mixer_reaches_existing_players_and_keeps_the_last_audible_level() {
+        let mut audio = AudioPlayer::default();
+        audio.set_level("one", 0.7);
+        audio.toggle_mute("two");
+        audio.mix_media(0.4);
+        assert_eq!(audio.volume("one"), MediaVolume { level: 0.4, muted: false });
+        assert_eq!(audio.volume("two"), audio.volume("three"));
+        audio.mix_media(0.0);
+        assert_eq!(audio.volume("one"), MediaVolume { level: 0.4, muted: true });
+    }
+
+    #[test]
     fn each_player_keeps_its_own_volume() {
         let mut a = AudioPlayer::with_volume(MediaVolume { level: 0.8, muted: false });
         // Muting one of a message's files leaves the others as they were.
@@ -945,6 +1162,8 @@ mod tests {
         a.set_level("two.mp3", 0.0);
         assert!(a.volume("two.mp3").silent());
         assert_eq!(a.remembered, MediaVolume { level: 0.5, muted: true });
+        a.toggle_mute("two.mp3");
+        assert_eq!(a.volume("two.mp3"), MediaVolume { level: 0.5, muted: false });
         // Discord's curve: half way up is about 14 % of full volume.
         assert!((MediaVolume { level: 0.5, muted: false }.gain() - 0.1436).abs() < 0.001);
     }

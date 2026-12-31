@@ -48,7 +48,7 @@ impl Social {
             let user = r.user.as_ref().or_else(|| store.users.get(&r.id));
             list.insert(r.id.0, user.map_or_else(|| r.id.to_string(), |u| u.display_name().to_string()));
         }
-        for c in store.channels.values().filter(|c| c.kind == channel_kind::GROUP_DM) {
+        for c in store.channels.private().filter(|c| c.kind == channel_kind::GROUP_DM) {
             out.groups.insert(c.id.0, store.label(c));
         }
         // (A server you are only previewing isn't one of yours.)
@@ -206,7 +206,7 @@ impl RustCord {
         let quiet = !self.prefs.desktop_notifications || self.store.my_status == "dnd" || self.prefs.streaming_hides(|p| p.streamer_no_notifications);
         if !quiet && !self.ctx.input(|i| i.focused) {
             // (Nothing to open: a click only brings the window forward.)
-            crate::tray::notify(crate::tray::Notification { title: tr("Friends and servers").into(), text: lines.join("\n"), avatar: None, target: None });
+            crate::tray::notify(crate::tray::Notification { title: tr("Friends and servers").into(), text: lines.join("\n"), ..Default::default() });
         }
         for line in lines {
             self.toast(line, false);

@@ -5,7 +5,8 @@
 //! `discord.com/invite/<code>` and `discordapp.com/invite/<code>` (also on
 //! canary. and ptb., with or without "www."), not inside code, ten at most,
 //! with the event, channel and message a link names kept with its code.
-//! Each message is read once, and again only after an edit.
+//! Each message is read once, and again only after an edit (its gift links,
+//! `gifts`, with them).
 //!
 //! Looking them up: only for the loaded messages of the open channel and the
 //! thread open beside it, by Discord web's rules for message invites
@@ -33,6 +34,12 @@ pub const USER_BANNED: u64 = 40007;
 pub const TOO_MANY_USER_GUILDS: u64 = 30001;
 /// "This server is at capacity".
 pub const GUILD_AT_CAPACITY: u64 = 30019;
+/// "Unknown Message". To a join it is no message's fault: Discord answers it
+/// when its own checks stop the account, and often ends the login right after
+/// (#643).
+pub const UNKNOWN_MESSAGE: u64 = 10008;
+/// How long after a join Discord stopped an ended login is put down to it.
+const STOPPED_JOIN_ENDS_LOGIN: Duration = Duration::from_secs(60);
 
 // ---- finding invites in text ------------------------------------------------
 
@@ -866,6 +873,8 @@ struct Parsed {
     edited: Option<String>,
     own: Codes,
     forwarded: Codes,
+    /// Its gift links' codes (`gifts::codes_of`).
+    gifts: Codes,
 }
 
 /// Messages read at most before the reading is started over (search
@@ -891,6 +900,8 @@ pub struct Invites {
     pub joining: HashSet<String>,
     /// Joined: open this server (at this channel) once it arrives.
     pub open_when_joined: Option<(Id, Option<Id>)>,
+    /// When Discord last stopped the account from joining a server.
+    pub stopped_at: Option<Instant>,
 }
 
 /// The invite window (Discord's invite modal).
@@ -910,12 +921,28 @@ impl Invites {
         Invites { resolver: Resolver::with_failures(failed, wall_ms), dirty: true, ..Default::default() }
     }
 
+    /// Whether a login that ended at `now` ended because Discord stopped the
+    /// account from joining a server moments before. Asked once: the next
+    /// login starts afresh.
+    pub fn stopped_before(&mut self, now: Instant) -> bool {
+        self.stopped_at.take().is_some_and(|t| now.saturating_duration_since(t) < STOPPED_JOIN_ENDS_LOGIN)
+    }
+
     /// The invites in a message's text and in what it forwards (each read
     /// once, again after an edit).
     pub fn of(&self, m: &Message) -> (Codes, Codes) {
+        self.read(m, |p| (p.own.clone(), p.forwarded.clone()))
+    }
+
+    /// The codes of a message's gift links (read with its invites).
+    pub fn gifts_of(&self, m: &Message) -> Codes {
+        self.read(m, |p| p.gifts.clone())
+    }
+
+    fn read<R>(&self, m: &Message, take: impl FnOnce(&Parsed) -> R) -> R {
         let mut parsed = self.parsed.borrow_mut();
         if let Some(p) = parsed.get(&m.id).filter(|p| p.len == m.content.len() && p.edited == m.edited_timestamp) {
-            return (p.own.clone(), p.forwarded.clone());
+            return take(p);
         }
         if parsed.len() >= MOST_PARSED {
             parsed.clear();
@@ -930,23 +957,29 @@ impl Invites {
             }
         }
         let rc = |v: Vec<String>| (!v.is_empty()).then(|| Rc::from(v));
-        let p = Parsed { len: m.content.len(), edited: m.edited_timestamp.clone(), own: rc(own), forwarded: rc(forwarded) };
-        let out = (p.own.clone(), p.forwarded.clone());
+        let p = Parsed { len: m.content.len(), edited: m.edited_timestamp.clone(), own: rc(own), forwarded: rc(forwarded), gifts: rc(crate::gifts::codes_of(m)) };
+        let out = take(&p);
         parsed.insert(m.id, p);
         out
     }
 
     /// Ask for the invites of these channels' loaded messages, when they or
-    /// their messages changed.
-    pub fn watch<'a>(&mut self, channels: (Option<Id>, Option<Id>), messages: impl Iterator<Item = &'a Message>) {
+    /// their messages changed; then also the gifts in them.
+    pub fn watch<'a>(&mut self, channels: (Option<Id>, Option<Id>), messages: impl Iterator<Item = &'a Message>) -> Option<Vec<crate::gifts::Seen>> {
         if !self.dirty && channels == self.watching {
-            return;
+            return None;
         }
         self.dirty = false;
         self.watching = channels;
         let mut keys: Vec<String> = Vec::new();
+        let mut gifts: Vec<crate::gifts::Seen> = Vec::new();
         for m in messages {
-            let (own, forwarded) = self.of(m);
+            let (own, forwarded, codes) = self.read(m, |p| (p.own.clone(), p.forwarded.clone(), p.gifts.clone()));
+            for code in codes.iter().flat_map(|v| v.iter()) {
+                if !gifts.iter().any(|g| g.code == *code) {
+                    gifts.push(crate::gifts::Seen { code: code.clone(), channel: m.channel_id, author: m.author.id, custom: m.kind == crate::gifts::CUSTOM_GIFT });
+                }
+            }
             for k in own.iter().chain(forwarded.iter()).flat_map(|v| v.iter()) {
                 if !keys.contains(k) {
                     keys.push(k.clone());
@@ -954,6 +987,7 @@ impl Invites {
             }
         }
         self.resolver.want(&keys);
+        Some(gifts)
     }
 }
 
@@ -1149,6 +1183,20 @@ mod tests {
         assert_eq!(click(Some(&State::Resolved(Box::new(gdm.clone()))), false, no, none, yes), Click::GoThere);
         assert_eq!(click(Some(&State::Resolved(Box::new(gdm))), false, no, none, no), Click::Window);
         assert_eq!(click(None, true, yes, none, no), Click::Nothing);
+    }
+
+    #[test]
+    fn a_login_ended_right_after_a_stopped_join_is_put_down_to_it_once() {
+        let mut inv = Invites::default();
+        let now = Instant::now();
+        assert!(!inv.stopped_before(now));
+        // Issue #643's log: the login ended 7 s after the join was refused.
+        inv.stopped_at = Some(now);
+        assert!(inv.stopped_before(now + Duration::from_secs(7)));
+        assert!(!inv.stopped_before(now + Duration::from_secs(8)));
+        // An hour later it is something else.
+        inv.stopped_at = Some(now);
+        assert!(!inv.stopped_before(now + Duration::from_secs(3600)));
     }
 
     #[test]

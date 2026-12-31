@@ -1,17 +1,20 @@
 //! The Quick Switcher (Ctrl+K), as Discord web's QuickSwitcherStore fills
 //! it: with nothing typed, your previous channels, drafts, mentions and the
 //! open server's unread channels; `@`, `#`, `!` and `*` first search only
-//! users, text channels, voice channels or servers.
+//! users, text channels, voice channels or servers. `>` first turns it into
+//! the command palette (`palette.rs`).
 
 use super::paint_avatar;
 use crate::app::RustCord;
 use crate::store::ChannelRow;
 use crate::style::{bold_font, icon, icon_font};
-use discord::model::{channel_kind, Id};
+use discord::model::{channel_kind, Channel, Guild, Id, User};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Frame, Key, Rect, RichText, Sense, TextEdit};
 
 /// Where the quick switcher keeps its highlighted result.
 const SWITCHER_SEL: &str = "switcher_sel";
+/// Its text box.
+const SWITCHER_EDIT: &str = "switcher_edit";
 /// Channels remembered for "Previous Channels" (Discord keeps 8).
 pub const HISTORY_LEN: usize = 8;
 /// The most results shown.
@@ -24,6 +27,7 @@ enum Mode {
     Text,
     Voice,
     Servers,
+    Commands,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -32,6 +36,7 @@ enum Target {
     Voice(Id),
     User(Id),
     Guild(Id),
+    Command(super::palette::Cmd),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -40,6 +45,24 @@ enum Look {
     Hash,
     Voice,
     Thread,
+    /// A command's icon, named as Settings' sidebar names its icons.
+    Icon(&'static str),
+}
+
+impl Mode {
+    /// Is a channel of this kind looked for? (The picked mode's own; with
+    /// none picked, everything you can open.)
+    fn offers(self, kind: u8) -> bool {
+        let private = matches!(kind, channel_kind::DM | channel_kind::GROUP_DM);
+        let read = !private && (channel_kind::is_text(kind) || channel_kind::is_forum(kind));
+        match self {
+            Self::All => read || private || channel_kind::is_voice(kind),
+            Self::Users => kind == channel_kind::DM,
+            Self::Text => read,
+            Self::Voice => channel_kind::is_voice(kind),
+            Self::Servers | Self::Commands => false,
+        }
+    }
 }
 
 /// One row: a section header, or somewhere to go.
@@ -47,6 +70,16 @@ enum Look {
 enum Row {
     Header(String),
     Item { label: String, sub: String, avatar: Option<String>, look: Look, to: Target },
+}
+
+impl Row {
+    fn person(u: &User) -> Self {
+        Self::Item { label: crate::streamer::name(u).into_owned(), sub: crate::streamer::username(u).into_owned(), avatar: Some(u.avatar_or_default(64)), look: Look::Avatar, to: Target::User(u.id) }
+    }
+
+    fn server(g: &Guild) -> Self {
+        Self::Item { label: g.name.clone(), sub: crate::i18n::tr("Server").to_string(), avatar: g.icon_url(64), look: Look::Avatar, to: Target::Guild(g.id) }
+    }
 }
 
 /// The open switcher: what's typed and its rows (worked out again only when
@@ -57,12 +90,20 @@ pub struct Switcher {
     rows: Option<(String, Vec<Row>)>,
 }
 
+impl Switcher {
+    /// It's the command palette at the moment.
+    pub(super) fn commands(&self) -> bool {
+        mode_of(self.query.trim_start()).0 == Mode::Commands
+    }
+}
+
 fn mode_of(q: &str) -> (Mode, &str) {
     match q.chars().next() {
         Some('@') => (Mode::Users, &q[1..]),
         Some('#') => (Mode::Text, &q[1..]),
         Some('!') => (Mode::Voice, &q[1..]),
         Some('*') => (Mode::Servers, &q[1..]),
+        Some('>') => (Mode::Commands, &q[1..]),
         _ => (Mode::All, q),
     }
 }
@@ -106,6 +147,18 @@ impl RustCord {
         self.switcher = Some(Switcher::default());
     }
 
+    /// Open it as the command palette: with `>` typed, ready for the rest.
+    pub(super) fn open_commands(&mut self, ctx: &egui::Context) {
+        self.open_switcher(ctx);
+        if let Some(s) = &mut self.switcher {
+            s.query = ">".into();
+        }
+        let id = egui::Id::new(SWITCHER_EDIT);
+        let mut state = egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
+        state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(1))));
+        state.store(ctx, id);
+    }
+
     /// Closes the quick switcher, forgetting its highlighted result.
     pub fn close_switcher(&mut self, ctx: &egui::Context) {
         self.switcher = None;
@@ -147,6 +200,21 @@ impl RustCord {
         };
         let to = if look == Look::Voice { Target::Voice(id) } else { Target::Channel(id) };
         Some(Row::Item { label, sub, avatar, look, to })
+    }
+
+    /// The channel, server or person with this ID, if you can go there.
+    fn switcher_named(&self, ctx: &egui::Context, mode: Mode, id: Id) -> Option<Row> {
+        if let Some(c) = self.store.channels.get(&id) {
+            return if mode.offers(c.kind) { self.channel_row(ctx, id) } else { None };
+        }
+        if let Some(g) = self.store.guilds.get(&id) {
+            return matches!(mode, Mode::All | Mode::Servers).then(|| Row::server(&g.guild));
+        }
+        let me = self.store.me.as_ref().map(|me| me.id);
+        let user = self.store.users.get(&id).filter(|_| matches!(mode, Mode::All | Mode::Users) && Some(id) != me)?;
+        let with = |c: &Channel| c.kind == channel_kind::DM && c.recipients.first().is_some_and(|u| u.id == id);
+        let dm = self.store.dm_list().iter().copied().find(|c| self.store.channels.get(c).is_some_and(with));
+        dm.and_then(|dm| self.channel_row(ctx, dm)).or_else(|| Some(Row::person(user)))
     }
 
     /// Nothing typed: Discord's sections.
@@ -219,9 +287,16 @@ impl RustCord {
 
     /// What's typed, searched in `mode`.
     fn switcher_search(&self, ctx: &egui::Context, mode: Mode, q: &str) -> Vec<Row> {
+        if mode == Mode::Commands {
+            return self.palette(q).into_iter().take(MAX_RESULTS).map(|c| Row::Item { label: c.label, sub: c.sub, avatar: None, look: Look::Icon(c.glyph), to: Target::Command(c.cmd) }).collect();
+        }
         let mut found: Vec<(u8, Row)> = Vec::new();
+        // A pasted ID stands for what it names, as on Discord.
+        if let Ok(id) = q.parse() {
+            found.extend(self.switcher_named(ctx, mode, Id(id)).map(|row| (0, row)));
+        }
         if matches!(mode, Mode::All | Mode::Users) {
-            for id in self.store.dm_list() {
+            for id in self.store.dm_list().iter().copied() {
                 let Some(c) = self.store.channels.get(&id) else { continue };
                 if mode == Mode::Users && c.kind != channel_kind::DM {
                     continue;
@@ -235,30 +310,26 @@ impl RustCord {
             let dm_with: Vec<Id> = self.store.dm_list().iter().filter_map(|c| self.store.channels.get(c)).filter(|c| c.kind == channel_kind::DM).filter_map(|c| c.recipients.first().map(|u| u.id)).collect();
             for r in self.store.relationships.values().filter(|r| r.kind == 1 && !dm_with.contains(&r.id)) {
                 if let Some(u) = self.store.users.get(&r.id) {
-                    let row = Row::Item { label: crate::streamer::name(u).into_owned(), sub: crate::streamer::username(u).into_owned(), avatar: Some(u.avatar_or_default(64)), look: Look::Avatar, to: Target::User(u.id) };
-                    add(&mut found, score(u.display_name(), &u.username, q), row);
+                    add(&mut found, score(u.display_name(), &u.username, q), Row::person(u));
                 }
             }
         }
         for gid in &self.store.guild_order {
             let Some(g) = self.store.guilds.get(gid) else { continue };
             if matches!(mode, Mode::All | Mode::Servers) {
-                let row = Row::Item { label: g.guild.name.clone(), sub: crate::i18n::tr("Server").to_string(), avatar: g.guild.icon_url(64), look: Look::Avatar, to: Target::Guild(*gid) };
-                add(&mut found, score(&g.guild.name, "", q), row);
+                add(&mut found, score(&g.guild.name, "", q), Row::server(&g.guild));
             }
             if mode == Mode::Servers || mode == Mode::Users {
                 continue;
             }
             for row in self.store.channel_rows(*gid) {
                 let ChannelRow::Channel { id, name, kind, .. } = row else { continue };
-                let wanted = match mode {
-                    Mode::Voice => channel_kind::is_voice(kind),
-                    _ => channel_kind::is_text(kind),
-                };
-                if !wanted {
+                if !mode.offers(kind) {
                     continue;
                 }
                 let Some(rank) = score(&name, &g.guild.name, q) else { continue };
+                // (A voice channel comes after what else fits as well.)
+                let rank = rank + u8::from(mode == Mode::All && channel_kind::is_voice(kind));
                 // (Not a channel ShowHiddenChannels lists locked.)
                 if let Some(row) = self.channel_row(ctx, id) {
                     found.push((rank, row));
@@ -270,7 +341,7 @@ impl RustCord {
         found.truncate(MAX_RESULTS);
         let mut rows: Vec<Row> = Vec::with_capacity(found.len() + 1);
         let header = match mode {
-            Mode::All => None,
+            Mode::All | Mode::Commands => None,
             Mode::Users => Some(match self.current_guild.and_then(|g| self.store.guilds.get(&g)) {
                 Some(gs) => crate::i18n::trf("Search friends and users in: {name}", &[("name", &gs.guild.name)]),
                 None => crate::i18n::tr("Searching All Users").to_string(),
@@ -299,6 +370,7 @@ impl RustCord {
                 }
             }
         };
+        let commands = mode_of(&q).0 == Mode::Commands;
         let picks: Vec<usize> = rows.iter().enumerate().filter(|(_, r)| matches!(r, Row::Item { .. })).map(|(i, _)| i).collect();
 
         let mut chosen: Option<Target> = None;
@@ -314,9 +386,9 @@ impl RustCord {
             .anchor(Align2::CENTER_TOP, vec2(0.0, 90.0))
             .frame(Frame::window(&ctx.style()).fill(t.bg_secondary).inner_margin(16.0).rounding(8.0))
             .show(ctx, |ui| {
-                ui.label(RichText::new(crate::i18n::tr("Search for servers, channels or DMs")).font(bold_font(13.0)).color(t.header_secondary));
+                ui.label(RichText::new(crate::i18n::tr(if commands { "Run a command" } else { "Search for servers, channels or DMs" })).font(bold_font(13.0)).color(t.header_secondary));
                 ui.add_space(6.0);
-                let r = ui.add(TextEdit::singleline(&mut sw.query).hint_text(crate::i18n::tr("Where would you like to go?")).desired_width(f32::INFINITY).font(FontId::proportional(18.0)).margin(vec2(10.0, 10.0)));
+                let r = ui.add(TextEdit::singleline(&mut sw.query).id(egui::Id::new(SWITCHER_EDIT)).hint_text(crate::i18n::tr("Where would you like to go?")).desired_width(f32::INFINITY).font(FontId::proportional(18.0)).margin(vec2(10.0, 10.0)));
                 r.request_focus();
                 // The highlighted result: ↑ / ↓ move it, as in Discord, and it
                 // goes back to the top when what you typed changes.
@@ -364,6 +436,7 @@ impl RustCord {
                                         let glyph = if *look == Look::Voice { icon::VOICE } else { icon::THREAD };
                                         ui.painter().text(av.center(), Align2::CENTER_CENTER, glyph, icon_font(18.0), t.text_muted);
                                     }
+                                    Look::Icon(name) => super::settings::nav_icon(ui, name, av.center(), t.text_muted),
                                 }
                                 let label_w = (rect.width() - 38.0 - 160.0).max(80.0);
                                 let galley = ui.painter().layout(label.clone(), FontId::proportional(15.0), t.header_primary, label_w);
@@ -381,7 +454,11 @@ impl RustCord {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     ui.label(RichText::new(crate::i18n::tr("PROTIP:")).font(bold_font(12.0)).color(Color32::from_rgb(35, 165, 90)));
-                    ui.label(RichText::new(crate::i18n::tr("Start searches with @ # ! * to narrow results.")).size(12.0).color(t.text_muted));
+                    let tip = if commands { "Start with > to run a command." } else { "Start searches with @ # ! * to narrow results." };
+                    ui.label(RichText::new(crate::i18n::tr(tip)).size(12.0).color(t.text_muted));
+                    if !commands {
+                        ui.label(RichText::new(crate::i18n::tr("Start with > to run a command.")).size(12.0).color(t.text_muted));
+                    }
                 });
                 // The click on "Find or start a conversation" that opened this is still
                 // this frame's click: it used to close the switcher at once.
@@ -407,6 +484,7 @@ impl RustCord {
                 }
                 Target::User(id) => self.open_dm_with(id, String::new()),
                 Target::Guild(id) => self.select_guild(Some(id)),
+                Target::Command(cmd) => self.run_palette(ctx, cmd),
             }
             return;
         }
@@ -429,10 +507,24 @@ mod tests {
         assert!(mode_of("#gen") == (Mode::Text, "gen"));
         assert!(mode_of("!lounge") == (Mode::Voice, "lounge"));
         assert!(mode_of("*rust") == (Mode::Servers, "rust"));
+        assert!(mode_of(">mute") == (Mode::Commands, "mute"));
+        assert!(Switcher { query: " > quiet".into(), rows: None }.commands());
+        assert!(!Switcher::default().commands());
         assert!(mode_of("general") == (Mode::All, "general"));
         assert_eq!(score("#general", "S", "gen"), Some(0));
         assert_eq!(score("off-general", "S", "gen"), Some(1));
         assert_eq!(score("lobby", "General Server", "gen"), Some(2));
         assert_eq!(score("lobby", "S", "gen"), None);
+    }
+
+    #[test]
+    fn each_mode_offers_its_own_channels() {
+        use channel_kind::*;
+        let offered = |mode: Mode| [GUILD_TEXT, PUBLIC_THREAD, GUILD_FORUM, GUILD_VOICE, DM, GROUP_DM, GUILD_CATEGORY].map(|k| mode.offers(k));
+        assert_eq!(offered(Mode::All), [true, true, true, true, true, true, false]);
+        assert_eq!(offered(Mode::Users), [false, false, false, false, true, false, false]);
+        assert_eq!(offered(Mode::Text), [true, true, true, false, false, false, false]);
+        assert_eq!(offered(Mode::Voice), [false, false, false, true, false, false, false]);
+        assert_eq!(offered(Mode::Servers), [false; 7]);
     }
 }

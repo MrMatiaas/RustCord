@@ -83,6 +83,8 @@ pub(crate) struct Controls {
     pub deafened: bool,
     /// Playback percentages (0..=200) per user; zero user IDs are unused slots.
     pub user_volumes: [(u64, u16); 64],
+    /// ... and of everyone without one of their own.
+    pub default_volume: u16,
     /// Outgoing Opus bitrate (bit/s): the voice channel's.
     pub bitrate: i32,
 }
@@ -92,6 +94,7 @@ impl Default for Controls {
             muted: false,
             deafened: false,
             user_volumes: [(0, 100); 64],
+            default_volume: 100,
             bitrate: OPUS_BITRATE,
         }
     }
@@ -133,6 +136,7 @@ pub(crate) enum Status {
     UserJoined(u64),
     UserLeft(u64),
     Ping(u32),
+    Quality { jitter_ms: u32, loss: u8 },
 }
 
 pub(crate) fn negotiation_timeout(
@@ -352,9 +356,11 @@ fn receive_camera(
     if !receivers.has_source(rtp.ssrc) {
         return;
     }
-    reports.receive(rtp.ssrc, rtp.sequence, rtp.timestamp, std::time::Instant::now());
-    receivers.orient(rtp.ssrc, rtp.sequence, rtp.rotation);
-    let first = receivers.push_timed(rtp.ssrc, rtp.sequence, rtp.timestamp, rtp.marker, &rtp.payload);
+    // (A repair doesn't undo the loss it repairs, and its number says nothing about others.)
+    if !rtp.recovered {
+        reports.receive(rtp.ssrc, rtp.sequence, rtp.timestamp, std::time::Instant::now());
+    }
+    let first = receivers.receive(rtp);
     decode_cameras(receivers, dave, decoders, first);
 }
 
@@ -366,25 +372,16 @@ fn invalidate_camera(video: &mut crate::screen::Video) {
     while video.frames.try_recv().is_ok() {}
 }
 
-/// Viewers' reports about your camera: loss and bandwidth steer the bitrate, missing
+/// The media server's reports about your camera: what arrived steers the bitrate, missing
 /// packets are resent, and a lost picture asks the encoder for a keyframe.
 fn camera_feedback(
     feedback: crate::crypto::Feedback,
     video: &crate::screen::Video,
-    rate: &mut crate::video::Rate,
-    history: &mut crate::video::History,
-    rtx_ssrc: u32,
-    next_keyframe: &mut Instant,
+    outgoing: &mut crate::video_send::VideoSender,
 ) {
-    let now = Instant::now();
-    rate.observe(feedback.loss, feedback.bitrate);
-    let missing = if rtx_ssrc != 0 { history.request(&feedback.nacks, now) } else { !feedback.nacks.is_empty() };
-    if feedback.keyframe || missing {
+    if outgoing.feedback(&feedback, Instant::now()) {
         video.stats.keyframe_request();
-    }
-    if (feedback.keyframe || missing) && now >= *next_keyframe {
         video.keyframe.store(true, std::sync::atomic::Ordering::Release);
-        *next_keyframe = now + Duration::from_millis(500);
     }
 }
 
@@ -418,12 +415,14 @@ fn websocket_config(stage: bool) -> WebSocketConfig {
         .write_buffer_size(0)
         .max_write_buffer_size(MAX_SIGNAL * 2)
 }
-/// TLS with normal certificate validation against the Mozilla roots and an explicit ring
-/// provider, so the connection never depends on a process-wide rustls default (none is
-/// installed in RustCord, and two enabled providers would make the default ambiguous).
+/// TLS with normal certificate validation against the Mozilla roots (and [`crate::trust`]'s) and
+/// an explicit ring provider, so the connection never depends on a process-wide rustls default
+/// (none is installed in RustCord, and two enabled providers would make the default ambiguous).
 pub(crate) fn tls_connector() -> Result<Connector, &'static str> {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let own = TRUSTED.get().copied().unwrap_or_default();
+    roots.add_parsable_certificates(own.iter().cloned());
     let config = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))
@@ -435,6 +434,8 @@ pub(crate) fn tls_connector() -> Result<Connector, &'static str> {
 }
 /// See [`crate::set_user_agent`].
 pub(crate) static USER_AGENT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+/// See [`crate::trust`].
+pub(crate) static TRUSTED: std::sync::OnceLock<&[rustls::pki_types::CertificateDer<'static>]> = std::sync::OnceLock::new();
 
 /// Open the voice WebSocket (`wss://` in production; tests use loopback `ws://`).
 pub(crate) async fn open_socket(
@@ -510,21 +511,22 @@ const UDP_OUTAGE: Duration = Duration::from_secs(10);
 #[derive(Default)]
 pub(crate) struct UdpFailures(Option<Instant>);
 impl UdpFailures {
+    /// Whether the packet went out.
     pub(crate) fn send(
         &mut self,
         socket: &UdpSocket,
         data: &[u8],
         outage: &'static str,
-    ) -> Result<(), &'static str> {
+    ) -> Result<bool, &'static str> {
         if socket.try_send(data).is_ok() {
             self.0 = None;
-            return Ok(());
+            return Ok(true);
         }
         let now = Instant::now();
         if now.duration_since(*self.0.get_or_insert(now)) >= UDP_OUTAGE {
             return Err(outage);
         }
-        Ok(())
+        Ok(false)
     }
 }
 /// Receive errors that describe one lost or rejected datagram rather than a dead socket.
@@ -548,7 +550,7 @@ pub(crate) fn udp_keepalive(
     *sequence = sequence.wrapping_add(1);
     let mut packet = [0x13, 0x37, 0xca, 0xfe, 0, 0, 0, 0];
     packet[4..].copy_from_slice(&sequence.to_le_bytes());
-    failures.send(socket, &packet, "Voice UDP keepalive failed")
+    failures.send(socket, &packet, "Voice UDP keepalive failed").map(drop)
 }
 pub(crate) fn number(data: &Value, key: &str) -> Result<u64, &'static str> {
     data[key].as_u64().ok_or("Malformed voice signaling field")
@@ -630,20 +632,33 @@ impl PathCheck {
         Ok(())
     }
 }
+// Report only the audio SSRC. Its RTP clock runs at 48 kHz and RTCP
+// expresses the fraction lost in units of 1/256, even during a camera call.
+fn quality(packet: &[u8], ssrc: u32, crypto: &Encryption, next: &mut Instant) -> Option<Status> {
+    if !matches!(packet.get(1), Some(200 | 201)) || Instant::now() < *next {
+        return None;
+    }
+    let report = crypto.feedback(packet, ssrc)?;
+    let jitter_ms = report.jitter?.saturating_add(24) / 48;
+    let loss = report.loss?;
+    *next = Instant::now() + Duration::from_secs(1);
+    Some(Status::Quality { jitter_ms, loss })
+}
+
 /// The media path's round trip, as Discord's own clients show it: a UDP keepalive timed until
 /// the voice server's answer, which carries the same sequence number. The signaling heartbeat
 /// can take a much slower route, so it is shown only while keepalives go unanswered.
 #[derive(Default)]
-struct UdpPing {
+pub(crate) struct UdpPing {
     sent: Option<(u32, Instant)>,
     answered: Option<Instant>,
 }
 impl UdpPing {
-    fn sent(&mut self, now: Instant, sequence: u32) {
+    pub(crate) fn sent(&mut self, now: Instant, sequence: u32) {
         self.sent = Some((sequence, now));
     }
     /// The round trip in milliseconds, when `packet` answers the latest keepalive.
-    fn arrived(&mut self, now: Instant, packet: &[u8]) -> Option<u32> {
+    pub(crate) fn arrived(&mut self, now: Instant, packet: &[u8]) -> Option<u32> {
         let (sequence, sent) = self.sent?;
         if packet.len() != 8 || packet[..4] != [0x13, 0x37, 0xf0, 0x0d] || packet[4..] != sequence.to_le_bytes() {
             return None;
@@ -656,7 +671,7 @@ impl UdpPing {
         self.answered = Some(now);
         Some(u32::try_from(rtt).unwrap_or(u32::MAX))
     }
-    fn fresh(&self, now: Instant) -> bool {
+    pub(crate) fn fresh(&self, now: Instant) -> bool {
         self.answered.is_some_and(|at| now.saturating_duration_since(at) < UDP_PING_FRESH)
     }
 }
@@ -836,17 +851,20 @@ pub(crate) async fn run(
     let mut video: Option<crate::screen::Video> = None;
     let mut camera_closed = false;
     let (mut video_ssrc, mut rtx_ssrc) = (0u32, 0u32);
+    // How large the others show the camera, in pixels, if the server said.
+    let mut wanted_pixels = None;
     let mut video_announced = false;
     let mut awaiting_keyframe = true;
-    let mut outgoing_keyframe = false;
-    let mut outgoing = crate::video::Pacer::new();
-    let mut history = crate::video::History::default();
-    let mut rate = crate::video::Rate::new(250_000, Instant::now());
-    let mut next_keyframe = Instant::now();
-    let mut video_random = [0; 4];
+    // (Replaced by one for the camera's quality once there is a camera.)
+    let mut outgoing = crate::video_send::VideoSender::new(crate::screen::NO_CAMERA, Instant::now())?;
+    let mut video_random = [0; 2];
     getrandom::fill(&mut video_random).map_err(|_| "Voice random initialization failed")?;
-    let mut video_sequence = u16::from_be_bytes([video_random[0], video_random[1]]);
-    let mut rtx_sequence = u16::from_be_bytes([video_random[2], video_random[3]]);
+    let mut video_sequence = u16::from_be_bytes(video_random);
+    // What was sent when, reported while the camera is on: the lips then fit the words.
+    let clock = crate::sent_clock::WallClock::new();
+    let mut sent_audio = crate::sent_clock::SentClock::new(48_000);
+    let mut sent_video = crate::sent_clock::SentClock::new(90_000);
+    let mut next_clock_report = Instant::now();
     let mut mixer = crate::mixer::Mixer::default();
     let tls = tls_connector()?;
     emit(Status::Connecting);
@@ -870,6 +888,7 @@ pub(crate) async fn run(
     let mut udp_ping_sequence = 0;
     let mut udp_failures = UdpFailures::default();
     let mut udp_ping = UdpPing::default();
+    let mut next_quality = Instant::now();
     let mut path = PathCheck { external: None, until: None, next_probe: Instant::now() };
     let mut discovering = false;
     let mut discovery_deadline = Instant::now();
@@ -950,13 +969,9 @@ pub(crate) async fn run(
         // The rest of a picture encrypted before an encryption change is never sent.
         if !video_announced || !dave.can_send() {
             outgoing.clear();
-            history.clear();
-            outgoing_keyframe = false;
         }
         if outgoing.stale(Instant::now()) {
             outgoing.clear();
-            history.clear();
-            outgoing_keyframe = false;
             awaiting_keyframe = true;
             if let Some(video) = &mut video {
                 video.stats.dropped(1);
@@ -966,36 +981,28 @@ pub(crate) async fn run(
                 video.keyframe.store(true, Atomic::Release);
             }
         }
+        let due = outgoing.due();
         tokio::select! {
-            _ = tokio::time::sleep_until(outgoing.deadline), if !outgoing.is_empty() || history.has_pending() => {
+            _ = tokio::time::sleep_until(due.unwrap_or_else(Instant::now)), if due.is_some() => {
                 let (Some(crypto), Some(socket)) = (encryption.as_mut(), udp.as_ref()) else {
                     outgoing.clear();
-                    history.clear();
                     continue;
                 };
                 let now = Instant::now();
-                if history.has_pending()
-                    && outgoing.allow_repair(now, rate.target)
-                    && let Some(packet) = history.repair(rtx_ssrc, &mut rtx_sequence, now)
-                {
-                    // The original DAVE ciphertext is reused; the transport nonce is always fresh.
-                    let sealed = crypto.seal(&packet.header, &packet.payload)?;
-                    udp_failures.send(socket, &sealed, "Camera retransmission failed")?;
-                    if let Some(video) = &video {
-                        video.stats.bytes(sealed.len());
+                while let Some(next) = outgoing.next(now) {
+                    let repeated = next.original.is_some();
+                    let octets = next.payload.len();
+                    let sealed = crypto.seal_video(&next)?;
+                    if udp_failures.send(socket, &sealed, "Camera UDP send failed")? {
+                        if !repeated {
+                            sent_video.sent(octets);
+                        }
+                        if let Some(video) = &video {
+                            video.stats.bytes(sealed.len());
+                        }
                     }
                 }
-                for packet in outgoing.next_batch(now, rate.target) {
-                    let sealed = crypto.seal(&packet.header, &packet.payload)?;
-                    udp_failures.send(socket, &sealed, "Camera UDP send failed")?;
-                    if let Some(video) = &video {
-                        video.stats.bytes(sealed.len());
-                    }
-                    if rtx_ssrc != 0 {
-                        history.remember(packet, now);
-                    }
-                }
-                if outgoing.is_empty() && outgoing_keyframe {
+                if outgoing.is_empty() && outgoing.sends_keyframe() {
                     awaiting_keyframe = false;
                 }
             }
@@ -1026,8 +1033,8 @@ pub(crate) async fn run(
                 let normalized = crate::video_sps::normalize(&frame.data)?;
                 let encrypted = dave.encrypt_h264(&normalized)?;
                 let packets = crate::video::packetize(&encrypted, &mut video_sequence, frame.timestamp, video_ssrc)?;
-                outgoing.queue(packets, Instant::now());
-                outgoing_keyframe = frame.keyframe;
+                outgoing.queue(packets, frame.keyframe, Instant::now());
+                sent_video.captured(frame.captured, frame.timestamp);
                 source.stats.frame();
             }
             changed = controls.changed() => {
@@ -1046,7 +1053,12 @@ pub(crate) async fn run(
                     for _ in 0..256 {
                         let Ok(length) = socket.try_recv(&mut packet) else { break };
                         path.arrived(&packet[..length], ssrc, crypto)?;
+                        if let Some(sample) = quality(&packet[..length], ssrc, crypto, &mut next_quality) {
+                            emit(sample);
+                        }
                         if let Some(ms) = udp_ping.arrived(Instant::now(), &packet[..length]) {
+                            receivers.set_round_trip(Duration::from_millis(ms.into()));
+                            outgoing.set_round_trip(Duration::from_millis(ms.into()));
                             emit(Status::Ping(ms));
                             continue;
                         }
@@ -1055,7 +1067,7 @@ pub(crate) async fn run(
                             && let Some(source) = &video
                             && let Some(feedback) = crypto.feedback(&packet[..length], video_ssrc)
                         {
-                            camera_feedback(feedback, source, &mut rate, &mut history, rtx_ssrc, &mut next_keyframe);
+                            camera_feedback(feedback, source, &mut outgoing);
                             continue;
                         }
                         let arrivals = receivers.has_sources().then_some(&mut transport_feedback);
@@ -1196,7 +1208,6 @@ pub(crate) async fn run(
                     }
                 }
                 // ---- camera ----
-                history.expire(now);
                 let mut withdraw = std::mem::take(&mut camera_closed);
                 let mut requested = None;
                 while let Ok(next) = camera.try_recv() {
@@ -1206,14 +1217,15 @@ pub(crate) async fn run(
                     withdraw = true;
                     video = next;
                     if let Some(source) = &video {
-                        rate = crate::video::Rate::new(source.settings.bit_rate(), now);
+                        outgoing = crate::video_send::VideoSender::new(source.settings.limits_for(wanted_pixels), now)?;
+                        outgoing.repair_with(rtx_ssrc);
+                        source.bitrate.store(outgoing.target(), Atomic::Release);
                     }
                 }
                 if withdraw {
                     outgoing.clear();
-                    history.clear();
-                    outgoing_keyframe = false;
                     awaiting_keyframe = true;
+                    sent_video.restarted();
                     if video_announced {
                         video_announced = false;
                         json_send(&mut ws, json!({"op":12,"d":{"audio_ssrc":ssrc,"video_ssrc":0,"rtx_ssrc":0,"streams":[]}})).await?;
@@ -1221,7 +1233,7 @@ pub(crate) async fn run(
                 }
                 let video_secure = enabled && video_ssrc != 0 && dave.can_send();
                 if let Some(source) = &mut video {
-                    if video_secure && let Some(target) = rate.tick(now) {
+                    if video_secure && let Some(target) = outgoing.tick(now) {
                         source.bitrate.store(target, Atomic::Release);
                     }
                     if video_secure && !video_announced {
@@ -1239,7 +1251,9 @@ pub(crate) async fn run(
                         invalidate_camera(source);
                     }
                 }
-                let control = *controls.borrow();
+                let mut control = *controls.borrow();
+                // Push to Mute stops at once; the audio worker closes the microphone.
+                control.muted |= crate::settings::held_at(crate::settings::held_mute_turns());
                 if control.bitrate != encoder_bitrate {
                     encoder_bitrate = control.bitrate;
                     encoder.set_bitrate(Bitrate::Bits(encoder_bitrate)).map_err(|_| "Opus bitrate configuration failed")?;
@@ -1273,14 +1287,9 @@ pub(crate) async fn run(
                 };
                 local_activity = if (enabled || waiting) && !control.muted && !control.deafened && !stalled {
                     let energy = latest.as_ref().map_or(0.0, |frame| frame.iter().filter(|s| s.is_finite()).map(|s| s * s).sum());
-                    // The speaking indicator follows the send gate's sensitivity; with the
-                    // automatic one, or a soundboard sound through the mic, whatever the gate
-                    // let through counts.
-                    let threshold = if (crate::settings::automatic_sensitivity() && !crate::settings::push_to_talk_on()) || crate::mic_sound::playing() {
-                        -80
-                    } else {
-                        crate::settings::call_threshold_db()
-                    };
+                    // The speaking indicator follows the send gate; a soundboard sound through
+                    // the mic always counts.
+                    let threshold = if crate::mic_sound::playing() { -80 } else { crate::settings::speaking_threshold_db() };
                     crate::activity::hold_at(energy, local_activity, threshold)
                 } else {
                     0
@@ -1313,8 +1322,11 @@ pub(crate) async fn run(
                     };
                     let header = rtp_header(sequence, timestamp, ssrc);
                     let wire = encryption.as_mut().ok_or("Missing voice transport key")?.seal(&header, &data)?;
-                    if let Some(socket) = &udp {
-                        udp_failures.send(socket, &wire, "Voice UDP send failed")?;
+                    if let Some(socket) = &udp
+                        && udp_failures.send(socket, &wire, "Voice UDP send failed")?
+                    {
+                        sent_audio.captured((now - crate::capture::AGE).into_std(), timestamp);
+                        sent_audio.sent(data.len());
                     }
                     sequence = sequence.wrapping_add(1);
                     if !active && silence == 0 {
@@ -1326,14 +1338,24 @@ pub(crate) async fn run(
                     }
                 }
                 timestamp = timestamp.wrapping_add(960);
+                if video_announced && now >= next_clock_report
+                    && let Some(crypto) = encryption.as_mut() && let Some(socket) = &udp
+                {
+                    for (sent, ssrc) in [(&sent_audio, ssrc), (&sent_video, video_ssrc)] {
+                        if let Some((header, body)) = sent.report(ssrc, &clock, now.into_std()) {
+                            udp_failures.send(socket, &crypto.seal_rtcp(&header, &body)?, "Camera clock report failed")?;
+                            next_clock_report = now + crate::sent_clock::INTERVAL;
+                        }
+                    }
+                }
                 if enabled && !control.deafened {
                     if stalled {
                         mixer.clear();
                     }
-                    let (frame, remote_audio) = mixer.pop_with_volumes(&control.user_volumes);
+                    let (frame, remote_audio) = mixer.pop_with_volumes(&control.user_volumes, control.default_volume);
                     // Watched Go Live audio joins the participants' voices, lower while
                     // one of them is heard talking ("Stream Attenuation").
-                    let talking = mixer.heard_speaking(&control.user_volumes);
+                    let talking = mixer.heard_speaking(&control.user_volumes, control.default_volume);
                     if let Some(frame) = streams.mix(frame, true, stalled, talking) {
                         // A full playback queue drops this frame rather than stalling the clock.
                         let _ = playback.try_send(frame);
@@ -1385,7 +1407,12 @@ pub(crate) async fn run(
                 }
                 let Some(crypto) = &encryption else { continue };
                 path.arrived(&packet[..length], ssrc, crypto)?;
+                if let Some(sample) = quality(&packet[..length], ssrc, crypto, &mut next_quality) {
+                    emit(sample);
+                }
                 if let Some(ms) = udp_ping.arrived(Instant::now(), &packet[..length]) {
+                    receivers.set_round_trip(Duration::from_millis(ms.into()));
+                    outgoing.set_round_trip(Duration::from_millis(ms.into()));
                     emit(Status::Ping(ms));
                     continue;
                 }
@@ -1393,7 +1420,7 @@ pub(crate) async fn run(
                     && let Some(source) = &video
                     && let Some(feedback) = crypto.feedback(&packet[..length], video_ssrc)
                 {
-                    camera_feedback(feedback, source, &mut rate, &mut history, rtx_ssrc, &mut next_keyframe);
+                    camera_feedback(feedback, source, &mut outgoing);
                     continue;
                 }
                 let deafened = controls.borrow().deafened;
@@ -1671,8 +1698,11 @@ pub(crate) async fn run(
                                     for (media, rtx) in sources {
                                         if media != ssrc && media != video_ssrc && receivers.announce(user, media).is_ok() {
                                             bound = true;
-                                            if let Some(rtx) = rtx {
-                                                let _ = receivers.announce_rtx(media, rtx);
+                                            match rtx {
+                                                Some(rtx) => {
+                                                    let _ = receivers.announce_rtx(media, rtx);
+                                                }
+                                                None => receivers.assume_rtx(media),
                                             }
                                         }
                                     }
@@ -1692,8 +1722,15 @@ pub(crate) async fn run(
                                     }
                                 }
                             }
-                            // Media sink wants, codecs, backend version, client flags/platform and any
-                            // future informational opcode: nothing for an audio-only client to do.
+                            // What the others want of the camera: a small picture needs less.
+                            15 => {
+                                if video_ssrc != 0 && crate::stream::viewers_want(data, video_ssrc, &mut wanted_pixels) && let Some(source) = &video {
+                                    outgoing.set_limits(source.settings.limits_for(wanted_pixels), Instant::now());
+                                    source.bitrate.store(outgoing.target(), Atomic::Release);
+                                }
+                            }
+                            // Codecs, backend version, client flags/platform and any future
+                            // informational opcode: nothing for this client to do.
                             _ => {}
                         }
                     }

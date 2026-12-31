@@ -9,6 +9,8 @@
 //! ported natively. Settings are declarative and rendered by the client.
 
 pub mod plugins;
+pub mod profiles;
+pub use profiles::{for_backup, restored};
 pub mod settings;
 pub mod theme;
 pub mod wasm;
@@ -17,6 +19,7 @@ pub use settings::{PluginSettings, SettingDef, SettingKind, SettingValue};
 
 use discord::model::{Id, Message, OutgoingMessage};
 use serde::{Deserialize, Serialize};
+use std::any::Any;
 use std::collections::BTreeMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
@@ -94,6 +97,9 @@ pub struct MessageAction {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActionIcon {
     Translate,
+    Mention,
+    /// "<>": the message as Discord sent it.
+    Raw,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -102,23 +108,46 @@ pub enum ActionOutcome {
     RemoveMessage,
     /// Open this address in the browser (the client opens https ones only).
     OpenUrl(String),
-    /// Translate the message's text on this PC: from a language tag ("pt")
-    /// or the one it's in (`None`), into one or RustCord's language
-    /// (`None`). It takes the text's place, or with `below` shows under it.
-    Translate { from: Option<String>, to: Option<String>, below: bool },
+    /// Insert a user mention into a draft without sending it.
+    InsertMention(Id),
+    /// Copy text to the local clipboard, only on a user action.
+    CopyText(String),
+    /// Show a message's text and its data (JSON) as Discord sent them.
+    ShowRaw { text: String, data: String },
+    /// Translate the message's text on this PC, or with `online` by MyMemory
+    /// and Google: from a language tag ("pt") or the one it's in (`None`),
+    /// into one or RustCord's language (`None`). It takes the text's place, or
+    /// with `below` shows under it.
+    Translate { from: Option<String>, to: Option<String>, below: bool, online: bool },
 }
 
 /// A Rencord plugin. Every hook has a no-op default, so a plugin only
 /// implements what it needs.
-pub trait Plugin: Send {
+pub trait Plugin: Send + Any {
     fn meta(&self) -> PluginMeta;
 
     fn settings(&self) -> Vec<SettingDef> {
         Vec::new()
     }
 
+    /// Saved per-plugin state (not shown in settings), handed back on the next
+    /// start through `load_state`.
+    fn load_state(&mut self, _state: &str, _cx: &Cx) {}
+    fn save_state(&self, _cx: &Cx) -> Option<String> {
+        None
+    }
+
+    /// A setting was changed by the user (or a button setting was clicked).
+    fn setting_changed(&mut self, _cx: &Cx, _key: &str, _value: &SettingValue) {}
+
     fn start(&mut self, _cx: &Cx) {}
     fn stop(&mut self, _cx: &Cx) {}
+
+    /// Fake messages to draw in `channel`, merged into its history by the
+    /// client without touching the real store (Rencord's FakeMessage).
+    fn fake_messages(&self, _cx: &Cx, _channel: Id) -> Vec<Message> {
+        Vec::new()
+    }
 
     /// Called before a message is sent. Mutate it, or return `false` to cancel.
     fn before_send(&mut self, _cx: &Cx, _msg: &mut OutgoingMessage) -> bool {
@@ -167,10 +196,31 @@ pub trait Plugin: Send {
     }
 }
 
+/// How often a plugin's own code ran since RustCord started, and how long
+/// that took.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Used {
+    pub calls: u64,
+    pub time: std::time::Duration,
+    pub longest: std::time::Duration,
+}
+
+impl Used {
+    fn since(&mut self, began: std::time::Instant) {
+        let took = began.elapsed();
+        self.calls += 1;
+        self.time += took;
+        self.longest = self.longest.max(took);
+    }
+}
+
 pub struct Entry {
+    pub used: Used,
     pub plugin: Box<dyn Plugin>,
     pub meta: PluginMeta,
     pub enabled: bool,
+    /// On, but not running: Safe Mode.
+    pub paused: bool,
     pub settings: PluginSettings,
     /// Set if the plugin panicked; it is disabled until restart.
     pub crashed: Option<String>,
@@ -181,6 +231,9 @@ pub struct PluginConfig {
     pub enabled: bool,
     #[serde(default)]
     pub settings: BTreeMap<String, SettingValue>,
+    /// A plugin's own saved state (e.g. FakeMessage's fakes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -198,6 +251,8 @@ pub struct ThemeConfig {
 
 #[derive(Default, Serialize, Deserialize)]
 struct ConfigFile {
+    #[serde(default)]
+    profiles: BTreeMap<String, profiles::Profile>,
     #[serde(default)]
     plugins: BTreeMap<String, PluginConfig>,
     #[serde(default)]
@@ -217,11 +272,16 @@ impl ConfigFile {
         if let Some(all) = old.settings.get("allSounds") {
             settings.insert("alwaysMic".to_string(), all.clone());
         }
-        self.plugins.insert(new.to_string(), PluginConfig { enabled: true, settings });
+        self.plugins.insert(new.to_string(), PluginConfig { enabled: true, settings, state: None });
     }
 }
 
 pub struct Rencord {
+    /// Safe Mode: no plugin runs, and which ones are on stays saved.
+    paused: bool,
+    /// The theme and QuickCSS Safe Mode keeps off, for `save`.
+    paused_theme: Option<ThemeConfig>,
+    pub profiles: BTreeMap<String, profiles::Profile>,
     pub external: wasm::External,
     entries: Vec<Entry>,
     path: Option<PathBuf>,
@@ -230,12 +290,20 @@ pub struct Rencord {
 }
 
 impl Entry {
+    /// Whether its switch is on: it runs, or would without Safe Mode.
+    pub fn on(&self) -> bool {
+        self.enabled || self.paused
+    }
+
     /// Run one of the plugin's hooks. A plugin that panics is disabled
     /// instead of taking the client down, and the hook gives `fallback`.
     fn guarded<R>(&mut self, me: Option<Id>, fallback: R, f: impl FnOnce(&mut dyn Plugin, &Cx) -> R) -> R {
         let cx = Cx { me, settings: &self.settings };
         let plugin = self.plugin.as_mut();
-        match catch_unwind(AssertUnwindSafe(|| f(plugin, &cx))) {
+        let began = std::time::Instant::now();
+        let result = catch_unwind(AssertUnwindSafe(|| f(plugin, &cx)));
+        self.used.since(began);
+        match result {
             Ok(r) => r,
             Err(_) => {
                 log::error!("Rencord plugin {} panicked and was disabled", self.meta.id);
@@ -250,6 +318,12 @@ impl Entry {
 impl Rencord {
     /// Load built-in plugins and saved settings from `path` (if any).
     pub fn load(path: Option<PathBuf>) -> Self {
+        Self::load_as(path, false)
+    }
+
+    /// [`Self::load`]; `paused`: no plugin is started (Safe Mode). Their
+    /// switches still show and change what is saved.
+    pub fn load_as(path: Option<PathBuf>, paused: bool) -> Self {
         let mut file: ConfigFile = path
             .as_ref()
             .and_then(|p| std::fs::read_to_string(p).ok())
@@ -259,15 +333,22 @@ impl Rencord {
 
         let entries = plugins::builtin()
             .into_iter()
-            .map(|plugin| {
+            .map(|mut plugin| {
                 let meta = plugin.meta();
                 let saved = file.plugins.get(meta.id);
+                let settings = PluginSettings::new(
+                    plugin.settings(),
+                    saved.map(|s| s.settings.clone()).unwrap_or_default(),
+                );
+                if let Some(state) = saved.and_then(|s| s.state.as_deref()) {
+                    plugin.load_state(state, &Cx { me: None, settings: &settings });
+                }
+                let on = saved.map(|s| s.enabled).unwrap_or(meta.default_enabled);
                 Entry {
-                    enabled: saved.map(|s| s.enabled).unwrap_or(meta.default_enabled),
-                    settings: PluginSettings::new(
-                        plugin.settings(),
-                        saved.map(|s| s.settings.clone()).unwrap_or_default(),
-                    ),
+                    used: Used::default(),
+                    enabled: on && !paused,
+                    paused: on && paused,
+                    settings,
                     plugin,
                     meta,
                     crashed: None,
@@ -275,7 +356,8 @@ impl Rencord {
             })
             .collect();
 
-        let mut r = Self { entries, path, me: None, theme: file.theme, external: Default::default() };
+        let profiles = file.profiles.into_iter().take(20).collect();
+        let mut r = Self { paused, paused_theme: None, profiles, entries, path, me: None, theme: file.theme, external: Default::default() };
         let me = r.me;
         for e in r.entries.iter_mut().filter(|e| e.enabled) {
             e.guarded(me, (), |p, cx| p.start(cx));
@@ -286,17 +368,19 @@ impl Rencord {
     pub fn save(&self) {
         let Some(path) = &self.path else { return };
         let file = ConfigFile {
+            profiles: self.profiles.clone(),
             plugins: self
                 .entries
                 .iter()
                 .map(|e| {
+                    let state = e.plugin.save_state(&Cx { me: self.me, settings: &e.settings });
                     (
                         e.meta.id.to_string(),
-                        PluginConfig { enabled: e.enabled, settings: e.settings.values().clone() },
+                        PluginConfig { enabled: e.on(), settings: e.settings.values().clone(), state },
                     )
                 })
                 .collect(),
-            theme: self.theme.clone(),
+            theme: self.saved_theme(),
         };
         match serde_json::to_string_pretty(&file) {
             Ok(json) => {
@@ -309,6 +393,34 @@ impl Rencord {
             }
             Err(e) => log::error!("couldn't serialize Rencord config: {e}"),
         }
+    }
+
+    /// Safe Mode: RustCord's own look until the next start. The theme and
+    /// QuickCSS that were picked stay saved.
+    pub fn pause_theme(&mut self) {
+        let base = self.theme.base.clone();
+        self.paused_theme = Some(std::mem::replace(&mut self.theme, ThemeConfig { base, ..Default::default() }));
+    }
+
+    /// What Safe Mode keeps off, to show it and take parts of it away.
+    pub fn paused_theme(&mut self) -> Option<&mut ThemeConfig> {
+        self.paused_theme.as_mut()
+    }
+
+    /// The theme to save: what is picked now, else what Safe Mode keeps off.
+    fn saved_theme(&self) -> ThemeConfig {
+        let mut theme = self.theme.clone();
+        if let Some(off) = &self.paused_theme {
+            theme.source = theme.source.or_else(|| off.source.clone());
+            if theme.quick_css.is_empty() {
+                theme.quick_css.clone_from(&off.quick_css);
+            }
+        }
+        theme
+    }
+
+    pub fn paused(&self) -> bool {
+        self.paused
     }
 
     pub fn set_me(&mut self, me: Option<Id>) {
@@ -330,7 +442,12 @@ impl Rencord {
 
     pub fn set_enabled(&mut self, index: usize, enabled: bool) {
         let me = self.me;
+        let paused = self.paused;
         let Some(e) = self.entries.get_mut(index) else { return };
+        if paused {
+            e.paused = enabled;
+            return self.save();
+        }
         if e.enabled == enabled {
             return;
         }
@@ -346,11 +463,51 @@ impl Rencord {
         self.save();
     }
 
+    /// Apply a preset as one change on disk.
+    pub fn set_settings(&mut self, index: usize, values: BTreeMap<String, SettingValue>) {
+        let Some(e) = self.entries.get_mut(index) else { return };
+        for (key, value) in &values {
+            e.settings.set(key, value.clone());
+        }
+        for (key, value) in values {
+            e.guarded(self.me, (), |p, cx| p.setting_changed(cx, &key, &value));
+        }
+        self.save();
+    }
+
     pub fn set_setting(&mut self, index: usize, key: &str, value: SettingValue) {
         if let Some(e) = self.entries.get_mut(index) {
-            e.settings.set(key, value);
+            e.settings.set(key, value.clone());
+            let me = self.me;
+            e.guarded(me, (), |p, cx| p.setting_changed(cx, key, &value));
             self.save();
         }
+    }
+
+    /// The enabled plugin with this id, if it's of type `T`.
+    pub fn plugin_mut<T: Plugin + 'static>(&mut self, id: &str) -> Option<&mut T> {
+        let e = self.entries.iter_mut().find(|e| e.enabled && e.meta.id == id)?;
+        let any: &mut dyn Any = &mut *e.plugin;
+        any.downcast_mut::<T>()
+    }
+
+    /// Fake messages of every enabled plugin for `channel`, sorted by id.
+    pub fn fake_messages(&self, channel: Id) -> Vec<Message> {
+        let me = self.me;
+        let mut out = Vec::new();
+        for e in self.entries.iter().filter(|e| e.enabled) {
+            let cx = Cx { me, settings: &e.settings };
+            if let Ok(mut list) = catch_unwind(AssertUnwindSafe(|| e.plugin.fake_messages(&cx, channel))) {
+                out.append(&mut list);
+            }
+        }
+        out.sort_by_key(|m| m.id);
+        out
+    }
+
+    /// One fake message by id, if an enabled plugin provides it.
+    pub fn fake_message(&self, channel: Id, id: Id) -> Option<Message> {
+        self.fake_messages(channel).into_iter().find(|m| m.id == id)
     }
 
     /// Run `f` for every enabled plugin, isolating panics: a crashing plugin

@@ -3,6 +3,8 @@
 //   node build.mjs            fetch the newest release and the star count from GitHub
 //   node build.mjs --offline  use the numbers from the last build (dist/build.json)
 //
+// With BMC_TOKEN set, the donations come from Buy Me a Coffee; without it, from the live site.
+//
 // Templates use {{kind:value}}:
 //   {{t:key}}       a translated string: HTML-escaped, with [label](link), **bold** and
 //                   {placeholders} filled from the page's values
@@ -18,6 +20,9 @@ import { createHash } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { donations, goalOf } from "./lib/donations.js";
+import { publicParts, withPayPal } from "./lib/paypal.js";
+import { newestMessage } from "./lib/team-message.js";
 import { REPO, RELEASES_URL, REPO_URL, assetUrl, changelog, releases, stars } from "./lib/github.js";
 
 const ROOT = dirname(fileURLToPath(import.meta.url));
@@ -45,8 +50,10 @@ const LOCALES = [
 const PAGES = [
   { id: "home", src: "home.html", path: "/", localized: true, title: "meta.homeTitle", description: "meta.homeDescription" },
   { id: "download", src: "download.html", path: "/download", localized: true, title: "meta.downloadTitle", description: "meta.downloadDescription" },
+  { id: "donate", src: "donate.html", path: "/donate", localized: true, title: "donate.heading", description: "meta.donateDescription" },
+  { id: "donate-paypal", src: "donate-paypal.html", path: "/donate/paypal", localized: true, title: "donate.button", description: "donate.paypalLede" },
   { id: "legal", src: "terms.html", path: "/terms", title: "RustCord terms of use", description: "The terms for using rustcord.app and the RustCord downloads offered on it." },
-  { id: "legal", src: "privacy.html", path: "/privacy", title: "RustCord privacy notice", description: "What rustcord.app and the RustCord app collect, send and keep: no analytics, no cookies, no telemetry." },
+  { id: "legal", src: "privacy.html", path: "/privacy", title: "RustCord privacy notice", description: "What rustcord.app and the RustCord app collect, send and keep: no analytics, no tracking, no telemetry." },
   { id: "legal", src: "security.html", path: "/security", title: "RustCord security policy", description: "How to report a security problem in RustCord privately, and how to check that a download is genuine." },
   { id: "notfound", src: "404.html", path: "/404", title: "Page not found · RustCord", description: "This page doesn't exist on rustcord.app." },
 ];
@@ -249,7 +256,8 @@ async function loadData(offline) {
     if (!existsSync(previous)) throw new Error("--offline needs a dist/build.json from an earlier build");
     return JSON.parse(readFileSync(previous, "utf8"));
   }
-  const [channels, starCount, notes] = await Promise.all([releases(), stars(), changelog().catch((error) => error)]);
+  const [channels, starCount] = await Promise.all([releases(), stars()]);
+  const notes = await changelog(channels.beta.tag).catch((error) => error);
   let log = notes;
   if (log instanceof Error) {
     // Without the feed's notes, the last build's changelog is better than none.
@@ -258,6 +266,53 @@ async function loadData(offline) {
     log = last ?? [];
   }
   return { releases: channels, stars: starCount.stars, verify: await verifyDetails(channels.stable), changelog: log };
+}
+
+// The donations, from Buy Me a Coffee when the build has its token, and as `paypal` the ones the
+// live site has counted. Otherwise, or when one doesn't answer, the numbers the live site was
+// built with. Null without any: the pages then ask for donations without any numbers. Never a
+// reason for the build to fail.
+async function loadDonations(offline, config) {
+  const goal = goalOf(config);
+  const previous = join(DIST, "donations.json");
+  if (offline) return existsSync(previous) ? { ...JSON.parse(readFileSync(previous, "utf8")), goal } : null;
+  const live = (path) =>
+    fetch(`${SITE}${path}`, { signal: AbortSignal.timeout(10_000) })
+      .then((response) => (response.ok ? response.json() : null))
+      .catch(() => null);
+  const [built, counted] = await Promise.all([live("/donations.json"), live("/api/paypal")]);
+  const paypal = counted ?? built?.paypal;
+  if (process.env.BMC_TOKEN) {
+    try {
+      return publicParts({ ...(await donations(process.env.BMC_TOKEN, config)), paypal }, config);
+    } catch (error) {
+      console.log(`donations: ${error.message}, using the live site's`);
+    }
+  }
+  return built && publicParts({ ...built, goal, paypal }, config);
+}
+
+// The RustCord team's message: the one the Website workflow was started with (TEAM_MESSAGE),
+// or the one that is up already, until it ends. The build fails for one that isn't genuine.
+async function teamMessage(offline) {
+  const now = Math.floor(Date.now() / 1000);
+  const given = process.env.TEAM_MESSAGE ? JSON.parse(process.env.TEAM_MESSAGE) : null;
+  if (given && !newestMessage([given], now)) throw new Error("TEAM_MESSAGE isn't signed with RustCord's message key, or has ended");
+  const previous = join(DIST, "latest.json");
+  if (offline) return newestMessage([given, existsSync(previous) ? JSON.parse(readFileSync(previous, "utf8")).message : null], now);
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const response = await fetch(`${SITE}/latest.json`, { signal: AbortSignal.timeout(10_000) });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      return newestMessage([given, (await response.json()).message], now);
+    } catch (error) {
+      if (attempt < 3) continue;
+      // (An hourly build can wait for the next one; a release's can't.)
+      if (!given && process.env.GITHUB_EVENT_NAME === "schedule") throw error;
+      console.log(`the message on the live site is left out: ${error.message}`);
+      return newestMessage([given], now);
+    }
+  }
 }
 
 // The Windows setup's checksum and the commit its tag points at, for the home page's
@@ -342,12 +397,122 @@ function changelogList(entries, locale, messages, latestTag) {
         ${template}`;
 }
 
+// ---------------------------------------------------------------- donations
+
+const money = (locale, currency) => (amount) =>
+  escapeHtml(
+    new Intl.NumberFormat(locale.code, {
+      style: "currency",
+      currency,
+      currencyDisplay: "narrowSymbol",
+      minimumFractionDigits: Number.isInteger(amount) ? 0 : 2,
+    }).format(amount),
+  );
+
+// donations.json's costs, each with where on the bar it starts and ends: donations cover them
+// one after the other.
+function placeCosts({ costs }) {
+  let to = 0;
+  return costs.map(({ id, amount, months = 1 }) => ({ id, amount, months, from: to, to: (to += amount * months) }));
+}
+
+// The tick of what's covered, and the ring of a cost with its tick: on the bar and in the list.
+const TICK = '<path d="M-4.6.3-1.5 3.4 4.8-3.5"/>';
+const COST_MARK = `<circle r="10"/>${TICK}`;
+
+// "$42 of $1,375" and its bar, for the home page and the donate page. The bar is cut wherever a
+// cost or a month of one ends. On the donate page a covered month also has a tick, and the end of
+// each cost (with its last month) its mark. (All an SVG because the pages' security policy allows
+// no style attributes.)
+function donateMeter(given, costs, locale, messages, marked) {
+  if (!given) return "";
+  const amount = money(locale, given.currency);
+  const at = (sum) => `${+((sum / given.goal) * 100).toFixed(4)}%`;
+  const cuts = costs.flatMap(({ amount, months, from }) => Array.from({ length: months }, (_, month) => from + month * amount)).slice(1);
+  const mark = (kind, x, from, to, inside) =>
+    `<svg class="${kind}${costState(given.total, from, to)}" x="${at(x)}" y="50%" data-from="${from}" data-to="${to}">${inside}</svg>`;
+  const months = costs.flatMap(({ amount, months, from }) =>
+    Array.from({ length: months - 1 }, (_, month) => from + month * amount).map((start) => mark("goal-month", start + amount / 2, start, start + amount, TICK)),
+  );
+  const marks = costs.map(({ id, from, to }) =>
+    mark(
+      "goal-mark",
+      to,
+      from,
+      to,
+      `<g><title>${plain(messages[`donate.costs.${id}`])}</title><circle r="13"/><g class="cost-mark">${COST_MARK}</g></g>`,
+    ),
+  );
+  return `<div class="goal"${marked ? ` data-count="${Number(given.count) || 0}"` : ""}>
+          <p><strong>${amount(given.total)}</strong> <span>${plain(messages["donate.goal"]).replace("{goal}", amount(given.goal))}</span></p>
+          <div class="goal-bar">
+            <progress max="${given.goal}" value="${Math.min(given.total, given.goal)}" aria-label="${plain(messages["donate.barLabel"])}"></progress>
+            <svg class="goal-marks" aria-hidden="true">${cuts.map((sum) => `<line x1="${at(sum)}" x2="${at(sum)}" y2="100%"/>`).join("")}${marked ? [...months, ...marks].join("") : ""}</svg>
+          </div>
+        </div>`;
+}
+
+// Covered, or the next one to be. app.js does the same when a donation comes in.
+const costState = (total, from, to) => (total >= to ? " is-covered" : total >= from ? " is-next" : "");
+
+// What the goal is made of: each cost, what it's for and how far donations have come with it.
+function donateCosts(given, costs, locale, messages) {
+  const text = (key) => plain(messages[`donate.costs.${key}`]);
+  const amount = money(locale, given?.currency ?? "USD");
+  const total = given?.total ?? NaN;
+  const rows = costs.map(({ id, amount: each, months, from, to }) => {
+    const open = months > 1 ? text("months").replace("{count}", String(months)) : text("left");
+    let state = "";
+    if (total >= to) state = text("covered");
+    else if (given && months > 1) state = open.replace("{done}", String(Math.max(0, Math.floor((total - from) / each))));
+    else if (total >= from) state = open.replace("{amount}", amount(to - total));
+    return `<li class="cost${costState(total, from, to)}" data-from="${from}" data-to="${to}"${months > 1 ? ` data-month="${each}"` : ""} data-open="${open}">
+            <svg class="cost-mark" viewBox="-11 -11 22 22" width="22" height="22" aria-hidden="true">${COST_MARK}</svg>
+            <b>${text(id)}</b>
+            <p>${text(`${id}Text`).replace("{amount}", amount(each))}</p>
+            <span class="cost-state">${state}</span>
+            <span class="cost-sum">${amount(to - from)}</span>
+          </li>`;
+  });
+  return `<ol class="cost-list" role="list" data-covered="${text("covered")}">
+          ${rows.join("\n          ")}
+        </ol>`;
+}
+
+// The highest amounts and everyone's names, newest first.
+function donateNames(given, locale, messages) {
+  if (!given) return "";
+  const text = (key) => plain(messages[`donate.${key}`]);
+  if (!given.names.length && !given.unnamed) return `<p class="donate-unnamed">${text("empty")}</p>`;
+  const amount = money(locale, given.currency);
+  const name = (value) => `<bdi>${escapeHtml(value)}</bdi>`;
+  const top = given.top.map((person) => `<li><b>${name(person.name)}</b> <span>${amount(person.amount)}</span></li>`);
+  const names = given.names.map((value) => `<li>${name(value)}</li>`);
+  // app.js puts newer donations into these, so what is still empty is there, but hidden.
+  const unnamed = `<p class="donate-unnamed" data-text="${text("unnamed")}"${given.unnamed ? "" : " hidden"}>${text("unnamed").replace("{count}", String(given.unnamed))}</p>`;
+  if (!names.length) return unnamed;
+  return `<div class="donate-names rise d2">
+        <section>
+          <h2>${text("topTitle")}</h2>
+          <ol class="donors-top">${top.join("")}</ol>
+        </section>
+        <section>
+          <h2>${text("everyoneTitle")}</h2>
+          <ul class="donors">${names.join("")}</ul>
+          ${unnamed}
+        </section>
+      </div>`;
+}
+
 // ---------------------------------------------------------------- build
 
 async function main() {
   const offline = process.argv.includes("--offline");
-  const data = await loadData(offline);
+  const config = JSON.parse(read(ROOT, "donations.json"));
+  const costs = placeCosts(config);
+  const [data, given, message] = await Promise.all([loadData(offline), loadDonations(offline, config), teamMessage(offline)]);
   const { all, problems } = loadMessages();
+  const everyone = given && withPayPal(given);
 
   rmSync(DIST, { recursive: true, force: true });
   mkdirSync(DIST, { recursive: true });
@@ -360,6 +525,12 @@ async function main() {
   writeFileSync(join(DIST, ".well-known", "security.txt"), securityTxt());
   writeFileSync(join(DIST, "sitemap.xml"), sitemap());
   writeFileSync(join(DIST, "build.json"), `${JSON.stringify(data, null, 2)}\n`);
+  if (given) writeFileSync(join(DIST, "donations.json"), `${JSON.stringify(given)}\n`);
+  // Every running RustCord reads this one every few minutes (apps/rustcord/src/updater.rs),
+  // so it is a static file, not a Function, and holds nothing but the version numbers and the
+  // team's message, if there is one. (RustCord reads 4 KB at most.)
+  const newest = { stable: data.releases.stable.version, beta: data.releases.beta.version, ...(message && { message }) };
+  writeFileSync(join(DIST, "latest.json"), `${JSON.stringify(newest)}\n`);
   mkdirSync(join(DIST, "download"), { recursive: true });
   for (const os of ["windows", "macos", "linux", "windows-arm64", "linux-arm64"]) {
     // The ARM64 files came with a beta: until a full release has them, the newest beta's.
@@ -392,6 +563,7 @@ async function main() {
         releases: RELEASES_URL,
         license: `${REPO_URL}/blob/main/LICENSE`,
         issues: `${REPO_URL}/issues`,
+        translations: `${REPO_URL}/tree/main/apps/rustcord/i18n`,
         report: `${REPO_URL}/security/advisories/new`,
         connections: `${REPO_URL}#privacy`,
         aur: "https://aur.archlinux.org/packages/rustcord-bin",
@@ -465,19 +637,26 @@ async function main() {
           fileWindows: stable.files.windows,
           fileLinux: stable.files.linux,
           fileMacos: stable.files.macos,
+          urlWindows: assetUrl("windows", stable),
+          urlMacos: assetUrl("macos", stable),
         },
         raw: {
           languageMenu,
           alternates,
           verifyDetails: verifyLines(stable, data.verify),
           changelog: page.id === "home" ? changelogList(data.changelog, locale, messages, stable.tag) : "",
+          donateMeter: donateMeter(everyone, costs, locale, messages, page.id === "donate"),
+          donateCosts: page.id === "donate" ? donateCosts(everyone, costs, locale, messages) : "",
+          donateNames: page.id === "donate" ? donateNames(everyone, locale, messages) : "",
+          donateNote: everyone && (everyone.names.length || !everyone.unnamed) ? `<p>${plain(messages["donate.names"])}</p>` : "",
           armHidden: arm ? "" : " hidden",
           armNoteHidden: !arm && betaArm ? "" : " hidden",
           content: "",
         },
       };
       context.raw.content = render(template, context);
-      const html = render(layout, context);
+      // Every icon's link gets the file's version too, so a new icon is there at once.
+      const html = render(layout, context).replaceAll('"/icons.svg#', `"/icons.svg?v=${assets("/icons.svg")}#`);
 
       const out = page.path === "/" ? "index.html" : `${page.path.slice(1)}.html`;
       const target = join(DIST, locale.path, out);
@@ -488,7 +667,7 @@ async function main() {
   }
 
   const files = readdirSync(DIST, { recursive: true }).length;
-  console.log(`built ${written} pages (${files} files) for ${stable.tag}, beta ${data.releases.beta.tag}, ${data.stars} stars, ${(data.changelog ?? []).length} releases in the changelog${offline ? " (offline)" : ""}`);
+  console.log(`built ${written} pages (${files} files) for ${stable.tag}, beta ${data.releases.beta.tag}, ${data.stars} stars, ${(data.changelog ?? []).length} releases in the changelog, donations ${given ? "shown" : "without numbers"}${offline ? " (offline)" : ""}`);
   if (problems.length) {
     console.log(`${problems.length} translation problems (English used instead):`);
     for (const problem of problems.slice(0, 40)) console.log(`  ${problem}`);

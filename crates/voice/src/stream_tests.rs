@@ -124,9 +124,127 @@ fn stream_wants_follow_primary_sources_only() {
     receivers.announce(1, 51).unwrap();
     receivers.announce_rtx(51, 52).unwrap();
     receivers.announce(1, 53).unwrap();
-    assert_eq!(stream_sink_wants(&receivers)["d"], json!({"any":100,"51":100,"53":100}));
+    assert_eq!(stream_sink_wants(&receivers, None)["d"], json!({"any":100,"51":100,"53":100}));
     receivers.retain_user_sources(1, &[53]);
-    assert_eq!(stream_sink_wants(&receivers)["d"], json!({"any":100,"53":100}));
+    assert_eq!(stream_sink_wants(&receivers, None)["d"], json!({"any":100,"53":100}));
+    assert_eq!(
+        stream_sink_wants(&receivers, Some(921_600))["d"],
+        json!({"any":100,"53":100,"pixelCounts":{"53":921_600}})
+    );
+}
+
+#[test]
+fn a_video_follows_the_size_its_viewers_show_it_at() {
+    let mut known = None;
+    let mut wants = |data: Value| (viewers_want(&data, 51, &mut known), known);
+    // Nothing is said about the size, or about another video's.
+    assert_eq!(wants(json!({"any":100})), (false, None));
+    assert_eq!(wants(json!({"any":100,"51":100,"pixelCounts":{"53":4}})), (false, None));
+    assert_eq!(wants(json!({"any":100,"pixelCounts":{"51":57_600}})), (true, Some(57_600.0)));
+    // (A window that is being resized doesn't change the quality all the time.)
+    assert_eq!(wants(json!({"any":100,"pixelCounts":{"51":58_000}})), (false, Some(57_600.0)));
+    assert_eq!(wants(json!({"any":100,"pixelCounts":{"51":921_600}})), (true, Some(921_600.0)));
+    assert_eq!(wants(json!({"any":100,"pixelCounts":{"51":0}})), (true, None));
+}
+
+#[test]
+fn the_shown_size_is_told_once_it_settled() {
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let mut shown = Shown::new(start);
+    // Nothing is known at first, so nothing is said.
+    assert!(!shown.changed(0, at(900)) && shown.pixels().is_none());
+    // A window that is being resized waits until it rests.
+    assert!((0..50).all(|step| !shown.changed(100_000 + step, at(1000 + 20 * u64::from(step)))));
+    assert!(!shown.changed(100_049, at(2400)));
+    assert!(shown.changed(100_049, at(2500)));
+    assert_eq!(shown.pixels(), Some(100_049));
+    // (Once.)
+    assert!(!shown.changed(100_049, at(9000)));
+    // A size seen for a moment changes nothing.
+    assert!(!shown.changed(7, at(9100)) && !shown.changed(100_049, at(9120)) && !shown.changed(100_049, at(9900)));
+}
+
+/// The viewer's video for `seconds`, looked at 50 times a second as in `run_stream`:
+/// `pictures` and `packets` come each second. Says when a keyframe was asked for and
+/// whether the video counted as stalled at the end.
+fn watched(
+    watch: &mut VideoWatch,
+    receivers: &mut Receivers,
+    decoder: &DecoderQueue,
+    now: &mut Instant,
+    seconds: u32,
+    pictures: u32,
+    packets: u32,
+) -> (Vec<u32>, bool) {
+    let (mut asked, mut stalled) = (Vec::new(), false);
+    for tick in 0..seconds * 50 {
+        *now += Duration::from_millis(20);
+        let come = |each_second: u32| (tick + 1) * each_second / 50 - tick * each_second / 50;
+        (0..come(packets)).for_each(|_| watch.packet(*now));
+        decoder.counters.pictures.fetch_add(come(pictures).into(), Ordering::Relaxed);
+        stalled = watch.tick(receivers, decoder, *now);
+        if !receivers.take_keyframe_requests(now.into_std()).is_empty() {
+            asked.push(tick / 50);
+        }
+    }
+    (asked, stalled)
+}
+
+#[test]
+fn a_frozen_stream_comes_back_and_a_still_one_is_left_alone() {
+    let (decoder, _lost) = spawn_decoder(crate::video_receive::Output::new(|| {})).unwrap();
+    let mut receivers = Receivers::default();
+    receivers.announce(7, 700).unwrap();
+    assert!(receivers.accept(7, true));
+    let mut now = Instant::now();
+    let mut watch = VideoWatch::new(now);
+    let mut run = |receivers: &mut Receivers, seconds, pictures, packets| {
+        watched(&mut watch, receivers, &decoder, &mut now, seconds, pictures, packets)
+    };
+    assert_eq!(run(&mut receivers, 60, 30, 300), (vec![], false));
+    // A still picture (phones send nothing for one): asked about less and less.
+    let (asked, stalled) = run(&mut receivers, 120, 0, 0);
+    assert!(!stalled && asked.len() <= 6 && asked[0] >= 2, "{asked:?}");
+    // One keyframe answers each request: that is how it is with a still picture.
+    assert_eq!(run(&mut receivers, 5, 30, 300), (vec![], false));
+    // It moved again since: when nothing comes now, RustCord asks as soon as the first time.
+    let (asked, stalled) = run(&mut receivers, 5, 0, 0);
+    assert!(!stalled && asked.first().is_some_and(|second| (2..=3).contains(second)), "{asked:?}");
+    assert_eq!(run(&mut receivers, 5, 30, 300), (vec![], false));
+    // Packets that make no picture: something is wrong here, so RustCord asks within two
+    // seconds and starts over after four, as opening the stream again would.
+    let (asked, stalled) = run(&mut receivers, 3, 0, 300);
+    assert!(stalled && asked[0] == 1, "{asked:?}");
+    assert!(!receivers.awaiting());
+    let (asked, stalled) = run(&mut receivers, 2, 0, 300);
+    assert!(stalled && !asked.is_empty() && receivers.awaiting(), "{asked:?}");
+    // Its keyframe ends that.
+    assert!(receivers.accept(7, true));
+    assert_eq!(run(&mut receivers, 10, 30, 300), (vec![], false));
+}
+
+#[test]
+fn a_large_picture_may_take_its_time() {
+    let (decoder, _lost) = spawn_decoder(crate::video_receive::Output::new(|| {})).unwrap();
+    let mut receivers = Receivers::default();
+    receivers.announce(7, 700).unwrap();
+    assert!(receivers.accept(7, true) && !receivers.arriving());
+    let mut now = Instant::now();
+    let mut watch = VideoWatch::new(now);
+    // The first part of a keyframe; the rest comes slowly, but all of it.
+    assert!(receivers.push(700, 1, 90, false, &[0x7c, 0x85, 1]).is_none());
+    assert!(receivers.arriving());
+    let (asked, stalled) = watched(&mut watch, &mut receivers, &decoder, &mut now, 9, 0, 300);
+    assert!(stalled && asked.is_empty() && !receivers.awaiting(), "{asked:?}");
+    // Not forever.
+    let (asked, _) = watched(&mut watch, &mut receivers, &decoder, &mut now, 3, 0, 300);
+    assert!(!asked.is_empty() && receivers.awaiting(), "{asked:?}");
+    // Nor when a part of it is missing.
+    assert!(receivers.push(700, 9, 180, false, &[0x7c, 0x85, 1]).is_none());
+    assert!(receivers.push(700, 11, 180, false, &[0x7c, 0x05, 1]).is_none());
+    std::thread::sleep(Duration::from_millis(2));
+    assert!(!receivers.arriving());
 }
 
 #[tokio::test]
@@ -153,6 +271,8 @@ async fn exchange() {
             cursor: false,
             audio: true,
             follow: false,
+            native: (320, 240),
+            share: true,
         },
         frames,
         ready: ready.clone(),
@@ -379,18 +499,19 @@ async fn exchange() {
     let mut audio_packets = 0;
     let mut video_packets = 0;
     let mut previous_audio: Option<(u16, u32)> = None;
+    let mut clock_reports = Vec::new();
     loop {
         tokio::select! {
             _ = tick.tick() => {
                 assert!(ready.load(Ordering::Acquire));
                 let samples = (0..STREAM_AUDIO_FRAME).map(|i| ((i / 2) as f32 * if i % 2 == 0 { 0.06 } else { 0.1 }).sin() * 0.3).collect();
                 let _ = audio_tx.try_send(AudioChunk { samples, epoch: epoch.load(Ordering::Acquire) });
-                let _ = frames_tx.try_send(EncodedFrame { data: encoded.clone(), timestamp, keyframe: true });
+                let _ = frames_tx.try_send(EncodedFrame { data: encoded.clone(), timestamp, captured: std::time::Instant::now(), keyframe: true });
                 timestamp += 1800;
                 while let Ok(frame) = playback_rx.try_recv() {
                     heard |= frame.samples.as_flattened().iter().any(|sample| sample.abs() > 0.01);
                 }
-                if heard && sink.latest().is_some() && audio_packets >= 3 {
+                if heard && sink.latest().is_some() && audio_packets >= 3 && [41, 51].iter().all(|ssrc| clock_reports.contains(ssrc)) {
                     break;
                 }
             }
@@ -399,6 +520,14 @@ async fn exchange() {
                 assert_eq!(address, send_addr);
                 if length == 8 {
                     assert_eq!(&packet[..4], &[0x13, 0x37, 0xca, 0xfe]);
+                    continue;
+                }
+                if packet[1] == 200 {
+                    // What time it was at one point of the sound, or of the picture.
+                    let report = transport.open_rtcp(&packet[..length]).expect("Authenticated clock report");
+                    assert_eq!((report.len(), &report[..4]), (28, &[0x80, 200, 0, 6][..]));
+                    clock_reports.push(u32::from_be_bytes(report[4..8].try_into().unwrap()));
+                    view_udp.send_to(&packet[..length], view_addr).await.unwrap();
                     continue;
                 }
                 let rtp = transport.open(&packet[..length]).expect("Authenticated RTP");
@@ -430,13 +559,13 @@ async fn exchange() {
     assert!(audio_packets > 0 && video_packets > 0);
     let picture = sink.latest().unwrap();
     assert_eq!(
-        (picture.width, picture.height, picture.rgba.len()),
+        (picture.width, picture.height, picture.bytes.len()),
         (320, 240, 320 * 240 * 4)
     );
     // Another source and quality mid-stream: the same connection announces them again, with
     // the same SSRCs, and the capture's frames carry on.
     changes_tx
-        .send(Settings { source: SourceId::Window(2), width: 640, height: 480, fps: 15, cursor: false, audio: false, follow: false })
+        .send(Settings { source: SourceId::Window(2), width: 640, height: 480, fps: 15, cursor: false, audio: false, follow: false, native: (640, 480), share: true })
         .await
         .unwrap();
     let announcement = loop {
@@ -453,7 +582,7 @@ async fn exchange() {
     loop {
         tokio::select! {
             _ = tick.tick() => {
-                let _ = frames_tx.try_send(EncodedFrame { data: encoded.clone(), timestamp: new_timestamp, keyframe: true });
+                let _ = frames_tx.try_send(EncodedFrame { data: encoded.clone(), timestamp: new_timestamp, captured: std::time::Instant::now(), keyframe: true });
             }
             result = send_udp.recv_from(&mut packet) => {
                 let (length, _) = result.unwrap();
@@ -487,6 +616,64 @@ async fn exchange() {
     }
 }
 
+/// Sound left waiting by a hiccup catches up instead of staying late until the share ends;
+/// sound that is on time goes out sample for sample.
+#[test]
+fn shared_sound_that_fell_behind_catches_up() {
+    let play = |left: usize| {
+        let mut audio = share_encoder(true).unwrap().unwrap();
+        let mut at = 0u32;
+        let mut more = |audio: &mut StreamAudio, samples: usize| {
+            for _ in 0..samples / 2 {
+                let value = (at as f32 * 0.02).sin() * 0.5;
+                audio.pending.extend([value, -value]);
+                at += 1;
+            }
+        };
+        more(&mut audio, left);
+        let mut out = Vec::new();
+        let mut ages = Vec::new();
+        for _ in 0..50 * 20 {
+            more(&mut audio, STREAM_AUDIO_FRAME);
+            out.extend(audio.frame().expect("a whole frame waits"));
+            ages.push(audio.age);
+        }
+        (out, ages)
+    };
+    let (on_time, ages) = play(0);
+    for (i, pair) in on_time.as_chunks::<2>().0.iter().enumerate() {
+        let value = (i as f32 * 0.02).sin() * 0.5;
+        assert_eq!(*pair, [value, -value]);
+    }
+    assert!(ages.iter().all(|age| *age == Duration::from_millis(20)));
+    // 60 ms behind: a second of watching, then 5 ms closer every second.
+    let (late, ages) = play(STREAM_AUDIO_FRAME * 3);
+    assert_eq!(ages[0], Duration::from_millis(80));
+    assert_eq!(ages[49], Duration::from_millis(80), "not before it was watched for a second");
+    assert!(*ages.last().unwrap() <= Duration::from_millis(31), "{:?}", ages.last());
+    // No sample is dropped or repeated on the way: the wave never jumps.
+    let worst = late.as_chunks::<2>().0.windows(2).map(|w| (w[1][0] - w[0][0]).abs()).fold(0.0, f32::max);
+    assert!(worst < 0.0125, "{worst}");
+}
+
+/// Another application shared: what still waits from the one before isn't heard any more.
+#[test]
+fn sound_of_the_last_source_is_left_behind() {
+    let (send, mut source) = tokio::sync::mpsc::channel(8);
+    let mut audio = share_encoder(true).unwrap().unwrap();
+    let chunk = |epoch: u64, level: f32| crate::screen::AudioChunk { epoch, samples: vec![level; STREAM_AUDIO_FRAME].into() };
+    for _ in 0..3 {
+        send.try_send(chunk(0, 0.25)).unwrap();
+    }
+    assert_eq!(audio.next(&mut source, 0, true, Instant::now()), Some([0.25; STREAM_AUDIO_FRAME]));
+    audio.catching_up = true;
+    send.try_send(chunk(0, 0.25)).unwrap();
+    assert_eq!(audio.next(&mut source, 1, true, Instant::now()), None, "all of it from the last one");
+    assert!(!audio.catching_up);
+    send.try_send(chunk(1, 0.5)).unwrap();
+    assert_eq!(audio.next(&mut source, 1, true, Instant::now()), Some([0.5; STREAM_AUDIO_FRAME]));
+}
+
 #[tokio::test]
 async fn capture_failure_ends_the_stream_with_its_reason() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -502,6 +689,8 @@ async fn capture_failure_ends_the_stream_with_its_reason() {
             cursor: false,
             audio: false,
             follow: false,
+            native: (320, 240),
+            share: true,
         },
         frames,
         ready: Arc::new(AtomicBool::new(false)),

@@ -2,8 +2,9 @@
 //!
 //! The embedded web pages (Discord's login page, captchas, media players) are
 //! WebKitGTK views. wry places them inside RustCord's window through X11, so
-//! RustCord runs as an X11 window (XWayland on a Wayland desktop), and GTK has
-//! to be started on the UI thread and given its events every frame.
+//! RustCord runs as an X11 window (XWayland on a Wayland desktop) where there
+//! is an X server, and GTK has to be started on the UI thread and given its
+//! events every frame.
 
 use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
@@ -12,12 +13,21 @@ use std::os::linux::net::SocketAddrExt;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 static GTK_READY: AtomicBool = AtomicBool::new(false);
 
 static FORCED_X11: AtomicBool = AtomicBool::new(false);
+
+/// Why the X server the desktop names can't be used, if it can't: RustCord's
+/// window is a Wayland one then, without web pages in it.
+static NO_X_SERVER: OnceLock<String> = OnceLock::new();
+
+/// The connection `prefer_x11` found the X server with, kept until the window
+/// has its own: some desktops start XWayland when the first program connects
+/// and end it as the last one leaves.
+static X_SERVER: Mutex<Option<x11rb::rust_connection::RustConnection>> = Mutex::new(None);
 
 /// The variables `prefer_x11` changed, with the values they had before (`None`:
 /// not set). The programs RustCord starts get these back: a browser opened
@@ -44,6 +54,16 @@ pub fn prefer_x11() {
         changed.push(("WEBKIT_DISABLE_DMABUF_RENDERER", None));
     }
     if let (Some(wayland), Some(_)) = (std::env::var_os("WAYLAND_DISPLAY"), std::env::var_os("DISPLAY")) {
+        // A desktop without XWayland can still name a display (#772): asking
+        // for an X11 window there ended RustCord before it had one.
+        match x11rb::connect(None) {
+            Err(e) => {
+                let _ = NO_X_SERVER.set(e.to_string());
+                let _ = DESKTOP_ENV.set(changed);
+                return;
+            }
+            Ok((connection, _)) => *X_SERVER.lock().unwrap_or_else(|e| e.into_inner()) = Some(connection),
+        }
         changed.push(("WAYLAND_DISPLAY", Some(wayland)));
         changed.push(("GDK_BACKEND", std::env::var_os("GDK_BACKEND")));
         std::env::remove_var("WAYLAND_DISPLAY");
@@ -77,10 +97,105 @@ pub fn init() {
     if FORCED_X11.load(Ordering::Relaxed) {
         log::info!("linux: running as an X11 window (XWayland), for the embedded web pages");
     }
+    if let Some(why) = NO_X_SERVER.get() {
+        log::warn!("linux: the X server at DISPLAY can't be used ({why}), so RustCord runs as a Wayland window; Discord's login page and web players need XWayland");
+    }
     match gtk::init() {
         Ok(()) => GTK_READY.store(true, Ordering::Relaxed),
         Err(e) => log::warn!("linux: GTK didn't start ({e}); Discord's login page and web players are unavailable"),
     }
+}
+
+/// The window's own connection to the X server, which winit opened.
+fn window_display(cc: &eframe::CreationContext<'_>) -> Option<std::ptr::NonNull<std::ffi::c_void>> {
+    use raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
+    match cc.display_handle().ok()?.as_raw() {
+        RawDisplayHandle::Xlib(xlib) => xlib.display,
+        _ => None,
+    }
+}
+
+/// As the window opens: the mouse pointers of the desktop's theme. An X11
+/// program takes it from XCURSOR_THEME or the X server's resources, and a
+/// Wayland desktop may set neither (Hyprland, #718): RustCord, an X11 window
+/// there, then had libXcursor's default pointers. They're the ones chosen for
+/// GTK programs instead, as GTK does for its own windows.
+pub fn use_desktop_pointers(cc: &eframe::CreationContext<'_>) {
+    // (The window has its own connection now.)
+    X_SERVER.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let Some(display) = window_display(cc) else { return };
+    let Ok(xcursor) = x11_dl::xcursor::Xcursor::open() else { return };
+    let display = display.as_ptr().cast();
+    // SAFETY: winit's open connection, on the thread that uses it, before it
+    // loads a pointer; libXcursor copies the name.
+    unsafe {
+        if !(xcursor.XcursorGetTheme)(display).is_null() {
+            return;
+        }
+        let Some((theme, size)) = desktop_pointers() else { return };
+        let Ok(name) = std::ffi::CString::new(theme.as_str()) else { return };
+        (xcursor.XcursorSetTheme)(display, name.as_ptr());
+        // (A size someone gave X11 programs is kept.)
+        if size > 0 && std::env::var_os("XCURSOR_SIZE").is_none() {
+            (xcursor.XcursorSetDefaultSize)(display, size);
+        }
+        log::info!("linux: mouse pointers from the desktop's theme, {theme} ({size})");
+    }
+}
+
+/// The pointer theme chosen for GTK programs and its size (0: not said): with
+/// `gsettings`, where a Wayland desktop keeps it, or in GTK's settings.ini;
+/// else Hyprland's own, if it has pointers for X11 too.
+fn desktop_pointers() -> Option<(String, i32)> {
+    let gtk = GTK_READY.load(Ordering::Relaxed);
+    let places: [(bool, fn() -> Option<(String, i32)>); 3] = [(gtk, gsettings_pointers), (gtk, settings_ini_pointers), (true, hyprland_pointers)];
+    places.into_iter().filter(|(there, _)| *there).find_map(|(_, look)| look().filter(|(theme, _)| !theme.is_empty()))
+}
+
+fn gsettings_pointers() -> Option<(String, i32)> {
+    use gtk::gio::prelude::SettingsExt;
+    const INTERFACE: &str = "org.gnome.desktop.interface";
+    // (GLib ends the whole program over settings that aren't installed.)
+    let schema = gtk::gio::SettingsSchemaSource::default()?.lookup(INTERFACE, true)?;
+    if !schema.has_key("cursor-theme") || !schema.has_key("cursor-size") {
+        return None;
+    }
+    let settings = gtk::gio::Settings::new(INTERFACE);
+    // (Only what someone set: the schema names a theme of its own.)
+    let theme = settings.user_value("cursor-theme")?.get::<String>()?;
+    Some((theme, settings.user_value("cursor-size").and_then(|v| v.get::<i32>()).unwrap_or(0)))
+}
+
+fn settings_ini_pointers() -> Option<(String, i32)> {
+    use gtk::prelude::GtkSettingsExt;
+    let settings = gtk::Settings::default()?;
+    let theme = settings.gtk_cursor_theme_name()?.to_string();
+    // (Adwaita is what a distribution's own file may name; libXcursor's
+    // default is that one, or the one ~/.icons/default points to.)
+    (theme != "Adwaita").then(|| (theme, settings.gtk_cursor_theme_size()))
+}
+
+fn hyprland_pointers() -> Option<(String, i32)> {
+    let theme = std::env::var("HYPRCURSOR_THEME").ok()?;
+    let size = std::env::var("HYPRCURSOR_SIZE").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+    has_x_pointers(&theme, &icon_folders()).then_some((theme, size))
+}
+
+/// Where libXcursor looks for pointer themes.
+fn icon_folders() -> Vec<std::path::PathBuf> {
+    let home = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
+    let folders = std::env::var("XCURSOR_PATH").unwrap_or_else(|_| "~/.local/share/icons:~/.icons:/usr/share/icons:/usr/share/pixmaps".into());
+    let place = |folder: &str| match folder.strip_prefix("~/") {
+        Some(own) => Some(home.as_ref()?.join(own)),
+        None => Some(folder.into()),
+    };
+    folders.split(':').filter_map(place).collect()
+}
+
+/// Whether a theme has pointers X11 can show (one made for Hyprland alone has
+/// none).
+fn has_x_pointers(theme: &str, folders: &[std::path::PathBuf]) -> bool {
+    !theme.is_empty() && !theme.contains('/') && folders.iter().any(|f| f.join(theme).join("cursors").is_dir())
 }
 
 /// As the window opens: X errors on any connection but the window's own are
@@ -90,10 +205,7 @@ pub fn init() {
 /// error from WebKitGTK as the login page opened (GLXBadWindow under
 /// XWayland) made winit panic with "Failed to focus input context".
 pub fn keep_x_errors_apart(cc: &eframe::CreationContext<'_>) {
-    use raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
-    let Ok(handle) = cc.display_handle() else { return };
-    let RawDisplayHandle::Xlib(xlib) = handle.as_raw() else { return };
-    let Some(display) = xlib.display else { return };
+    let Some(display) = window_display(cc) else { return };
     // (As a number: the hook must be Send, and only compares it.)
     let window_display = display.as_ptr() as usize;
     static LOGGED: AtomicBool = AtomicBool::new(false);
@@ -108,6 +220,9 @@ pub fn keep_x_errors_apart(cc: &eframe::CreationContext<'_>) {
 
 /// `Err` with a message for the person when web pages can't be shown.
 pub fn web_pages_available() -> Result<(), String> {
+    if NO_X_SERVER.get().is_some() {
+        return Err(crate::i18n::tr("Web pages, such as Discord's login page, need XWayland, which isn't running on this desktop. Install it, then start RustCord again.").into());
+    }
     if GTK_READY.load(Ordering::Relaxed) {
         Ok(())
     } else {
@@ -126,6 +241,38 @@ pub fn pump(ctx: &eframe::egui::Context, web_page_open: bool) {
     }
     if web_page_open {
         ctx.request_repaint_after(Duration::from_millis(16));
+    }
+}
+
+/// As a web page closes: takes wry's message handler off it. The handler
+/// holds on to the very page it belongs to, so WebKit's network process of
+/// every page ever opened (Discord's login page, each web player) went on
+/// running until RustCord closed: 7 MB and nine threads each, on Ubuntu 22.04
+/// and 24.04.
+pub fn close_page(page: &wry::WebView) {
+    use gtk::glib::translate::ToGlibPtr;
+    use gtk::glib::{gobject_ffi, Cast, Object};
+    use std::ptr::null_mut;
+    use webkit2gtk::WebViewExt;
+    use wry::WebViewExtUnix;
+    let Some(messages) = page.webview().user_content_manager() else { return };
+    let object: *mut gobject_ffi::GObject = messages.upcast_ref::<Object>().to_glib_none().0;
+    // SAFETY: `messages` keeps the object, and with it its class, alive. A
+    // signal is only looked for by its name, and only its handlers go.
+    unsafe {
+        let signal = gobject_ffi::g_signal_lookup(c"script-message-received".as_ptr(), (*(*object).g_type_instance.g_class).g_type);
+        if signal == 0 {
+            return;
+        }
+        // (One by one: older GLib versions take off nothing when they are only
+        // told the signal, but do find its handlers.)
+        loop {
+            let handler = gobject_ffi::g_signal_handler_find(object, gobject_ffi::G_SIGNAL_MATCH_ID, signal, 0, null_mut(), null_mut(), null_mut());
+            if handler == 0 {
+                break;
+            }
+            gobject_ffi::g_signal_handler_disconnect(object, handler);
+        }
     }
 }
 
@@ -327,6 +474,17 @@ fn other_rustcords(uid: u32) -> Vec<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pointer_theme_for_hyprland_alone_is_left_out() {
+        let root = std::env::temp_dir().join(format!("rustcord-pointers-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("Bibata/cursors")).unwrap();
+        std::fs::create_dir_all(root.join("Rose/hyprcursors")).unwrap();
+        let folders = [root.clone()];
+        assert!(has_x_pointers("Bibata", &folders));
+        assert!(!has_x_pointers("Rose", &folders) && !has_x_pointers("", &folders) && !has_x_pointers("../Bibata", &folders));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn show_requires_the_same_user_and_preserves_a_slow_instance() {

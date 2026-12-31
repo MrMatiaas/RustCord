@@ -101,6 +101,7 @@ const GROUPS: &[(&str, &[Shortcut])] = &[
         "Navigation",
         &[
             edit(not_mac("Navigate between servers", &[&[K::Mod, K::Alt, K::Up], &[K::Mod, K::Alt, K::Down]]), &["server_up", "server_down"]),
+            all("Navigate between servers", &[&[K::Mod, K::Text("1–9")]]),
             edit(not_mac("Navigate between channels", &[&[K::Alt, K::Up], &[K::Alt, K::Down]]), &["channel_up", "channel_down"]),
             edit(not_mac("Navigate forward and backward in page history", &[&[K::Alt, K::Left], &[K::Alt, K::Right]]), &["back", "forward"]),
             edit(mac("Navigate forward and backward in page history", &[&[K::Mod, K::Text("[")], &[K::Mod, K::Text("]")]]), &["back", "forward"]),
@@ -112,6 +113,7 @@ const GROUPS: &[(&str, &[Shortcut])] = &[
             edit(all("Navigate to current call", &[&[K::Mod, K::Shift, K::Alt, K::Text("V")]]), &["current_call"]),
             edit(all("Toggle between last server and DMs", &[&[K::Mod, K::Alt, K::Right]]), &["last_server"]),
             edit(all("Toggle QuickSwitcher", &[&[K::Mod, K::Text("K")]]), &["quick_switcher"]),
+            edit(all("Run a command", &[&[K::Mod, K::Shift, K::Text("P")]]), &["commands"]),
             edit(all("Create or join a server", &[&[K::Mod, K::Shift, K::Text("N")]]), &["create_server"]),
         ],
     ),
@@ -234,9 +236,12 @@ pub const COMBOS_TOGGLE: &[KeyToken] = &[K::Mod, K::Text("/")];
 pub(crate) enum Action {
     Reload,
     QuickSwitcher,
+    /// Ctrl + Shift + P: the command palette (`palette.rs`).
+    Commands,
     Settings,
     Combos,
     Search,
+    SearchAll,
     Back,
     Forward,
     ZoomIn,
@@ -247,6 +252,7 @@ pub(crate) enum Action {
     CloseWindow,
     /// Discord's Ctrl + Alt + ↑ / ↓: the server above / below (`true`: below).
     Server(bool),
+    ServerAt(usize),
     /// Alt + ↑ / ↓: the channel above / below.
     Channel(bool),
     /// Alt + Shift + ↑ / ↓: the next unread channel up / down.
@@ -359,13 +365,14 @@ struct KeybindSpec {
 const SPECS: &[KeybindSpec] = &[
     KeybindSpec { id: "reload", action: Action::Reload, defaults: &[Def::modified(Key::R, false, false).any_shift()] },
     KeybindSpec { id: "quick_switcher", action: Action::QuickSwitcher, defaults: &[Def::modified(Key::K, false, false)] },
+    KeybindSpec { id: "commands", action: Action::Commands, defaults: &[Def::modified(Key::P, false, true)] },
     KeybindSpec { id: "settings", action: Action::Settings, defaults: &[Def::modified(Key::Comma, false, false)] },
     KeybindSpec {
         id: "combos",
         action: Action::Combos,
         defaults: &[Def::modified(Key::Slash, false, false).any_shift(), Def::modified(Key::Questionmark, false, false).any_shift()],
     },
-    KeybindSpec { id: "search", action: Action::Search, defaults: &[Def::modified(Key::F, false, false)] },
+    KeybindSpec { id: "search", action: Action::Search, defaults: &[Def::modified(Key::F, false, false), Def::modified(Key::F, false, true)] },
     KeybindSpec {
         id: "back",
         action: Action::Back,
@@ -442,7 +449,8 @@ fn answers(s: &KeybindSpec, mac: bool, overrides: &crate::keybinds::KeybindOverr
 /// the Custom Keybinds, which work in any app.
 pub(crate) fn conflicts(overrides: &crate::keybinds::KeybindOverrides, mac: bool, id: &str, candidate: &crate::keybinds::Binding) -> bool {
     let inbox = candidate.modifier && !candidate.alt && candidate.key() == Some(if candidate.shift { Key::E } else { Key::I });
-    inbox
+    let numbered = candidate.modifier && !candidate.alt && !candidate.shift && candidate.key().is_some_and(|k| numbered_server(k).is_some());
+    inbox || numbered
         || candidate.edits_text(mac)
         || candidate.virtual_key().is_some_and(|(vk, mods)| crate::hotkey::is_toggle(vk, mods))
         || SPECS.iter().any(|s| s.id != id && answers(s, mac, overrides, candidate))
@@ -508,6 +516,28 @@ pub(crate) fn shortcut_combos(s: &Shortcut, mac: bool, overrides: &crate::keybin
     s.binds.iter().flat_map(|id| current_bindings(id, mac, overrides).iter().map(binding_tokens).collect::<Vec<_>>()).collect()
 }
 
+/// The shortcuts the command palette lists: name, action and keys. Those with
+/// one action each, but for what the palette can't do or does itself.
+pub(super) fn commands(overrides: &crate::keybinds::KeybindOverrides) -> impl Iterator<Item = (&'static str, Action, String)> + '_ {
+    groups(MAC).flat_map(|(_, list)| list).filter_map(move |s| {
+        let [id] = s.binds else { return None };
+        let act = spec(id)?.action;
+        let keys = shortcut_combos(s, MAC, overrides).iter().map(|c| hint(c, MAC)).collect::<Vec<_>>().join(", ");
+        (!matches!(act, Action::Commands | Action::AnswerCall | Action::CloseWindow | Action::Settings)).then_some((s.label, act, keys))
+    })
+}
+
+/// A mouse side button goes back / forward through history, unless a keybind
+/// owns that button.
+fn mouse_history_action(button: egui::PointerButton, bound: impl FnOnce(u32) -> bool) -> Option<Action> {
+    let (vk, act) = match button {
+        egui::PointerButton::Extra1 => (crate::hotkey::MOUSE_BACK, Action::Back),
+        egui::PointerButton::Extra2 => (crate::hotkey::MOUSE_FORWARD, Action::Forward),
+        _ => return None,
+    };
+    (!bound(vk)).then_some(act)
+}
+
 /// The app-wide action for a key press, with the recorded shortcuts first:
 /// a changed shortcut replaces its built-in one, and one switched off has
 /// none. Never with Alt held unless the shortcut says so, so AltGr letters
@@ -524,7 +554,13 @@ pub(crate) fn action_with(key: Key, m: Modifiers, mac: bool, overrides: &crate::
         .iter()
         .filter(|s| !overrides.contains_key(s.id))
         .find(|s| s.defaults.iter().any(|d| d.on.matches(mac) && d.matches(key, m)))
-        .map(|s| s.action)
+        .map(|s| if s.action == Action::Search && m.shift { Action::SearchAll } else { s.action })
+        .or_else(|| {
+            if !m.command || m.alt || m.shift {
+                return None;
+            }
+            numbered_server(key).map(Action::ServerAt)
+        })
 }
 
 /// The app-wide action for a key press with the built-in shortcuts.
@@ -554,17 +590,26 @@ const COMBOS_DIM: &str = "keyboard_combos_dim";
 /// Whether a dialog other than Keyboard Combos is up. Every RustCord dialog
 /// dims the whole window with a layer of its own, so its covering layer
 /// (as of the last frame) is enough: no list of dialogs to keep up to date.
+/// The server and channel settings, which leave the title bar free, count too.
 pub(super) fn other_dialog_up(ctx: &egui::Context) -> bool {
     let screen = ctx.screen_rect().shrink(1.0);
     let combos_dim = egui::Id::new(COMBOS_DIM);
+    let settings = egui::Id::new(super::server_settings::LAYER);
     ctx.memory(|m| {
         m.layer_ids().any(|l| {
             matches!(l.order, Order::Foreground | Order::Tooltip)
                 && l.id != combos_dim
                 && m.areas().visible_last_frame(&l)
-                && m.area_rect(l.id).is_some_and(|r| r.contains_rect(screen))
+                && (l.id == settings || m.area_rect(l.id).is_some_and(|r| r.contains_rect(screen)))
         })
     })
+}
+
+/// Whether a menu, popout or dialog is up (as of the last frame, so also one
+/// that Escape has just closed).
+pub(super) fn popout_up(ctx: &egui::Context) -> bool {
+    let menu = |m: &egui::Memory| m.any_popup_open() || m.layer_ids().any(|l| l.order == Order::Foreground && m.areas().visible_last_frame(&l));
+    ctx.memory(menu) || other_dialog_up(ctx)
 }
 
 /// The dance arrows' keys, left to right.
@@ -574,25 +619,30 @@ impl RustCord {
     /// The channels the navigation keys step through in a place (a server,
     /// the Favourites server, or Home's DMs), top to bottom as its list shows
     /// them: text channels and joined threads, a folded category's only while
-    /// unread or open. The open channel counts whatever its kind.
-    fn nav_channels(&self, place: Option<Id>) -> Vec<Id> {
+    /// unread or open, and no threads a channel has folded away. The open
+    /// channel counts whatever its kind.
+    pub(crate) fn nav_channels(&self, place: Option<Id>) -> Vec<Id> {
         use crate::store::ChannelRow;
         let open = |id: Id| Some(id) == self.current_channel;
         let text = |id: Id| open(id) || self.store.channels.get(&id).is_some_and(|c| channel_kind::is_text(c.kind));
         let shown = |id: Id, category: Option<Id>| {
             !category.is_some_and(|p| self.collapsed.contains(&p)) || open(id) || self.store.is_unread(id) || self.store.mentions(id) > 0
         };
+        let mut folded = false;
         match place {
-            None => self.store.dm_list(),
+            None => self.dms_shown(),
             Some(FAVORITES) => self.store.favorite_channels().into_iter().filter(|f| !f.category && text(f.id)).map(|f| f.id).collect(),
             Some(g) => self
                 .store
                 .channel_rows(g)
                 .into_iter()
                 .filter_map(|r| match r {
-                    ChannelRow::Channel { id, parent, .. } => (text(id) && self.store.can_open_unasked(id) && shown(id, parent)).then_some(id),
-                    ChannelRow::Thread { id, category, .. } => shown(id, category).then_some(id),
-                    ChannelRow::Category { .. } | ChannelRow::Pinned => None,
+                    ChannelRow::Channel { id, parent, .. } => {
+                        folded = self.threads_hidden.contains(&id);
+                        (text(id) && self.store.can_open_unasked(id) && shown(id, parent)).then_some(id)
+                    }
+                    ChannelRow::Thread { id, category, .. } => (shown(id, category) && (!folded || open(id) || self.store.mentions(id) > 0)).then_some(id),
+                    _ => None,
                 })
                 .collect(),
         }
@@ -647,10 +697,7 @@ impl RustCord {
     /// then each folder's.
     fn rail_guilds(&self) -> Vec<Id> {
         let in_folders: Vec<Id> = self.store.folders.iter().flat_map(|f| f.guild_ids.iter().copied()).filter(|g| self.store.guilds.contains_key(g)).collect();
-        let placed: HashSet<Id> = in_folders.iter().copied().collect();
-        let mut order: Vec<Id> = self.store.guild_order.iter().copied().filter(|g| !placed.contains(g)).collect();
-        order.extend(in_folders);
-        order
+        server_order(&self.store.guild_order, in_folders)
     }
 
     /// The rail's places top to bottom: Home (`None`), the Favourites server
@@ -761,7 +808,7 @@ impl RustCord {
         }
     }
 
-    fn focus_search(&self, ctx: &egui::Context) {
+    fn focus_search(&mut self, ctx: &egui::Context, prefill: bool) {
         if self.settings_open {
             if !super::connections::dialog_open(ctx) {
                 // (The Plugins page has a search of its own.)
@@ -778,8 +825,8 @@ impl RustCord {
             if !self.requests_open && self.store_page.is_none() && self.friends_tab != crate::features::FriendsTab::AddFriend {
                 ctx.memory_mut(|m| m.request_focus(egui::Id::new("friends_search_edit")));
             }
-        } else if self.current_channel.is_some() && !self.guild_page_active() && !self.showing_call_view() {
-            ctx.memory_mut(|m| m.request_focus(egui::Id::new("chat_search_input")));
+        } else if let Some(ch) = self.current_channel.filter(|_| !self.guild_page_active() && !self.showing_call_view()) {
+            self.focus_channel_search(ctx, ch, prefill);
         }
     }
 
@@ -840,7 +887,7 @@ impl RustCord {
         if self.settings_open && crate::keybinds::recording(ctx).is_some() {
             return;
         }
-        let signed_in = self.screen == Screen::Main && self.captcha.is_none();
+        let signed_in = self.screen == Screen::Main && !self.checks.is_up() && !self.account_held();
         let combos = self.shortcuts_open;
         let keybinds = &self.prefs.keybinds;
         // (A Custom Keybind answers in any app, this window too.)
@@ -852,8 +899,15 @@ impl RustCord {
         let chat_key = ctx.input(|i| {
             i.events.iter().any(|e| matches!(e, egui::Event::Key { key, modifiers, pressed: true, .. } if action_with(*key, *modifiers, MAC, keybinds).is_some_and(|a| a.chat_only())))
         });
-        // Ctrl + Enter is left alone unless a call is ringing.
+        // Ctrl + Enter is left alone unless a call is ringing, and then too
+        // while it's what sends the message being written.
         let ringing = self.incoming_call().is_some();
+        let writing = ringing
+            && self.prefs.ctrl_enter_send
+            && ctx.memory(|m| m.focused()).is_some_and(|f| {
+                let on = |ch: &Id| f == super::translate_send::composer_id(*ch);
+                self.drafts.iter().any(|(ch, d)| !d.trim().is_empty() && on(ch)) || self.uploads.iter().any(|(ch, u)| !u.is_empty() && on(ch))
+            });
         let chat_free = chat_key
             && signed_in
             && !combos
@@ -861,6 +915,7 @@ impl RustCord {
             && self.switcher.is_none()
             && !self.settings_open
             && self.context_menu.is_none()
+            && self.add_role.is_none()
             && !self.onboarding_covers_chat()
             && !ctx.memory(|m| m.any_popup_open())
             && !other_dialog_up(ctx);
@@ -877,7 +932,7 @@ impl RustCord {
                 }
                 let Some(act) = action_with(*key, *modifiers, MAC, keybinds)
                     .filter(|_| !global(*key, *modifiers))
-                    .filter(|a| (signed_in || !a.signed_in_only()) && (chat_free || !a.chat_only()) && (ringing || *a != Action::AnswerCall))
+                    .filter(|a| (signed_in || !a.signed_in_only()) && (chat_free || !a.chat_only()) && (*a != Action::AnswerCall || (ringing && !(writing && *key == Key::Enter))))
                 else {
                     return true;
                 };
@@ -891,9 +946,9 @@ impl RustCord {
         // unless one is a keybind (Push-to-Talk, Toggle Mute, …).
         if signed_in {
             ctx.input(|i| {
-                for (button, vk, act) in [(egui::PointerButton::Extra1, crate::hotkey::MOUSE_BACK, Action::Back), (egui::PointerButton::Extra2, crate::hotkey::MOUSE_FORWARD, Action::Forward)] {
-                    if i.pointer.button_pressed(button) && !crate::hotkey::is_bound(vk) {
-                        actions.push(act);
+                for button in [egui::PointerButton::Extra1, egui::PointerButton::Extra2] {
+                    if i.pointer.button_pressed(button) {
+                        actions.extend(mouse_history_action(button, crate::hotkey::is_bound));
                     }
                 }
             });
@@ -902,125 +957,150 @@ impl RustCord {
             self.shortcuts_open = false;
         }
         for act in actions {
-            match act {
-                Action::Reload => self.refresh(ctx),
-                Action::QuickSwitcher => {
-                    if self.switcher.is_some() {
-                        self.close_switcher(ctx);
-                    } else if !other_dialog_up(ctx) {
-                        self.shortcuts_open = false;
-                        self.open_switcher(ctx);
-                    }
-                }
-                Action::Settings => {
-                    if self.settings_open {
-                        self.close_settings(ctx);
-                    } else if !other_dialog_up(ctx) {
-                        self.shortcuts_open = false;
-                        self.close_switcher(ctx);
-                        self.settings_open = true;
-                    }
-                }
-                Action::Combos => {
-                    if self.shortcuts_open {
-                        self.shortcuts_open = false;
-                    } else {
-                        self.open_keyboard_combos(ctx);
-                    }
-                }
-                Action::Search => self.focus_search(ctx),
-                Action::Back | Action::Forward => {
-                    if !self.shortcuts_open && self.switcher.is_none() && !other_dialog_up(ctx) {
-                        self.navigate_history(act == Action::Forward);
-                    }
-                }
-                Action::Server(down) | Action::Channel(down) | Action::Unread(down) | Action::Mention(down) => {
-                    if !self.shortcuts_open && self.switcher.is_none() && !other_dialog_up(ctx) {
-                        match act {
-                            Action::Server(_) => self.step_server(down),
-                            Action::Channel(_) => self.step_channel(down),
-                            _ => self.step_unread(down, matches!(act, Action::Mention(_))),
-                        }
-                    }
-                }
-                Action::ZoomIn => self.zoom_to(ctx, zoom_step(self.prefs.zoom, 0.1)),
-                Action::ZoomOut => self.zoom_to(ctx, zoom_step(self.prefs.zoom, -0.1)),
-                Action::ZoomReset => self.zoom_to(ctx, 1.0),
-                Action::Mute => self.toggle_self_mute(),
-                Action::Deafen => self.toggle_self_deaf(),
-                Action::CloseWindow => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
-                Action::Page(down) => {
-                    if let Some(ch) = self.current_channel {
-                        super::chat::page_chat(ctx, ch, if down { -1.0 } else { 1.0 });
-                    }
-                }
-                Action::MarkServerRead => self.mark_server_read(),
-                Action::Pins => {
-                    if let Some(ch) = self.current_channel {
-                        self.toggle_pins(ch);
-                    }
-                }
-                Action::Members => {
-                    if let Some(ch) = self.current_channel {
-                        self.toggle_member_list(ch);
-                    }
-                }
-                Action::Expression(tab) => {
-                    if let Some(ch) = self.composer_on_screen(ctx) {
-                        let anchor: Option<(Id, egui::Pos2, u64)> = ctx.data(|d| d.get_temp(egui::Id::new(super::chat::EXPRESSION_ANCHOR)));
-                        if let Some((_, at, _)) = anchor {
-                            self.toggle_expression(ch, tab, at);
-                        }
-                    }
-                }
-                Action::OldestUnread => {
-                    if let Some(ch) = self.current_channel {
-                        self.jump_to_new(ch);
-                    }
-                }
-                Action::Upload => {
-                    if let Some(ch) = self.composer_on_screen(ctx) {
-                        self.pick_files(ch);
-                    }
-                }
-                Action::CopyChannelLink => {
-                    if let Some(c) = self.current_channel.and_then(|c| self.store.channels.get(&c)) {
-                        let g = c.guild_id.map_or_else(|| "@me".to_string(), |g| g.to_string());
-                        ctx.copy_text(format!("https://discord.com/channels/{g}/{}", c.id));
-                    }
-                }
-                Action::CreateServer => {
-                    if !other_dialog_up(ctx) && self.switcher.is_none() {
-                        self.shortcuts_open = false;
-                        self.open_add_server();
-                    }
-                }
-                Action::Soundboard => {
-                    let button: Option<Rect> = ctx.data(|d| d.get_temp(egui::Id::new(super::soundboard::BUTTON_RECT)));
-                    if let Some(r) = button.filter(|_| self.voice.is_some()) {
-                        self.toggle_soundboard(r);
-                    }
-                }
-                Action::AnswerCall => {
-                    if let Some(ch) = self.incoming_call() {
-                        self.accept_call(ch);
-                    }
-                }
-                Action::CurrentCall => {
-                    if self.voice.is_some() && !other_dialog_up(ctx) {
-                        self.open_call_view();
-                    }
-                }
-                Action::LastServer => {
-                    if !other_dialog_up(ctx) && self.switcher.is_none() {
-                        self.last_server_or_home();
-                    }
-                }
-                Action::Help => ctx.open_url(egui::OpenUrl::new_tab("https://support.discord.com")),
-            }
+            self.run_action(ctx, act);
         }
         if self.zoom_unsaved.is_some() {
             ctx.request_repaint_after(ZOOM_SAVE_DELAY);
+        }
+    }
+
+    /// Do what a shortcut (or its entry in the command palette) stands for.
+    pub(super) fn run_action(&mut self, ctx: &egui::Context, act: Action) {
+        match act {
+            Action::Reload => self.refresh(ctx),
+            Action::QuickSwitcher => {
+                if self.switcher.is_some() {
+                    self.close_switcher(ctx);
+                } else if !other_dialog_up(ctx) {
+                    self.shortcuts_open = false;
+                    self.open_switcher(ctx);
+                }
+            }
+            Action::Commands => {
+                if self.switcher.as_ref().is_some_and(|s| s.commands()) {
+                    self.close_switcher(ctx);
+                } else if !other_dialog_up(ctx) {
+                    self.shortcuts_open = false;
+                    self.open_commands(ctx);
+                }
+            }
+            Action::Settings => {
+                if self.settings_open {
+                    self.close_settings(ctx);
+                } else if !other_dialog_up(ctx) {
+                    self.shortcuts_open = false;
+                    self.close_switcher(ctx);
+                    self.settings_open = true;
+                }
+            }
+            Action::Combos => {
+                if self.shortcuts_open {
+                    self.shortcuts_open = false;
+                } else {
+                    self.open_keyboard_combos(ctx);
+                }
+            }
+            Action::Search | Action::SearchAll => self.focus_search(ctx, act == Action::Search),
+            Action::Back | Action::Forward => {
+                if !self.shortcuts_open && self.switcher.is_none() && !other_dialog_up(ctx) {
+                    self.navigate_history(act == Action::Forward);
+                }
+            }
+            Action::ServerAt(index) => {
+                if !self.shortcuts_open && self.switcher.is_none() && !other_dialog_up(ctx) {
+                    if let Some(&place) = self.rail_places().get(index) {
+                        if place.is_none() && self.current_guild.is_none() {
+                            self.nav_to(None, None);
+                        } else {
+                            self.guild_pages.open = None;
+                            self.select_guild(place);
+                        }
+                    }
+                }
+            }
+            Action::Server(down) | Action::Channel(down) | Action::Unread(down) | Action::Mention(down) => {
+                if !self.shortcuts_open && self.switcher.is_none() && !other_dialog_up(ctx) {
+                    match act {
+                        Action::Server(_) => self.step_server(down),
+                        Action::Channel(_) => self.step_channel(down),
+                        _ => self.step_unread(down, matches!(act, Action::Mention(_))),
+                    }
+                }
+            }
+            Action::ZoomIn => self.zoom_to(ctx, zoom_step(self.prefs.zoom, 0.1)),
+            Action::ZoomOut => self.zoom_to(ctx, zoom_step(self.prefs.zoom, -0.1)),
+            Action::ZoomReset => self.zoom_to(ctx, 1.0),
+            Action::Mute => self.toggle_self_mute(),
+            Action::Deafen => self.toggle_self_deaf(),
+            Action::CloseWindow => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Action::Page(down) => {
+                if let Some(ch) = self.current_channel {
+                    super::chat::page_chat(ctx, ch, if down { -1.0 } else { 1.0 });
+                }
+            }
+            Action::MarkServerRead => self.mark_server_read(),
+            Action::Pins => {
+                if let Some(ch) = self.current_channel {
+                    self.toggle_pins(ch);
+                }
+            }
+            Action::Members => {
+                if let Some(ch) = self.current_channel {
+                    self.toggle_member_list(ch);
+                }
+            }
+            Action::Expression(tab) => {
+                if let Some(ch) = self.composer_on_screen(ctx) {
+                    let anchor: Option<(Id, egui::Pos2, u64)> = ctx.data(|d| d.get_temp(egui::Id::new(super::chat::EXPRESSION_ANCHOR)));
+                    if let Some((_, at, _)) = anchor {
+                        self.toggle_expression(ch, tab, at);
+                    }
+                }
+            }
+            Action::OldestUnread => {
+                if let Some(ch) = self.current_channel {
+                    self.jump_to_new(ch);
+                }
+            }
+            Action::Upload => {
+                if let Some(ch) = self.composer_on_screen(ctx) {
+                    self.pick_files(ch);
+                }
+            }
+            Action::CopyChannelLink => {
+                if let Some(c) = self.current_channel.and_then(|c| self.store.channels.get(&c)) {
+                    let g = c.guild_id.map_or_else(|| "@me".to_string(), |g| g.to_string());
+                    ctx.copy_text(format!("https://discord.com/channels/{g}/{}", c.id));
+                }
+            }
+            Action::CreateServer => {
+                if !other_dialog_up(ctx) && self.switcher.is_none() {
+                    self.shortcuts_open = false;
+                    self.open_add_server();
+                }
+            }
+            Action::Soundboard => {
+                let button: Option<Rect> = ctx.data(|d| d.get_temp(egui::Id::new(super::soundboard::BUTTON_RECT)));
+                if let Some(r) = button.filter(|_| self.voice.is_some()) {
+                    self.toggle_soundboard(r);
+                }
+            }
+            Action::AnswerCall => {
+                if let Some(ch) = self.incoming_call() {
+                    self.accept_call(ch);
+                }
+            }
+            Action::CurrentCall => {
+                if self.voice.is_some() && !other_dialog_up(ctx) {
+                    self.open_call_view();
+                }
+            }
+            Action::LastServer => {
+                if !other_dialog_up(ctx) && self.switcher.is_none() {
+                    self.last_server_or_home();
+                }
+            }
+            Action::Help => ctx.open_url(egui::OpenUrl::new_tab("https://support.discord.com")),
         }
     }
 
@@ -1344,9 +1424,40 @@ fn paint_groups(ui: &mut Ui, t: &Theme, w: f32, (groups, h): (Vec<Group>, f32)) 
     }
 }
 
+fn numbered_server(key: Key) -> Option<usize> {
+    [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9]
+        .iter().position(|k| *k == key)
+}
+
+fn server_order(guilds: &[Id], in_folders: Vec<Id>) -> Vec<Id> {
+    let placed: HashSet<Id> = in_folders.iter().copied().collect();
+    guilds.iter().copied().filter(|g| !placed.contains(g)).chain(in_folders).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numbered_servers_follow_the_flattened_rail() {
+        assert_eq!(server_order(&[Id(1), Id(2), Id(3)], vec![Id(3), Id(1)]), [Id(2), Id(3), Id(1)]);
+        for mac in [true, false] {
+            let m = Modifiers { command: true, ..Default::default() };
+            assert_eq!(action(Key::Num1, m, mac), Some(Action::ServerAt(0)));
+            assert_eq!(action(Key::Num9, m, mac), Some(Action::ServerAt(8)));
+        }
+    }
+
+    #[test]
+    fn side_mouse_buttons_navigate_history() {
+        use egui::PointerButton::{Extra1, Extra2, Primary, Secondary};
+        assert_eq!(mouse_history_action(Extra1, |_| false), Some(Action::Back));
+        assert_eq!(mouse_history_action(Extra2, |_| false), Some(Action::Forward));
+        assert_eq!(mouse_history_action(Extra1, |vk| vk == crate::hotkey::MOUSE_BACK), None);
+        assert_eq!(mouse_history_action(Extra2, |vk| vk == crate::hotkey::MOUSE_FORWARD), None);
+        assert_eq!(mouse_history_action(Primary, |_| false), None);
+        assert_eq!(mouse_history_action(Secondary, |_| false), None);
+    }
 
     #[test]
     fn keys_are_written_the_platform_way() {
@@ -1452,6 +1563,7 @@ mod tests {
             assert_eq!(action(Key::Minus, m, mac), Some(Action::ZoomOut));
             assert_eq!(action(Key::Num0, m, mac), Some(Action::ZoomReset));
             let shifted = Modifiers { shift: true, ..m };
+            assert_eq!(action(Key::F, shifted, mac), Some(Action::SearchAll));
             assert_eq!(action(Key::M, shifted, mac), Some(Action::Mute));
             assert_eq!(action(Key::D, shifted, mac), Some(Action::Deafen));
             // ⌘M (minimize on macOS) doesn't mute.

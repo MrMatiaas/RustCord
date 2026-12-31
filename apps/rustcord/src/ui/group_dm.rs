@@ -26,12 +26,13 @@ const CREATE_TAG: &str = "group-dm-create";
 const ADMIN_TAG: &str = "group-dm-admin";
 
 pub enum GroupAdmin {
-    Edit { channel: Id, original: String, name: String, icon: Option<Option<Picture>>, focus: bool, discard: bool },
+    Edit { channel: Id, original: String, name: String, icon: Option<Option<Picture>>, crop: Option<super::crop::Crop>, focus: bool, discard: bool },
     Member { channel: Id, user: Id, at: egui::Pos2, opened: u64, action: Option<MemberAction> },
 }
 
 #[derive(Clone, Copy)]
 pub enum MemberAction {
+    Ring,
     Remove,
     Transfer,
 }
@@ -112,9 +113,10 @@ impl RustCord {
             for user in &people {
                 let status = self.store.dot_status(user.id).to_string();
                 let sub = if Some(user.id) == me {
-                    self.custom_status_of(user.id).map(|custom| super::SubLine::Status { activity: None, more: 0, custom: Some(custom) })
+                    let custom = || self.custom_status_of(user.id).map(|custom| super::SubLine::Status { doing: Vec::new(), custom: Some(custom) });
+                    self.my_line(self.my_status_emoji()).or_else(custom)
                 } else {
-                    self.store.presences.get(&user.id).and_then(super::SubLine::of)
+                    self.store.presences.get(&user.id).and_then(|p| super::SubLine::under(&self.store, user, p, None))
                 };
                 let height = super::dense(if sub.is_some() { 44.0 } else { 42.0 });
                 let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
@@ -127,7 +129,7 @@ impl RustCord {
                     ui.painter().rect_filled(inner, 8.0, t.bg_hover);
                 }
                 if super::pressed_with_mouse(&resp) {
-                    self.profiles_wanted.borrow_mut().push((user.id, None));
+                    self.profiles_wanted.borrow_mut().push((user.id, None, discord::http::ProfilePlace::Card));
                 }
                 let dim = status == "offline" && !resp.hovered();
                 let opacity = ui.opacity();
@@ -140,8 +142,11 @@ impl RustCord {
                 if let Some(deco) = super::decoration_uri(user, resp.hovered()) {
                     egui::Image::new(deco).paint_at(ui, av.expand(av.width() * 0.1));
                 }
-                if !dim {
-                    paint_status_dot(ui, av.right_bottom() - vec2(3.0, 3.0), 5.0, &status, if resp.hovered() { super::over(t.bg_primary, t.bg_hover) } else { t.bg_primary });
+                let ring = if resp.hovered() { super::over(t.bg_primary, t.bg_hover) } else { t.bg_primary };
+                if let Some(left) = self.typing_in(ch, Some(user.id)) {
+                    super::typing_dots::paint_status(ui, av.right_bottom() - vec2(3.0, 3.0), &status, ring, left);
+                } else if !dim {
+                    paint_status_dot(ui, av.right_bottom() - vec2(3.0, 3.0), 5.0, &status, ring);
                 }
                 let painter = ui.painter_at(inner.with_max_x(inner.right() - 4.0));
                 let font = super::name_font(user, medium(16.0));
@@ -162,12 +167,14 @@ impl RustCord {
                 if owner == Some(user.id) {
                     let crown = Rect::from_min_size(pos2(x + 4.0, y - 7.0), vec2(14.0, 14.0));
                     painter.text(crown.center(), Align2::CENTER_CENTER, icon::CROWN, icon_font(14.0), CROWN);
-                    if ui.rect_contains_pointer(crown) {
+                    if eframe::pointer_over(ui, crown) {
                         resp.clone().on_hover_text(crate::i18n::tr("Group Owner"));
                     }
                 }
                 if let Some(sub) = &sub {
-                    sub.paint(ui, &painter, pos2(av.right() + 12.0, inner.center().y + 9.0), t.text_muted);
+                    let at = pos2(av.right() + 12.0, inner.center().y + 9.0);
+                    let doing = sub.paint_within(ui, &painter, at, painter.clip_rect().right() - at.x, t.text_muted, super::LineSize::SMALL);
+                    sub.tip(ui, doing, &resp);
                 }
                 ui.set_opacity(opacity);
                 if resp.clicked() {
@@ -177,6 +184,9 @@ impl RustCord {
                         channel: ch, user: user.id, at: resp.interact_pointer_pos().unwrap_or(rect.left_bottom()),
                         opened: ui.ctx().cumulative_pass_nr(), action: None,
                     });
+                } else if resp.secondary_clicked() && self.ring_action(user.id).is_some_and(|(channel, _)| channel == ch) {
+                    let at = resp.interact_pointer_pos().unwrap_or(rect.left_bottom());
+                    self.toggle_voice_menu(super::voice_menu::VoiceMenuKind::User(user.id, ch), Rect::from_min_size(at, vec2(1.0, 1.0)));
                 }
             }
             // Discord: 16 px under the list, 16 px in from the left, 8 from
@@ -197,7 +207,7 @@ impl RustCord {
             ui.add_space(super::USER_PANEL_SPACE / 2.0);
         });
         if let Some((user, at)) = open {
-            self.open_profile(user, None, at - vec2(352.0, 0.0));
+            self.open_profile(user, None, self.beside_member_list(at));
         }
         if invite {
             self.open_group_invite(ch);
@@ -207,7 +217,7 @@ impl RustCord {
     pub(super) fn open_group_edit(&mut self, channel: Id) {
         let Some(c) = self.store.channels.get(&channel).filter(|c| c.kind == channel_kind::GROUP_DM) else { return };
         let original = c.name.clone().unwrap_or_default();
-        self.group_admin = Some(GroupAdmin::Edit { channel, name: original.clone(), original, icon: None, focus: true, discard: false });
+        self.group_admin = Some(GroupAdmin::Edit { channel, name: original.clone(), original, icon: None, crop: None, focus: true, discard: false });
     }
 
     pub(super) fn group_admin_ui(&mut self, ctx: &egui::Context) {
@@ -238,7 +248,13 @@ impl RustCord {
                     *discard = false;
                 }
             }
-            GroupAdmin::Edit { original, name, icon, focus, discard, .. } => {
+            GroupAdmin::Edit { crop, icon, .. } if crop.is_some() => {
+                if let Some(upload) = super::crop::Crop::show(crop, ctx, t) {
+                    forget_preview(ctx, icon);
+                    *icon = Some(Some(super::profile_editor::preview_picture(ctx, upload)));
+                }
+            }
+            GroupAdmin::Edit { original, name, icon, crop, focus, discard, .. } => {
                 let has_icon = c.icon.as_ref().is_some_and(|h| !h.is_empty());
                 let changed = name != original || icon.is_some();
                 let mut enter = false;
@@ -260,10 +276,7 @@ impl RustCord {
                         ui.painter().circle_filled(pencil, 13.0, t.header_primary);
                         ui.painter().text(pencil, Align2::CENTER_CENTER, icon::EDIT, icon_font(14.0), t.bg_primary);
                         if pick.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(tr("Edit Group Icon")).clicked() {
-                            if let Some(picture) = pick_picture(ctx) {
-                                forget_preview(ctx, icon);
-                                *icon = Some(Some(picture));
-                            }
+                            *crop = pick_picture(1.0);
                         }
                         ui.add_space(8.0);
                         if remove && Button::critical("Remove Icon").size(Size::Sm).show(ui, t).clicked() {
@@ -301,6 +314,7 @@ impl RustCord {
                 if let Some(act) = *action {
                     let name = self.store.name_in(None, Some(channel), person);
                     let (title, body, button) = match act {
+                        MemberAction::Ring => return,
                         MemberAction::Transfer if person.bot => return,
                         MemberAction::Transfer => (
                             tr("Transfer Group Ownership").to_owned(),
@@ -316,6 +330,7 @@ impl RustCord {
                     let answer = Alert::new("group_member_confirm", &title, button.enabled(!busy)).subtitle(&body).show(ctx, t, |_| {});
                     if answer.confirm && !busy {
                         match act {
+                            MemberAction::Ring => return,
                             MemberAction::Transfer => self.api(ADMIN_TAG, reqwest::Method::PATCH, format!("/channels/{channel}"), Some(json!({"owner": user.to_string()}))),
                             MemberAction::Remove => self.api(ADMIN_TAG, reqwest::Method::DELETE, format!("/channels/{channel}/recipients/{user}"), None),
                         }
@@ -326,6 +341,9 @@ impl RustCord {
                     }
                 } else {
                     let mut rows = Vec::new();
+                    if let Some((_, label)) = self.ring_action(*user).filter(|(ch, _)| *ch == channel) {
+                        rows.push(item(None, tr(label), MemberAction::Ring));
+                    }
                     if !person.bot {
                         rows.push(item(Some(icon::CROWN), tr("Make Group Owner"), MemberAction::Transfer));
                     }
@@ -334,6 +352,10 @@ impl RustCord {
                     });
                     let mut rects = Vec::new();
                     draw_menu(ctx, t, egui::Id::new("group_member_menu"), *at, &rows, 0, action, &mut rects);
+                    if matches!(action, Some(MemberAction::Ring)) {
+                        self.ring_person(channel, *user);
+                        return;
+                    }
                     let outside = ctx.cumulative_pass_nr() > *opened + 1
                         && ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !rects.iter().any(|r| r.contains(p))));
                     if outside || ctx.input(|i| i.key_pressed(Key::Escape)) {
@@ -461,7 +483,7 @@ impl RustCord {
             ui.painter().text(x.center(), Align2::CENTER_CENTER, icon::CLOSE, icon_font(14.0), if xr.hovered() { t.header_primary } else { t.interactive_normal });
             close |= xr.clicked();
             let room_line = match left_to_add {
-                _ if fresh => crate::i18n::tr("Group DMs can have up to 10 members.").to_string(),
+                _ if fresh => crate::i18n::trf("{n} / {limit} member limit", &[("n", &(picked_now + 1)), ("limit", &MAX_MEMBERS)]),
                 0 => crate::i18n::tr("This group has reached its limit of 10 members.").to_string(),
                 1 => crate::i18n::tr("You can add 1 more person.").to_string(),
                 n => crate::i18n::trf("You can add {n} more people.", &[("n", &n)]),
@@ -529,7 +551,8 @@ impl RustCord {
                 .text_color(t.text_normal)
                 .vertical_align(egui::Align::Center);
             let resp = ui.put(field.shrink2(vec2(10.0, 1.0)), edit);
-            let enabled = !dialog.picked.is_empty() && !creating;
+            // (A new message with nobody picked is a group of your own, as on Discord.)
+            let enabled = (fresh || !dialog.picked.is_empty()) && !creating;
             // The main button: beside the search box, or the new message's Create Message at the bottom.
             let main_button = |ui: &mut Ui, button: Rect, label: &str| -> bool {
                 let br = ui.interact(button, egui::Id::new("group_invite_add"), if enabled { Sense::click() } else { Sense::hover() });
@@ -541,7 +564,7 @@ impl RustCord {
             if !fresh {
                 add |= main_button(ui, button, if is_group { "Add" } else { "Create" });
             }
-            add |= enabled && resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            add |= enabled && !dialog.picked.is_empty() && resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
             ui.add_space(if fresh { 4.0 } else { 6.0 });
             let (hint, _) = ui.allocate_exact_size(vec2(DIALOG_W, 16.0), Sense::hover());
             ui.painter().text(pos2(left, hint.center().y), Align2::LEFT_CENTER, crate::i18n::tr("Add friends to group DMs."), FontId::proportional(12.0), t.header_secondary);
@@ -616,7 +639,7 @@ impl RustCord {
                 // One request per person, as Discord's client does.
                 for user in &picked {
                     log::info!("group dm: adding {user} to {ch}");
-                    self.api(&add_tag(*user), reqwest::Method::PUT, format!("/channels/{ch}/recipients/{user}"), None);
+                    self.api_context(&add_tag(*user), reqwest::Method::PUT, format!("/channels/{ch}/recipients/{user}"), None, json!({ "location": "Add Friends to DM" }));
                 }
                 self.group_adds.extend(picked);
                 self.group_invite = None;
@@ -624,7 +647,7 @@ impl RustCord {
                 let mut recipients: Vec<Id> = channel.iter().flat_map(|c| c.recipients.iter().map(|u| u.id)).collect();
                 recipients.extend(picked);
                 log::info!("group dm: starting a conversation of {} people", recipients.len() + 1);
-                self.api(CREATE_TAG, reqwest::Method::POST, "/users/@me/channels", Some(json!({ "recipients": recipients })));
+                self.api_context(CREATE_TAG, reqwest::Method::POST, "/users/@me/channels", Some(json!({ "recipients": recipients })), json!({ "location": "New Group DM" }));
             }
         } else if close {
             ctx.memory_mut(|m| m.surrender_focus(search_id));

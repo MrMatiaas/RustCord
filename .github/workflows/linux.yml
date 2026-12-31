@@ -1,42 +1,95 @@
 # Builds RustCord for Linux on GitHub's machines. Every push gets a download
 # under the run's "Artifacts". A version tag (v1.2.3) also attaches the
-# .tar.gz to that version's draft release, next to the Windows installer; the
-# release is published once everything is attached (releases are immutable
-# from then on, with GitHub's release attestation).
+# .tar.gz and .AppImage to that version's draft release, next to the Windows
+# installer; the release is published once everything is attached (releases
+# are immutable from then on, with GitHub's release attestation).
 name: Linux build
 
 on:
   push:
     branches: [main, linux]
     tags: ["v*"]
+    paths-ignore: &no-app-code
+      # Nothing here ends up in RustCord for Linux. (A version tag always builds.)
+      - "*.md"
+      - "apps/setup/i18n/**"
+      - "apps/setup/src/**"
+      - "bucket/**"
+      - "build-installer.cmd"
+      - "docs/**"
+      - "packaging/macos/**"
+      - "packaging/windows-arm64.*"
+      - "packaging/winget/**"
+      - "server/**"
+      - "trailer/**"
+      - "website/**"
+      - ".github/ISSUE_TEMPLATE/**"
+      - ".github/web-client/**"
+      - ".github/*.*"
+      - ".github/workflows/build-cache.yml"
+      - ".github/workflows/macos.yml"
+      - ".github/workflows/package-managers.yml"
+      - ".github/workflows/web-client.yml"
+      - ".github/workflows/website.yml"
+      - ".github/workflows/windows.yml"
   pull_request:
+    paths-ignore: *no-app-code
   workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  # A newer push to the same branch or pull request stops the build before it. Version
+  # tags are never stopped: their build makes the release's files. (Nor does a push stop a
+  # build that was started by hand or by build-cache.yml.)
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+# The build and the tests run side by side, each on its own machine: they compile everything
+# in different ways, so one gains nothing from waiting for the other.
 jobs:
   build:
+    # The commit that starts a version ("RustCord 1.2.3: ...") is pushed with its tag, which
+    # builds the same code: once is enough.
+    if: &once ${{ github.event_name != 'push' || github.ref_type == 'tag' || !startsWith(github.event.head_commit.message, 'RustCord 0.') }}
     # The oldest supported Ubuntu with WebKitGTK 4.1: the binary then runs on
     # Ubuntu 22.04+, Debian 12+, Fedora 36+ and other distributions this new.
-    strategy:
+    strategy: &machines
       fail-fast: false
       matrix:
         include:
           - arch: x86_64
             runner: ubuntu-22.04
+            # (appimagetool 1.9.1's SHA-256: this version and no other makes the AppImage.)
+            appimagetool: ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0
           - arch: aarch64
             runner: ubuntu-22.04-arm
+            appimagetool: f0837e7448a0c1e4e650a93bb3e85802546e60654ef287576f46c71c126a9158
     runs-on: ${{ matrix.runner }}
+    env:
+      # Optimising all crates together takes more than half of the build. Only a version's
+      # files need it; without it the same code is checked, and an artifact is a little slower.
+      CARGO_PROFILE_RELEASE_LTO: ${{ github.ref_type == 'tag' && 'thin' || 'off' }}
     steps:
-      - uses: actions/checkout@v7
+      - &checkout
+        uses: actions/checkout@v7
         with:
           persist-credentials: false
 
-      - name: Install the system libraries
+      - &system-libraries
+        name: Install the system libraries
         # libunwind-dev is asked for by name: GStreamer's headers need it, and apt replaces
         # the runner's preinstalled libunwind-14-dev only when it is requested directly.
+        #
+        # GitHub's own copy of Ubuntu's packages was once down to 100 kB a second, and this took
+        # 12 minutes instead of half a minute: below 1 MB a second, Ubuntu's own server is used.
         run: |
+          if [ "$(uname -m)" = x86_64 ]; then
+            list=http://azure.archive.ubuntu.com/ubuntu/dists/jammy/main/binary-amd64/Packages.gz
+            speed=$(curl -s -o /dev/null -m 10 -w '%{speed_download}' "$list" || true)
+            if [ "${speed%.*}" -lt 1000000 ]; then sudo sed -i /azure/d /etc/apt/apt-mirrors.txt; fi
+          fi
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             pkg-config cmake nasm clang libclang-dev \
@@ -45,9 +98,22 @@ jobs:
             libpulse-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libunwind-dev \
             gstreamer1.0-plugins-base
 
-      - uses: dtolnay/rust-toolchain@stable
+      - &rust
+        uses: dtolnay/rust-toolchain@stable
 
-      - uses: Swatinem/rust-cache@v2
+      - &pack-tighter
+        if: github.event_name == 'workflow_dispatch'
+        uses: ./.github/actions/pack-tighter
+
+      - &cache
+        # The compiled dependencies, kept between runs. Only the runs that build-cache.yml
+        # starts store them: GitHub keeps 10 GB for the whole repository, and copies from every
+        # other run mostly pushed out the ones that were still needed.
+        uses: Swatinem/rust-cache@v2
+        with:
+          # (v0's copies hold the build and the tests together, from when they were one job.)
+          prefix-key: v1-rust
+          save-if: ${{ github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' }}
 
       - name: Build
         # The badge registry's address comes from a repository secret, like
@@ -68,6 +134,15 @@ jobs:
       - name: Package
         run: sh packaging/linux/package.sh
 
+      - name: Build the AppImage
+        run: |
+          tool="/tmp/appimagetool-${{ matrix.arch }}.AppImage"
+          curl -fsSL -o "$tool" "https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-${{ matrix.arch }}.AppImage"
+          echo "${{ matrix.appimagetool }}  $tool" | sha256sum -c -
+          chmod +x "$tool"
+          # The runner has no FUSE, so the tool unpacks itself first.
+          APPIMAGE_EXTRACT_AND_RUN=1 APPIMAGETOOL="$tool" sh packaging/linux/appimage.sh
+
       - name: Memory check
         if: matrix.arch == 'x86_64'
         # How much RAM the build holds on Linux (the demo on a virtual screen,
@@ -84,6 +159,27 @@ jobs:
           path: |
             dist/*.tar.gz
             dist/*.tar.gz.sha256
+            dist/*.AppImage
+            dist/*.AppImage.sha256
+
+      - &leave-out-history
+        if: github.event_name == 'workflow_dispatch'
+        uses: ./.github/actions/leave-out-history
+
+  test:
+    if: *once
+    strategy: *machines
+    runs-on: ${{ matrix.runner }}
+    env:
+      # Without debug information the tests build faster and their cache is smaller. A
+      # failed test still says its file and line.
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - *checkout
+      - *system-libraries
+      - *rust
+      - *pack-tighter
+      - *cache
 
       - name: Video decoders for the tests
         # MP4 demuxing (plugins-good) and H.264/AAC decoding (libav), so the
@@ -93,17 +189,24 @@ jobs:
       - name: Test
         # A test that hangs fails the run instead of holding the runner for hours.
         timeout-minutes: 30
-        run: cargo test --locked -p discord -p rencord -p voice -p rustcord -p egui-winit
+        run: |
+          cargo test --locked -p discord -p rencord -p voice -p rustcord -p egui-winit
+          cargo test --locked -p egui --lib
 
       - name: Test the login page's script
         run: node apps/rustcord/src/login-handoff.test.mjs
+
+      - name: Test the website's check of team messages
+        run: node website/lib/team-message.test.mjs
+
+      - *leave-out-history
 
   release:
     # The only job that may write to the repository: it attaches what `build`
     # made, and runs nothing from the repository itself.
     needs: build
-    # As before, the build is attached even when a later step of `build` (the
-    # tests) failed. Without a build there is nothing to download, and this fails.
+    # The build is attached even when a later step of `build` or the tests failed.
+    # Without a build there is nothing to download, and this fails.
     if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ubuntu-latest
     permissions:
@@ -120,4 +223,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
-        run: gh release upload "$TAG" dist/*-linux-{x86_64,aarch64}.tar.gz{,.sha256} --clobber
+        run: gh release upload "$TAG" dist/*-linux-{x86_64,aarch64}.{tar.gz,AppImage}{,.sha256} --clobber

@@ -13,6 +13,7 @@
 //! rest (joiners, variation selectors, skin tones…) are zero-wide.
 
 use crate::TextureId;
+use std::cell::RefCell;
 use std::sync::OnceLock;
 
 /// Looks up the texture for an emoji sequence ("👍🏽"). `None`: not loaded
@@ -32,7 +33,71 @@ pub(crate) fn enabled() -> bool {
 }
 
 pub(crate) fn texture(seq: &str) -> Option<TextureId> {
+    ASKED.with_borrow_mut(|asked| {
+        if let Some(asked) = asked {
+            asked.push(seq.to_owned());
+        }
+    });
+    if let Some(own) = HERE.with_borrow(|own| own.as_ref().map(|source| source(seq))) {
+        return own;
+    }
     SOURCE.get().and_then(|s| s(seq))
+}
+
+thread_local! {
+    static HERE: RefCell<Option<Box<dyn Fn(&str) -> Option<TextureId>>>> = const { RefCell::new(None) };
+}
+
+/// This thread's own source of pictures: for a context of its own, which the
+/// application's textures don't belong to. `None`: the application's again.
+pub fn set_source_here(source: Option<Box<dyn Fn(&str) -> Option<TextureId>>>) {
+    HERE.set(source);
+}
+
+// The source is told of an emoji every time it is drawn: that is how the
+// application knows which pictures are on screen. Whoever draws triangles
+// again without tessellating the text again has to ask for its pictures again.
+
+thread_local! {
+    /// The sequences asked for on this thread, while someone notes them.
+    static ASKED: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+}
+
+/// Notes the sequences this thread asks for from now on, after these.
+pub fn note_asked(asked: Vec<String>) {
+    ASKED.set(Some(asked));
+}
+
+/// How many are noted by now.
+pub fn asked() -> usize {
+    ASKED.with_borrow(|asked| asked.as_ref().map_or(0, Vec::len))
+}
+
+/// Stops noting them: here they are.
+pub fn take_asked() -> Vec<String> {
+    ASKED.take().unwrap_or_default()
+}
+
+/// Asks for these once more.
+pub fn ask_again(sequences: &[String]) {
+    if let Some(source) = SOURCE.get() {
+        for seq in sequences {
+            source(seq);
+        }
+    }
+}
+
+/// Bumped by [`asked_for_all`].
+static FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A frame has asked for every picture there is on screen.
+pub fn asked_for_all() {
+    FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// How many frames have.
+pub fn frames_that_asked() -> u64 {
+    FRAMES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Bumped by [`pictures_changed`].
@@ -81,6 +146,10 @@ fn is_regional(c: u32) -> bool {
 
 /// Pictographs that are always emoji.
 fn is_pictograph(c: u32) -> bool {
+    // (Nearly every letter: no need to look it up.)
+    if c < BMP_PRESENTATION[0] {
+        return false;
+    }
     matches!(c,
         0x1F004 | 0x1F0CF | 0x1F18E | 0x1F191..=0x1F19A | 0x1F201 | 0x1F21A | 0x1F22F
         | 0x1F232..=0x1F23A | 0x1F250 | 0x1F251 | 0x1F300..=0x1F64F | 0x1F680..=0x1F6FF
@@ -89,11 +158,36 @@ fn is_pictograph(c: u32) -> bool {
 }
 
 /// Symbols that become emoji when followed by U+FE0F (e.g. ❤️, ☀️, ©️).
+/// The ones that are people or hands do so with a skin tone too (✌🏽).
 fn is_text_default(c: u32) -> bool {
     matches!(c,
         0x00A9 | 0x00AE | 0x203C | 0x2049 | 0x2122 | 0x2139 | 0x2194..=0x2199 | 0x21A9 | 0x21AA
         | 0x231A..=0x23FF | 0x24C2 | 0x25AA..=0x25FE | 0x2600..=0x27BF | 0x2934 | 0x2935
         | 0x2B05..=0x2B55 | 0x3030 | 0x303D | 0x3297 | 0x3299 | 0x1F170..=0x1F17F | 0x1F321..=0x1F3FF)
+}
+
+fn is_skin_tone(c: u32) -> bool {
+    (0x1F3FB..=0x1F3FF).contains(&c)
+}
+
+/// The emoji sequence that character `at` of `text` belongs to, if it does to
+/// one (all of them in characters): the keyboard and the mouse take it as one.
+pub fn emoji_at(text: &str, at: usize) -> Option<std::ops::Range<usize>> {
+    if !may_contain(text) {
+        return None;
+    }
+    // (From the start on: only that tells which two letters make a flag.)
+    let chars: Vec<char> = text.chars().collect();
+    let mut start = 0;
+    while start <= at {
+        let len = emoji_len(&chars, start);
+        let end = start + len.unwrap_or(1);
+        if at < end {
+            return len.map(|_| start..end);
+        }
+        start = end;
+    }
+    None
 }
 
 /// Length (in chars) of the emoji sequence starting at `i`, if there is one.
@@ -118,7 +212,8 @@ pub fn emoji_len(chars: &[char], i: usize) -> Option<usize> {
     if next == Some(0xFE0E) {
         return None;
     }
-    if !(is_pictograph(c) || (is_text_default(c) && next == Some(0xFE0F))) {
+    let toned = matches!(c, 0x261D | 0x26F9 | 0x270C | 0x270D) && next.is_some_and(is_skin_tone);
+    if !(is_pictograph(c) || toned || (is_text_default(c) && next == Some(0xFE0F))) {
         return None;
     }
 
@@ -126,7 +221,8 @@ pub fn emoji_len(chars: &[char], i: usize) -> Option<usize> {
     loop {
         match chars.get(j).map(|c| *c as u32) {
             Some(0xFE0F | 0x20E3 | 0x1F3FB..=0x1F3FF | 0xE0020..=0xE007F) => j += 1,
-            Some(0x200D) if chars.get(j + 1).is_some() => j += 2,
+            // (Not a line break or a letter behind a joiner left over.)
+            Some(0x200D) if chars.get(j + 1).is_some_and(|c| is_pictograph(*c as u32) || is_text_default(*c as u32)) => j += 2,
             _ => break,
         }
     }

@@ -307,16 +307,16 @@ mod tests {
 
         let mut before = hotkey::Before::default();
         within("the Push to Talk recorder", || hotkey::any_pressed(&mut before) == Some(F24));
-        let (mut before, mut best) = (hotkey::Before::default(), None);
-        within("the toggle recorder", || hotkey::record_step(&mut best, hotkey::toggle_combo_pressed(&mut before)) == Some((F24, 0)));
+        let mut recording = hotkey::Recording::default();
+        within("the toggle recorder", || recording.look() == Some((F24, 0)));
 
         hotkey::set_push_to_talk(Some(F24));
         within("Push to Talk held", || hotkey::take_push_to_talk_changes().into_iter().any(|on| on));
         within("Push to Talk let go", || hotkey::take_push_to_talk_changes().into_iter().any(|on| !on));
         hotkey::set_push_to_talk(None);
 
-        hotkey::set_toggle_keys([Some((F24, 0)), None, None, None]);
+        hotkey::set_toggle_keys([None, Some((F24, 0)), None, None, None]);
         within("Toggle Mute", || hotkey::take_toggles().has(Toggle::Mute));
-        hotkey::set_toggle_keys([None; 4]);
+        hotkey::set_toggle_keys([None; Toggle::ALL.len()]);
     }
 }

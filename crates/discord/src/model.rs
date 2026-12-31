@@ -4,7 +4,7 @@
 //! vary between API revisions and partial objects are common.
 
 use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::fmt;
 
 /// First second of 2015, the epoch Discord snowflakes count from.
@@ -169,6 +169,10 @@ pub struct Activity {
     /// The session it comes from (an invite to it names it).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    /// Which line its app wants under your name in lists: 0 the name,
+    /// 1 `state`, 2 `details` (see [`Activity::picked_line`]).
+    #[serde(deserialize_with = "lenient_u8", skip_serializing_if = "Option::is_none")]
+    pub status_display_type: Option<u8>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
@@ -191,6 +195,16 @@ pub struct ActivityTimestamps {
 }
 
 /// `null` (as well as a missing field) reads as the type's default.
+/// A date and time as Discord writes one, in ms since 1970 (0: none).
+fn moment<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+    Ok(moment_ms(&Value::deserialize(d)?))
+}
+
+/// See [`moment`].
+pub fn moment_ms(v: &Value) -> u64 {
+    v.as_str().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()).and_then(|t| t.timestamp_millis().try_into().ok()).unwrap_or(0)
+}
+
 fn null_default<'de, D: Deserializer<'de>, T: Default + Deserialize<'de>>(d: D) -> Result<T, D::Error> {
     Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
 }
@@ -202,11 +216,71 @@ fn readable_items<'de, D: Deserializer<'de>, T: de::DeserializeOwned>(d: D) -> R
     Ok(items.into_iter().filter_map(|v| serde_json::from_value(v).ok()).collect())
 }
 
+/// `v` as a `T` (one of the records here, whose every field may be missing).
+/// What can't be read in it (null where there was always a number, a kind of
+/// value Discord added since) counts as missing: one odd field of one role
+/// cost a server all its channels before. `None` without a readable `id`.
+pub fn read<T: de::DeserializeOwned>(v: &Value) -> Option<T> {
+    if let Ok(t) = T::deserialize(v) {
+        return Some(t);
+    }
+    if !v.is_object() {
+        return None;
+    }
+    let kind = std::any::type_name::<T>().rsplit("::").next().unwrap_or_default();
+    let mut gone = Vec::new();
+    let kept = readable(v, kind, &mut gone, &|v| T::deserialize(v).is_ok());
+    log::warn!("{kind}: couldn't read {}", gone.join(", "));
+    T::deserialize(&kept.filter(|k| k.get("id").is_some() || v.get("id").is_none())?).ok()
+}
+
+/// What of `v` (called `name`) can be read: a list without the items that
+/// can't, an object without the fields that can't, however deep they sit.
+/// `gone` gets the names and kinds of what is left out, never its contents.
+fn readable(v: &Value, name: &str, gone: &mut Vec<String>, reads: &dyn Fn(&Value) -> bool) -> Option<Value> {
+    if reads(v) {
+        return Some(v.clone());
+    }
+    let (what, kept) = match v {
+        Value::Array(items) => {
+            let mut kept = Vec::new();
+            for item in items {
+                kept.extend(readable(item, name, gone, &|i| reads(&json!([i]))));
+            }
+            ("a list", Value::Array(kept))
+        }
+        Value::Object(fields) => {
+            let mut kept = serde_json::Map::new();
+            for (key, field) in fields {
+                if let Some(field) = readable(field, key, gone, &|f| reads(&json!({ key: f }))) {
+                    kept.insert(key.clone(), field);
+                }
+            }
+            ("an object", Value::Object(kept))
+        }
+        Value::Null => ("null", Value::Null),
+        Value::Bool(_) => ("true or false", Value::Null),
+        Value::Number(_) => ("a number", Value::Null),
+        Value::String(_) => ("text", Value::Null),
+    };
+    if !kept.is_null() && reads(&kept) {
+        return Some(kept);
+    }
+    gone.push(format!("{name} ({what})"));
+    None
+}
+
+/// A list of records, each read as [`read`] reads it. `None` when it's no list.
+pub fn read_list<T: de::DeserializeOwned>(v: &Value) -> Option<Vec<T>> {
+    Some(v.as_array()?.iter().filter_map(read).collect())
+}
+
 /// A list given as itself, or as its JSON text. READY's servers keep their
 /// channels, roles, emoji and stickers as the text they arrived in (see
 /// `gateway::ready_lite`) and are read from it straight into these records:
 /// as a `Value` tree first, they took ten times the memory (53 MB for 130
-/// servers, twice per start: the saved copy and the live one). Null is empty.
+/// servers, twice per start: the saved copy and the live one). Null is empty;
+/// an item goes through [`read`] when it can't be read as it is.
 fn list_or_text<'de, D: Deserializer<'de>, T: de::DeserializeOwned>(d: D) -> Result<Vec<T>, D::Error> {
     struct ListOrText<T>(std::marker::PhantomData<T>);
     impl<'de, T: de::DeserializeOwned> de::Visitor<'de> for ListOrText<T> {
@@ -214,11 +288,23 @@ fn list_or_text<'de, D: Deserializer<'de>, T: de::DeserializeOwned>(d: D) -> Res
         fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
             f.write_str("a list, or its JSON text")
         }
-        fn visit_seq<A: de::SeqAccess<'de>>(self, seq: A) -> Result<Vec<T>, A::Error> {
-            Vec::<T>::deserialize(de::value::SeqAccessDeserializer::new(seq))
+        fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<T>, A::Error> {
+            let mut items = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(1024));
+            while let Some(v) = seq.next_element::<Value>()? {
+                items.extend(read(&v));
+            }
+            Ok(items)
         }
         fn visit_str<E: de::Error>(self, text: &str) -> Result<Vec<T>, E> {
-            serde_json::from_str(text).map_err(E::custom)
+            if let Ok(items) = serde_json::from_str(text) {
+                return Ok(items);
+            }
+            let items: Vec<&serde_json::value::RawValue> = serde_json::from_str(text).map_err(E::custom)?;
+            let one = |item: &serde_json::value::RawValue| match serde_json::from_str(item.get()) {
+                Ok(t) => Some(t),
+                Err(_) => read(&serde_json::from_str(item.get()).ok()?),
+            };
+            Ok(items.into_iter().filter_map(one).collect())
         }
         fn visit_unit<E: de::Error>(self) -> Result<Vec<T>, E> {
             Ok(Vec::new())
@@ -262,6 +348,11 @@ fn lenient_u64<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error>
     })
 }
 
+/// A small number; anything else is left out rather than costing the activity.
+fn lenient_u8<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u8>, D::Error> {
+    Ok(lenient_u64(d)?.and_then(|n| n.try_into().ok()))
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct ActivityAssets {
@@ -275,6 +366,17 @@ pub struct ActivityAssets {
 }
 
 impl Activity {
+    /// The state or details its app picked to show under a name, if it did
+    /// and there is one. None: the usual text for its kind.
+    pub fn picked_line(&self) -> Option<&str> {
+        match self.status_display_type? {
+            1 => self.state.as_deref(),
+            2 => self.details.as_deref(),
+            _ => None,
+        }
+        .filter(|s| !s.is_empty())
+    }
+
     /// URL for a rich-presence asset key: an app asset ID, an `mp:` media
     /// proxy path, or one of the platforms Discord knows by prefix (Spotify
     /// album art, a Twitch stream's preview, a YouTube thumbnail). Never a
@@ -391,11 +493,16 @@ pub struct GuildTrait {
     pub label: String,
 }
 
+/// Discord's CDN image extension for a hash: GIF for animated hashes (`a_...`),
+/// PNG for still ones.
+pub fn image_extension(hash: &str) -> &'static str {
+    if hash.starts_with("a_") { "gif" } else { "png" }
+}
+
 impl GuildProfile {
     pub fn icon_url(&self) -> Option<String> {
         let h = self.icon_hash.as_deref()?;
-        let ext = if h.starts_with("a_") { "gif" } else { "png" };
-        Some(format!("https://cdn.discordapp.com/icons/{}/{h}.{ext}?size=128", self.id))
+        Some(format!("https://cdn.discordapp.com/icons/{}/{h}.{}?size=128", self.id, image_extension(h)))
     }
 
     pub fn badge_url(&self) -> Option<String> {
@@ -403,7 +510,8 @@ impl GuildProfile {
     }
 
     pub fn banner_url(&self) -> Option<String> {
-        Some(format!("https://cdn.discordapp.com/discovery-splashes/{}/{}.png?size=600", self.id, self.custom_banner_hash.as_deref()?))
+        let h = self.custom_banner_hash.as_deref()?;
+        Some(format!("https://cdn.discordapp.com/discovery-splashes/{}/{h}.{}?size=600", self.id, image_extension(h)))
     }
 
     /// Brand colour as 0xRRGGBB.
@@ -454,10 +562,20 @@ pub struct Relationship {
     /// You ignore this person (Discord's "Ignore", separate from blocking).
     #[serde(default)]
     pub user_ignored: bool,
+    /// Discord takes their request for spam.
+    pub is_spam_request: bool,
     pub nickname: Option<String>,
     pub user: Option<User>,
     /// When you became friends (ISO-8601).
     pub since: Option<String>,
+}
+
+impl Relationship {
+    /// A friend request Discord keeps apart ("Other requests"), uncounted:
+    /// it looks like spam, or is from someone you ignore.
+    pub fn is_other_request(&self) -> bool {
+        self.kind == 3 && (self.is_spam_request || self.user_ignored)
+    }
 }
 
 /// A user's server tag (the small badge + text after their name).
@@ -486,9 +604,10 @@ pub struct User {
     pub discriminator: Option<String>,
     pub avatar: Option<String>,
     pub bot: bool,
-    pub primary_guild: Option<PrimaryGuild>,
+    // (Boxed, as most have none: there is a user in every message.)
+    pub primary_guild: Option<Box<PrimaryGuild>>,
     /// Older name for `primary_guild`.
-    pub clan: Option<PrimaryGuild>,
+    pub clan: Option<Box<PrimaryGuild>>,
     pub avatar_decoration_data: Option<AvatarDecoration>,
     /// Nitro tier (only sent for your own account): 0 none, 1 Classic,
     /// 2 Nitro, 3 Basic.
@@ -500,7 +619,7 @@ pub struct User {
     pub system: bool,
     pub public_flags: u64,
     /// Shop cosmetics (nameplate).
-    pub collectibles: Option<Collectibles>,
+    pub collectibles: Option<Box<Collectibles>>,
     /// Nitro display name style (font, effect, colours).
     pub display_name_styles: Option<DisplayNameStyle>,
 }
@@ -530,7 +649,18 @@ pub struct DisplayNameStyle {
     pub colors: Vec<u32>,
 }
 
+/// Clyde, under whose name Discord's own apps write notes that only you see.
+pub const CLYDE: Id = Id(1);
+/// Clyde's picture (no account's: Discord calls it "clyde", and it's among the
+/// website's own files).
+const CLYDE_PICTURE: &str = "https://discord.com/assets/21780237ddb5a32a.png";
+
 impl User {
+    /// [`CLYDE`], as the author of such a note.
+    pub fn clyde() -> Self {
+        Self { id: CLYDE, username: "Clyde".into(), discriminator: Some("0000".into()), avatar: Some("clyde".into()), bot: true, public_flags: 1 << 16, ..Self::default() }
+    }
+
     /// Verified app (bot) badge.
     pub fn verified_bot(&self) -> bool {
         self.bot && self.public_flags & (1 << 16) != 0
@@ -538,9 +668,17 @@ impl User {
 
     /// Still image of the user's nameplate, if they have one.
     pub fn nameplate_url(&self) -> Option<String> {
+        self.nameplate_file("static.png")
+    }
+
+    /// The nameplate as it moves: an animated PNG.
+    pub fn nameplate_animated_url(&self) -> Option<String> {
+        self.nameplate_file("img.png")
+    }
+
+    fn nameplate_file(&self, name: &str) -> Option<String> {
         let np = self.collectibles.as_ref()?.nameplate.as_ref().filter(|n| !n.asset.is_empty())?;
-        let asset = if np.asset.ends_with('/') { np.asset.clone() } else { format!("{}/", np.asset) };
-        Some(format!("https://cdn.discordapp.com/assets/collectibles/{asset}static.png"))
+        Some(format!("https://cdn.discordapp.com/assets/collectibles/{}/{name}", np.asset.trim_end_matches('/')))
     }
 
     /// The nameplate's palette colour (Discord's dark-theme background, 0xRRGGBB):
@@ -702,12 +840,18 @@ pub struct UserProfile {
     pub badges: Vec<ProfileBadge>,
     pub guild_badges: Vec<ProfileBadge>,
     pub premium_since: Option<String>,
-    pub mutual_guilds: Vec<MutualGuild>,
-    pub mutual_friends: Vec<User>,
+    /// Servers and friends you share: None where they weren't asked for
+    /// (`http::ProfilePlace`).
+    pub mutual_guilds: Option<Vec<MutualGuild>>,
+    pub mutual_friends: Option<Vec<User>>,
     pub mutual_friends_count: Option<u32>,
     pub connected_accounts: Vec<ConnectedAccount>,
     /// Profile widgets (favourite / current / played games: "Game Collection").
     pub widgets: Vec<ProfileWidget>,
+    #[serde(skip_serializing_if = "Value::is_null")]
+    pub wishlist_settings: Value,
+    #[serde(default)]
+    pub private: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
@@ -808,12 +952,39 @@ impl UserProfile {
             .as_ref()
             .and_then(|p| p.banner.clone())
             .or_else(|| self.user.banner.clone())?;
-        let ext = if hash.starts_with("a_") { "gif" } else { "png" };
-        Some(format!("https://cdn.discordapp.com/banners/{}/{}.{ext}?size=600", self.user.id, hash))
+        Some(format!("https://cdn.discordapp.com/banners/{}/{hash}.{}?size=600", self.user.id, image_extension(&hash)))
     }
 
     pub fn accent_color(&self) -> Option<u32> {
         self.user_profile.as_ref().and_then(|p| p.accent_color).or(self.user.accent_color)
+    }
+
+    /// The servers you share, as far as they are known.
+    pub fn shared_guilds(&self) -> &[MutualGuild] {
+        self.mutual_guilds.as_deref().unwrap_or_default()
+    }
+
+    /// The friends you share, as far as they are known.
+    pub fn shared_friends(&self) -> &[User] {
+        self.mutual_friends.as_deref().unwrap_or_default()
+    }
+
+    /// How many friends you share (known without the list, for the full profile).
+    pub fn shared_friend_count(&self) -> usize {
+        self.mutual_friends_count.map_or(self.shared_friends().len(), |n| n as usize)
+    }
+
+    /// Fetched again, perhaps for a place that asks for less: what this answer
+    /// leaves out stays as it was in the one before.
+    pub fn completed_with(&mut self, before: Option<&UserProfile>) {
+        if let Some(friends) = &self.mutual_friends {
+            self.mutual_friends_count = Some(friends.len() as u32);
+        }
+        if let Some(before) = before {
+            self.mutual_guilds = self.mutual_guilds.take().or_else(|| before.mutual_guilds.clone());
+            self.mutual_friends = self.mutual_friends.take().or_else(|| before.mutual_friends.clone());
+            self.mutual_friends_count = self.mutual_friends_count.or(before.mutual_friends_count);
+        }
     }
 
     /// Nitro profile theme (primary, accent).
@@ -850,6 +1021,16 @@ impl UserProfile {
             .map(|e| e.sku_id.unwrap_or(e.id))
             .filter(|id| id.0 != 0)
     }
+
+    /// The frame around the profile card (the server's own, or the usual one).
+    pub fn profile_frame(&self) -> Option<Id> {
+        const FRAME: u32 = 3;
+        [&self.guild_member_profile, &self.user_profile]
+            .into_iter()
+            .find_map(|p| p.as_ref()?.collectibles.as_ref()?.iter().find(|c| c.kind == FRAME))
+            .map(|c| c.sku_id)
+            .filter(|id| id.0 != 0)
+    }
 }
 
 impl User {
@@ -879,15 +1060,29 @@ impl User {
         })
     }
 
+    /// What they go by: the name you gave them here ([`crate::looks`]), else theirs.
     pub fn display_name(&self) -> &str {
+        crate::looks::name(self.id).unwrap_or_else(|| self.real_name())
+    }
+
+    /// Their display name on Discord, whatever they are called here.
+    pub fn real_name(&self) -> &str {
         self.global_name
             .as_deref()
             .filter(|s| !s.is_empty())
             .unwrap_or(&self.username)
     }
 
+    /// Their picture: the one you gave them here ([`crate::looks`]), else theirs.
     pub fn avatar_url(&self, size: u32) -> Option<String> {
+        crate::looks::picture(self.id).map(String::from).or_else(|| self.real_avatar_url(size))
+    }
+
+    fn real_avatar_url(&self, size: u32) -> Option<String> {
         self.avatar.as_ref().map(|hash| {
+            if hash == "clyde" {
+                return CLYDE_PICTURE.into();
+            }
             format!(
                 "https://cdn.discordapp.com/avatars/{}/{}.png?size={}",
                 self.id, hash, size
@@ -897,7 +1092,12 @@ impl User {
 
     /// The user's avatar, or Discord's default avatar for them.
     pub fn avatar_or_default(&self, size: u32) -> String {
-        self.avatar_url(size).unwrap_or_else(|| {
+        crate::looks::picture(self.id).map_or_else(|| self.real_avatar(size), String::from)
+    }
+
+    /// [`Self::avatar_or_default`] as Discord has it, whatever picture they have here.
+    pub fn real_avatar(&self, size: u32) -> String {
+        self.real_avatar_url(size).unwrap_or_else(|| {
             let legacy = self
                 .discriminator
                 .as_deref()
@@ -961,18 +1161,22 @@ impl RoleColors {
     }
 }
 
-/// A role's `tags`: only whether it's the server's booster role, which Discord
-/// marks with a `premium_subscriber` key that is present and null.
+/// A role's `tags`: only whether it's the server's booster role or a linked
+/// role (one people get by connecting an account), which Discord marks with a
+/// `premium_subscriber` / `guild_connections` key that is present and null.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RoleTags {
     pub premium_subscriber: bool,
+    pub guild_connections: bool,
 }
 
 impl Serialize for RoleTags {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         let mut m = serde_json::Map::new();
-        if self.premium_subscriber {
-            m.insert("premium_subscriber".into(), Value::Null);
+        for (key, on) in [("premium_subscriber", self.premium_subscriber), ("guild_connections", self.guild_connections)] {
+            if on {
+                m.insert(key.into(), Value::Null);
+            }
         }
         m.serialize(s)
     }
@@ -981,7 +1185,7 @@ impl Serialize for RoleTags {
 impl<'de> Deserialize<'de> for RoleTags {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let v = Value::deserialize(d)?;
-        Ok(RoleTags { premium_subscriber: v.get("premium_subscriber").is_some() })
+        Ok(RoleTags { premium_subscriber: v.get("premium_subscriber").is_some(), guild_connections: v.get("guild_connections").is_some() })
     }
 }
 
@@ -989,6 +1193,12 @@ impl Role {
     /// The role Discord gives to people boosting the server.
     pub fn is_booster_role(&self) -> bool {
         self.tags.is_some_and(|t| t.premium_subscriber)
+    }
+
+    /// A linked role: people get it by connecting an account, nobody can give
+    /// it to them.
+    pub fn is_linked(&self) -> bool {
+        self.tags.is_some_and(|t| t.guild_connections)
     }
 
     pub fn permission_bits(&self) -> u64 {
@@ -1047,9 +1257,14 @@ pub fn emoji_url(id: Id, animated: bool, size: u32) -> String {
 impl User {
     /// Animated avatar (`a_` hash) as a GIF, else the normal one.
     pub fn avatar_animated(&self, size: u32) -> String {
+        crate::looks::picture(self.id).map_or_else(|| self.real_avatar_animated(size), String::from)
+    }
+
+    /// [`Self::avatar_animated`] as Discord has it: what a link to it leads to.
+    pub fn real_avatar_animated(&self, size: u32) -> String {
         match self.avatar.as_deref() {
             Some(h) if h.starts_with("a_") => format!("https://cdn.discordapp.com/avatars/{}/{h}.gif?size={size}", self.id),
-            _ => self.avatar_or_default(size),
+            _ => self.real_avatar(size),
         }
     }
 }
@@ -1120,6 +1335,8 @@ pub struct Guild {
     pub verification_role_id: Option<Id>,
     /// Server Guide links to this channel from "Read the rules".
     pub rules_channel_id: Option<Id>,
+    /// The voice channel inactive members are moved to.
+    pub afk_channel_id: Option<Id>,
     /// Which messages Discord posts about the server (bits of what's off;
     /// 8: "Wave to say hi" under a join message).
     pub system_channel_flags: u64,
@@ -1172,6 +1389,9 @@ impl Guild {
         }
         if v.get("rules_channel_id").is_some() {
             self.rules_channel_id = Id::from_value(&v["rules_channel_id"]);
+        }
+        if v.get("afk_channel_id").is_some() {
+            self.afk_channel_id = Id::from_value(&v["afk_channel_id"]);
         }
         if v.get("verification_role_id").is_some() {
             self.verification_role_id = Id::from_value(&v["verification_role_id"]);
@@ -1238,6 +1458,7 @@ impl Sticker {
 }
 
 impl Guild {
+    /// The server's still icon, at `size` px.
     pub fn icon_url(&self, size: u32) -> Option<String> {
         self.icon.as_ref().map(|hash| {
             format!(
@@ -1245,6 +1466,32 @@ impl Guild {
                 self.id, hash, size
             )
         })
+    }
+
+    /// The server's animated icon (`.gif` for an `a_` hash), else its still
+    /// icon, at `size` px.
+    pub fn icon_animated_url(&self, size: u32) -> Option<String> {
+        let hash = self.icon.as_deref()?;
+        Some(format!(
+            "https://cdn.discordapp.com/icons/{}/{}.{}?size={}",
+            self.id,
+            hash,
+            image_extension(hash),
+            size
+        ))
+    }
+
+    /// The server's banner (`.gif` for an `a_` hash, else `.png`), at `size`
+    /// px, when it has one.
+    pub fn banner_url(&self, size: u32) -> Option<String> {
+        let hash = self.banner.as_deref()?;
+        Some(format!(
+            "https://cdn.discordapp.com/banners/{}/{}.{}?size={}",
+            self.id,
+            hash,
+            image_extension(hash),
+            size
+        ))
     }
 }
 
@@ -1272,6 +1519,9 @@ pub struct Channel {
     pub icon: Option<String>,
     pub permission_overwrites: Vec<PermissionOverwrite>,
     pub last_message_id: Option<Id>,
+    /// When a message was last pinned here, in ms (0: never).
+    #[serde(rename = "last_pin_timestamp", deserialize_with = "moment", skip_serializing)]
+    pub last_pin: u64,
     /// Threads: how many messages they hold.
     pub message_count: Option<u32>,
     pub nsfw: bool,
@@ -1507,6 +1757,11 @@ pub struct UnfurledMedia {
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub content_type: Option<String>,
+    /// Discord's tiny blurred preview (a base64 ThumbHash).
+    pub placeholder: Option<String>,
+    /// 1: an animated picture.
+    #[serde(deserialize_with = "null_default")]
+    pub flags: u64,
     /// What Discord's sensitive-media scan found (flags 1 explicit, 2 gore).
     pub content_scan_metadata: Option<ScanMetadata>,
 }
@@ -1523,6 +1778,35 @@ pub struct ScanMetadata {
 impl UnfurledMedia {
     pub fn best_url(&self) -> String {
         self.proxy_url.clone().filter(|u| !u.is_empty()).unwrap_or_else(|| self.url.clone())
+    }
+
+    /// Whether this component media is a video (by its `content_type`, or by
+    /// file extension when Discord omitted it).
+    pub fn is_video(&self) -> bool {
+        if let Some(ct) = self.content_type.as_deref() {
+            let mime = ct.split(';').next().unwrap_or(ct).trim().to_ascii_lowercase();
+            if mime.starts_with("video/") {
+                return true;
+            }
+            if mime.starts_with("image/") {
+                return false;
+            }
+        }
+        let has_video_ext = |u: &str| {
+            let path = u.split(['?', '#']).next().unwrap_or(u).to_ascii_lowercase();
+            [".mp4", ".mov", ".webm", ".m4v"].iter().any(|ext| path.ends_with(ext))
+        };
+        has_video_ext(&self.url) || self.proxy_url.as_deref().is_some_and(has_video_ext)
+    }
+
+    /// The address to play a video component from: Discord's own CDN file for
+    /// attachments, otherwise Discord's media proxy (or `url` if unproxied).
+    pub fn playback_url(&self) -> String {
+        if self.url.starts_with("https://cdn.discordapp.com/") {
+            self.url.clone()
+        } else {
+            self.best_url()
+        }
     }
 }
 
@@ -1571,12 +1855,42 @@ pub struct Embed {
     pub components: Vec<Component>,
 }
 
+fn has_extension(url: &str, extension: &str) -> bool {
+    url.split(['?', '#']).next().is_some_and(|p| p.to_ascii_lowercase().ends_with(&format!(".{extension}")))
+}
+
+/// A GIF file among an embed's media: its proxy copy, else its own link.
+fn gif_file(m: &EmbedMedia) -> Option<String> {
+    let proxied = m.proxy_url.as_ref().filter(|p| !p.is_empty());
+    (has_extension(&m.url, "gif") || proxied.is_some_and(|p| has_extension(p, "gif"))).then(|| proxied.unwrap_or(&m.url).clone())
+}
+
+/// Asks Discord's image proxy for all the frames of an animated WebP, once.
+fn animated_webp(url: &str) -> String {
+    let already = url.split(['?', '#']).nth(1).is_some_and(|q| q.split('&').any(|p| p.eq_ignore_ascii_case("animated=true")));
+    if already {
+        url.to_string()
+    } else {
+        format!("{url}{}animated=true", if url.contains('?') { '&' } else { '?' })
+    }
+}
+
 impl Embed {
-    /// An actual GIF file among the embed's media, if there is one.
+    /// A moving picture among the embed's media, if there is one: a GIF file,
+    /// or the WebP a GIF from Klipy comes with beside its clip (Discord's
+    /// proxy only sends all of its frames when asked to). A GIF file wins
+    /// over a WebP poster that may be still (issue #659).
     pub fn gif_url(&self) -> Option<String> {
-        [self.image.as_ref(), self.thumbnail.as_ref()].into_iter().flatten().find_map(|m| {
-            let path = m.url.split(['?', '#']).next().unwrap_or(&m.url);
-            path.ends_with(".gif").then(|| m.proxy_url.clone().unwrap_or_else(|| m.url.clone()))
+        let media = [self.image.as_ref(), self.thumbnail.as_ref()];
+        if let Some(gif) = media.iter().flatten().find_map(|m| gif_file(m)) {
+            return Some(gif);
+        }
+        if self.kind.as_deref() != Some("gifv") {
+            return None;
+        }
+        media.iter().flatten().find_map(|m| {
+            let proxied = m.proxy_url.as_ref().filter(|p| !p.is_empty())?;
+            (has_extension(&m.url, "webp") || has_extension(proxied, "webp")).then(|| animated_webp(proxied))
         })
     }
 
@@ -1680,6 +1994,7 @@ pub struct PastEdit {
 /// plugins write to it and the UI renders it.
 #[derive(Clone, Debug, Default)]
 pub struct LocalMeta {
+    pub command_failed: bool,
     pub deleted: bool,
     pub deleted_style: DeletedStyle,
     pub edit_history: Vec<PastEdit>,
@@ -1687,10 +2002,17 @@ pub struct LocalMeta {
     /// Optimistically inserted, waiting for the gateway echo.
     pub pending: bool,
     pub failed: bool,
+    /// Only Discord's answer to sending it has told of it, not the gateway
+    /// (yet): others may be missing before it.
+    pub answered: bool,
     /// Original send, including any uploads, until a gateway echo replaces the row.
     pub outgoing: Option<std::sync::Arc<OutgoingMessage>>,
     /// Number of files being uploaded with this (pending) message.
     pub uploading: usize,
+    /// A fake message drawn only on this client (Rencord's FakeMessage).
+    pub fake: bool,
+    /// What a forward holds, not a message of its own.
+    pub snapshot: bool,
 }
 
 /// The call a type-3 system message is about.
@@ -1702,8 +2024,9 @@ pub struct MessageCall {
     pub ended_timestamp: Option<String>,
 }
 
+// (`remote`: the derived readers are `Message`'s own, for the two below.)
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default)]
+#[serde(default, remote = "Self")]
 pub struct Message {
     pub id: Id,
     pub channel_id: Id,
@@ -1742,8 +2065,8 @@ pub struct Message {
     pub webhook_id: Option<Id>,
     pub flags: u64,
     /// "used /command" header on slash-command replies.
-    pub interaction_metadata: Option<InteractionMetadata>,
-    pub poll: Option<Poll>,
+    pub interaction_metadata: Option<Box<InteractionMetadata>>,
+    pub poll: Option<Box<Poll>>,
     /// An invite to someone's game or Spotify ("Listen Along"). (Boxed, as
     /// most messages have none: a pointer's room in each one.)
     pub activity: Option<Box<MessageActivity>>,
@@ -1752,8 +2075,121 @@ pub struct Message {
     /// The thread started from this message (flag 32): the store keeps it
     /// with the other channels (same id as the message).
     pub thread: Option<Box<Channel>>,
+    /// What a system message is about, for the types whose sentence needs
+    /// more than names.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role_subscription_data: Option<Box<RoleSubscription>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub purchase_notification: Option<Box<PurchaseNotification>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guild_space_data: Option<Box<SpaceNews>>,
     #[serde(skip)]
     pub meta: LocalMeta,
+}
+
+impl<'de> Deserialize<'de> for Message {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut m = Self::deserialize(deserializer)?;
+        // What a forward holds comes without an ID, a channel or an author:
+        // it's drawn as part of the message it came in.
+        for held in &mut m.message_snapshots {
+            let held = &mut *held.message;
+            (held.id, held.channel_id, held.guild_id) = (m.id, m.channel_id, m.guild_id);
+            held.author = m.author.clone();
+            held.meta.snapshot = true;
+        }
+        Ok(m)
+    }
+}
+
+impl Serialize for Message {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        Self::serialize(self, serializer)
+    }
+}
+
+impl Message {
+    /// A thread's first message is an empty one that points at the message
+    /// the thread was started from.
+    pub const THREAD_STARTER: u8 = 21;
+
+    /// Put the message a thread was started from in the place of the empty
+    /// one that points at it: Discord shows its author, time and contents.
+    pub fn show_thread_starter(&mut self) {
+        if self.kind != Self::THREAD_STARTER {
+            return;
+        }
+        let Some(original) = self.referenced_message.take() else { return };
+        self.author = original.author;
+        self.member = original.member;
+        self.timestamp = original.timestamp;
+        self.edited_timestamp = original.edited_timestamp;
+        self.content = original.content;
+        self.attachments = original.attachments;
+        self.embeds = original.embeds;
+        self.mentions = original.mentions;
+        self.mention_roles = original.mention_roles;
+        self.sticker_items = original.sticker_items;
+        self.components = original.components;
+        self.message_snapshots = original.message_snapshots;
+        self.poll = original.poll;
+    }
+}
+
+/// A server subscription taken or renewed (message type 25).
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct RoleSubscription {
+    pub tier_name: String,
+    pub total_months_subscribed: u32,
+    pub is_renewal: bool,
+}
+
+/// Something bought in a server's shop (message type 44).
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct PurchaseNotification {
+    pub guild_product_purchase: Option<ProductPurchase>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct ProductPurchase {
+    pub product_name: String,
+}
+
+/// News from a server's hub (message type 69): its game leaderboard, or the
+/// music its members play most.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct SpaceNews {
+    pub leaderboard: Option<LeaderboardNews>,
+    pub music: Option<MusicNews>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct LeaderboardNews {
+    /// 1 the week was won, 2 a new week began, 3 someone took the lead.
+    pub event: u8,
+    /// What it counts: 1 time played (ms), 2 days, 3 different games.
+    pub stat: u8,
+    pub user_id: Option<Id>,
+    /// Whoever led before.
+    pub secondary_user_id: Option<Id>,
+    pub value: f64,
+    /// The time played (ms), when `value` counts something else.
+    pub secondary_value: Option<f64>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct MusicNews {
+    /// 1 a new top song, 2 a new top artist, 3 a new top listener.
+    pub event: u8,
+    pub track_title: Option<String>,
+    pub artist_name: Option<String>,
+    pub user_id: Option<Id>,
 }
 
 /// A game a message mentions (`<@$id>`): its name and icon.
@@ -1881,6 +2317,7 @@ impl Poll {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct InteractionMetadata {
+    pub id: Option<Id>,
     /// 2 = slash command, 3 = component.
     #[serde(rename = "type")]
     pub kind: u8,
@@ -1893,6 +2330,28 @@ impl Message {
     /// their components (no content / embeds).
     pub fn is_components_v2(&self) -> bool {
         self.flags & (1 << 15) != 0
+    }
+
+    /// What "Copy Text" copies, as on Discord: the text, for a forward that
+    /// of the message it holds, and for one laid out by its components that
+    /// of their text pieces. None without any, such as for a bot's embed.
+    pub fn text_to_copy(&self) -> Option<String> {
+        fn pieces<'a>(of: &'a [Component], out: &mut Vec<&'a str>) {
+            for piece in of {
+                out.extend(piece.content.as_deref().filter(|_| piece.kind == 10));
+                pieces(&piece.components, out);
+                pieces(piece.accessory.as_deref().map(std::slice::from_ref).unwrap_or_default(), out);
+            }
+        }
+        let held = self.message_snapshots.first().filter(|_| self.is_forward()).map_or(self, |held| &held.message);
+        let text = if held.is_components_v2() {
+            let mut all = Vec::new();
+            pieces(&held.components, &mut all);
+            all.join("\n")
+        } else {
+            held.content.clone()
+        };
+        (!text.is_empty()).then_some(text)
     }
 }
 
@@ -1938,6 +2397,29 @@ impl Message {
         self.flags & (1 << 13) != 0
     }
 
+    /// Discord's EPHEMERAL flag: a reply only the person who asked can see.
+    pub fn is_ephemeral(&self) -> bool {
+        self.flags & (1 << 6) != 0
+    }
+
+    /// Whether it can be answered, reacted to, edited, forwarded or pinned:
+    /// not while it's on its way, once it failed or was deleted, nor when
+    /// only you can see it (Discord doesn't know those).
+    pub fn is_live(&self) -> bool {
+        self.in_history() && !self.meta.deleted
+    }
+
+    /// Whether it is, or before it was deleted was, part of the channel's
+    /// history on Discord, so its id marks a place there.
+    pub fn in_history(&self) -> bool {
+        !self.meta.pending && !self.meta.failed && !self.meta.fake && !self.is_ephemeral()
+    }
+
+    /// An answer an app has announced and still works on ("… is thinking").
+    pub fn loading(&self) -> bool {
+        self.flags & (1 << 7) != 0
+    }
+
     pub fn nonce_string(&self) -> Option<String> {
         match self.nonce.as_ref()? {
             Value::String(s) => Some(s.clone()),
@@ -1949,7 +2431,7 @@ impl Message {
     /// Apply a (possibly partial) MESSAGE_UPDATE payload.
     pub fn apply_partial(&mut self, v: &Value) {
         if let Some(poll) = v.get("poll") {
-            if let Ok(poll) = Option::<Poll>::deserialize(poll) {
+            if let Ok(poll) = Option::<Box<Poll>>::deserialize(poll) {
                 self.poll = poll;
             }
         }
@@ -2074,6 +2556,13 @@ pub struct AllowedMentions {
     pub replied_user: bool,
 }
 
+impl AllowedMentions {
+    /// A reply that doesn't ping its author (whoever its text names is still pinged).
+    pub fn all_but_reply() -> Self {
+        Self { parse: vec!["users".into(), "roles".into(), "everyone".into()], replied_user: false }
+    }
+}
+
 /// A message about to be sent. Rencord `before_send` hooks may rewrite it.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct OutgoingMessage {
@@ -2090,9 +2579,10 @@ pub struct OutgoingMessage {
     pub allowed_mentions: Option<AllowedMentions>,
     #[serde(skip)]
     pub uploads: Vec<Upload>,
-    /// The answer to a captcha Discord demanded for this message, solved by the person.
+    /// The stickers of a message for Discord's scheduler (one sent now has a request of its
+    /// own).
     #[serde(skip)]
-    pub captcha: Option<CaptchaAnswer>,
+    pub stickers: Vec<Id>,
     /// An invite to your game or Spotify: `{type, session_id, party_id}`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub activity: Option<Value>,
@@ -2102,6 +2592,25 @@ pub struct OutgoingMessage {
     /// file, sent with that file's `attachments` entry.
     #[serde(skip)]
     pub voice: Option<VoiceMessageMeta>,
+    /// Where it was written, as web's client names it ("explicit_retry", "user_profile"),
+    /// when that can't be told from the message itself (see `http::message_location`).
+    #[serde(skip)]
+    pub location: Option<&'static str>,
+}
+
+/// Discord's SUPPRESS_NOTIFICATIONS message flag: no sound and no push for it.
+pub const SILENT_MESSAGE: u64 = 1 << 12;
+
+/// "@silent see you there": a message to send without a notification, as
+/// Discord's own clients read it. What it says after that.
+pub fn silent_text(text: &str) -> Option<&str> {
+    let said = text.strip_prefix("@silent")?;
+    (said.is_empty() || said.starts_with(char::is_whitespace)).then(|| said.trim())
+}
+
+/// `text` as it goes out, and the flags it goes with (see [`silent_text`]).
+pub fn message_text(text: &str) -> (&str, u64) {
+    silent_text(text).map_or((text, 0), |said| (said, SILENT_MESSAGE))
 }
 
 /// What a voice message says about its recording, besides the file itself.
@@ -2112,18 +2621,81 @@ pub struct VoiceMessageMeta {
     pub waveform: String,
 }
 
-/// A solved captcha, sent back with the request that Discord challenged.
-#[derive(Clone, Debug, Default)]
-pub struct CaptchaAnswer {
-    /// The captcha widget's response.
-    pub key: String,
-    /// `captcha_rqtoken` and `captcha_session_id` of Discord's challenge.
-    pub rqtoken: Option<String>,
-    pub session_id: Option<String>,
-}
-
 fn is_zero(v: &u64) -> bool {
     *v == 0
+}
+
+#[cfg(test)]
+mod read_tests {
+    use super::*;
+
+    /// Null, text and numbers where RustCord expects something else, in the
+    /// server itself, in each of its lists and inside one of their items.
+    fn odd_server() -> Value {
+        json!({
+            "id": "1", "name": "g", "premium_tier": "three", "member_count": 12,
+            "channels": [
+                { "id": "2", "name": "general", "type": 0, "nsfw": null, "rate_limit_per_user": null, "position": 4 },
+                { "id": "3", "name": "rules", "type": 0, "permission_overwrites": [
+                    { "id": "8", "type": 0, "allow": "1024", "deny": "0" },
+                    { "id": "9", "type": 1, "allow": "0", "deny": null },
+                    "neither a role nor a person",
+                ] },
+                { "id": {}, "name": "nobody can open this one" },
+                7,
+            ],
+            "roles": [
+                { "id": "1", "name": "@everyone", "permissions": "1024" },
+                { "id": "5", "name": "Admin", "color": null, "permissions": "8", "hoist": true },
+            ],
+            "emojis": [{ "id": "6", "name": "wave", "animated": true, "managed": null }],
+            "stickers": [{ "id": "7", "name": "hi", "tags": null, "format_type": 1 }],
+        })
+    }
+
+    #[test]
+    fn an_odd_field_costs_only_itself() {
+        let lists = odd_server();
+        let mut texts = lists.clone();
+        for key in ["channels", "roles", "emojis", "stickers"] {
+            texts[key] = Value::String(lists[key].to_string());
+        }
+        for server in [lists, texts] {
+            assert!(Guild::deserialize(&server).is_err(), "the server's own odd field");
+            let g = read::<Guild>(&server).unwrap();
+            assert_eq!((g.id, g.name.as_str(), g.premium_tier, g.member_count), (Id(1), "g", None, Some(12)));
+            let channels: Vec<_> = g.channels.iter().map(|c| (c.id.0, c.name.as_deref().unwrap_or(""), c.position)).collect();
+            assert_eq!(channels, [(2, "general", 4), (3, "rules", 0)]);
+            let overwrites: Vec<_> = g.channels[1].permission_overwrites.iter().map(|o| (o.id.0, o.allow.as_str())).collect();
+            assert_eq!(overwrites, [(8, "1024"), (9, "0")]);
+            let roles: Vec<_> = g.roles.iter().map(|r| (r.id.0, r.permissions.as_str(), r.hoist)).collect();
+            assert_eq!(roles, [(1, "1024", false), (5, "8", true)]);
+            assert_eq!((g.emojis[0].name.as_deref(), g.emojis[0].animated), (Some("wave"), true));
+            assert_eq!(g.stickers[0].name, "hi");
+        }
+    }
+
+    #[test]
+    fn an_odd_message_keeps_its_words_and_writer() {
+        let m = json!({
+            "id": "1", "channel_id": "2", "content": "hello",
+            "author": { "id": "3", "username": "ferris", "bot": "no" },
+            "mentions": [{ "id": "4", "username": "corro" }, 5],
+        });
+        let page = read_list::<Message>(&json!([m, null])).unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!((page[0].content.as_str(), page[0].author.username.as_str(), page[0].mentions.len()), ("hello", "ferris", 1));
+        assert!(read_list::<Message>(&json!({ "message": "Missing Access" })).is_none());
+    }
+
+    #[test]
+    fn what_is_left_out_is_named_without_its_contents() {
+        let mut gone = Vec::new();
+        let v = json!({ "id": "3", "username": 5, "avatar": "kept", "bot": "a secret" });
+        let kept = readable(&v, "User", &mut gone, &|v| User::deserialize(v).is_ok()).unwrap();
+        assert_eq!(kept, json!({ "id": "3", "avatar": "kept" }));
+        assert_eq!(gone, ["username (a number)", "bot (text)"]);
+    }
 }
 
 #[cfg(test)]
@@ -2146,6 +2718,20 @@ mod poll_tests {
     use super::*;
 
     #[test]
+    fn a_nameplate_has_a_still_and_a_moving_picture() {
+        let mut user: User = serde_json::from_value(serde_json::json!({
+            "id": "1", "username": "ferris",
+            "collectibles": { "nameplate": { "asset": "nameplates/nameplates/cityscape/", "palette": "violet" } }
+        }))
+        .unwrap();
+        let file = |name: &str| Some(format!("https://cdn.discordapp.com/assets/collectibles/nameplates/nameplates/cityscape/{name}"));
+        assert_eq!(user.nameplate_url(), file("static.png"));
+        assert_eq!(user.nameplate_animated_url(), file("img.png"));
+        user.collectibles = None;
+        assert_eq!(user.nameplate_animated_url(), None);
+    }
+
+    #[test]
     fn own_vote_echo_counts_once() {
         let mut p = Poll::default();
         p.apply_vote(1, true, true); // optimistic
@@ -2162,6 +2748,23 @@ mod poll_tests {
 #[cfg(test)]
 mod role_tests {
     use super::*;
+
+    #[test]
+    fn a_role_says_where_it_comes_from() {
+        // Discord marks them with a key that is present and null.
+        let role = |tags: Value| -> Role { serde_json::from_value(serde_json::json!({ "id": "1", "name": "r", "tags": tags })).unwrap() };
+        let linked = role(serde_json::json!({ "guild_connections": null }));
+        assert!(linked.is_linked() && !linked.is_booster_role());
+        let booster = role(serde_json::json!({ "premium_subscriber": null }));
+        assert!(booster.is_booster_role() && !booster.is_linked());
+        for plain in [serde_json::json!({}), Value::Null, serde_json::json!({ "bot_id": "9" })] {
+            let r = role(plain);
+            assert!(!r.is_linked() && !r.is_booster_role());
+        }
+        // And it's the same after RustCord has saved and read it again.
+        let again: Role = serde_json::from_value(serde_json::to_value(&linked).unwrap()).unwrap();
+        assert!(again.is_linked());
+    }
 
     #[test]
     fn role_styles_come_with_their_colours() {
@@ -2208,6 +2811,36 @@ mod activity_tests {
     use super::*;
 
     #[test]
+    fn what_a_forward_holds_belongs_to_its_message() {
+        let m: Message = serde_json::from_value(serde_json::json!({
+            "id": "7", "channel_id": "8", "guild_id": "9", "author": { "id": "5", "username": "ferris" },
+            "message_reference": { "type": 1, "channel_id": "3", "message_id": "4" },
+            "message_snapshots": [{ "message": { "content": "hi", "embeds": [{ "type": "rich", "title": "News" }] } }]
+        }))
+        .unwrap();
+        let held = &m.message_snapshots[0].message;
+        assert_eq!((held.id, held.channel_id, held.guild_id, held.author.id), (Id(7), Id(8), Some(Id(9)), Id(5)));
+        assert!(m.is_forward() && held.meta.snapshot && !m.meta.snapshot && held.embeds.len() == 1);
+        // Written and read again, it is the same.
+        let again: Message = serde_json::from_value(serde_json::to_value(&m).unwrap()).unwrap();
+        assert_eq!((again.id, again.message_snapshots[0].message.content.as_str()), (Id(7), "hi"));
+        assert_eq!(m.text_to_copy().as_deref(), Some("hi"));
+    }
+
+    #[test]
+    fn only_a_message_with_text_has_text_to_copy() {
+        let copied = |m: serde_json::Value| serde_json::from_value::<Message>(m).unwrap().text_to_copy();
+        assert_eq!(copied(serde_json::json!({ "content": "**hi**" })).as_deref(), Some("**hi**"));
+        assert_eq!(copied(serde_json::json!({ "embeds": [{ "type": "rich", "description": "a card" }] })), None);
+        let laid_out = serde_json::json!({ "flags": 1 << 15, "components": [
+            { "type": 10, "content": "# News" },
+            { "type": 17, "components": [{ "type": 9, "components": [{ "type": 10, "content": "one" }], "accessory": { "type": 2, "label": "Open" } }, { "type": 14 }] },
+        ] });
+        assert_eq!(copied(laid_out).as_deref(), Some("# News\none"));
+        assert_eq!(copied(serde_json::json!({ "flags": 1 << 15, "components": [{ "type": 14 }] })), None);
+    }
+
+    #[test]
     fn a_voice_message_carries_its_length_and_waveform() {
         let m: Message = serde_json::from_value(serde_json::json!({
             "flags": 8192,
@@ -2221,11 +2854,198 @@ mod activity_tests {
     }
 
     #[test]
+    fn the_ephemeral_flag_marks_ephemeral_messages_only() {
+        let ephemeral: Message = serde_json::from_value(serde_json::json!({ "flags": 64 })).unwrap();
+        assert!(ephemeral.is_ephemeral());
+        // Clyde, whose notes are like that: an app with the tick, and a picture
+        // that isn't one of the CDN's.
+        assert!(User::clyde().verified_bot());
+        assert_eq!(User::clyde().avatar_or_default(80), CLYDE_PICTURE);
+        let other: Message = serde_json::from_value(serde_json::json!({ "flags": 8192 })).unwrap();
+        assert!(!other.is_ephemeral());
+        assert!(!Message::default().is_ephemeral());
+        // Only what Discord knows can be answered, reacted to or edited.
+        assert!(other.is_live() && !ephemeral.is_live());
+        let local = |change: fn(&mut LocalMeta)| {
+            let mut m = Message::default();
+            change(&mut m.meta);
+            m
+        };
+        for m in [local(|l| l.pending = true), local(|l| l.failed = true), local(|l| l.deleted = true), local(|l| l.fake = true)] {
+            assert!(!m.is_live());
+        }
+    }
+
+    #[test]
     fn activity_pictures_only_come_through_known_places() {
         let a = Activity { application_id: Some(Id(7)), ..Default::default() };
         assert_eq!(a.asset_url("mp:external/abc/x.png").as_deref(), Some("https://media.discordapp.net/external/abc/x.png"));
         assert_eq!(a.asset_url("123").as_deref(), Some("https://cdn.discordapp.com/app-assets/7/123.png?size=160"));
         assert_eq!(a.asset_url("https://ip-logger.example/pixel.png"), None);
         assert_eq!(a.asset_url("http://ip-logger.example/pixel.png"), None);
+    }
+}
+
+#[cfg(test)]
+mod guild_image_tests {
+    use super::*;
+
+    #[test]
+    fn guild_icons_and_banners_pick_gif_for_animated_hashes() {
+        let mut guild = Guild {
+            id: Id(42),
+            ..Default::default()
+        };
+        assert_eq!(guild.icon_url(128), None);
+        assert_eq!(guild.icon_animated_url(128), None);
+        assert_eq!(guild.banner_url(480), None);
+        guild.icon = Some("abc".into());
+        guild.banner = Some("def".into());
+        assert_eq!(
+            guild.icon_url(128).as_deref(),
+            Some("https://cdn.discordapp.com/icons/42/abc.png?size=128")
+        );
+        assert_eq!(
+            guild.icon_animated_url(128).as_deref(),
+            Some("https://cdn.discordapp.com/icons/42/abc.png?size=128")
+        );
+        assert_eq!(
+            guild.banner_url(480).as_deref(),
+            Some("https://cdn.discordapp.com/banners/42/def.png?size=480")
+        );
+        guild.icon = Some("a_abc".into());
+        guild.banner = Some("a_def".into());
+        assert_eq!(
+            guild.icon_url(128).as_deref(),
+            Some("https://cdn.discordapp.com/icons/42/a_abc.png?size=128"),
+            "the still URL stays PNG for contexts that do not animate"
+        );
+        assert_eq!(
+            guild.icon_animated_url(128).as_deref(),
+            Some("https://cdn.discordapp.com/icons/42/a_abc.gif?size=128")
+        );
+        assert_eq!(
+            guild.banner_url(480).as_deref(),
+            Some("https://cdn.discordapp.com/banners/42/a_def.gif?size=480")
+        );
+    }
+
+    #[test]
+    fn guild_profile_images_match_animated_hashes() {
+        let mut profile = GuildProfile {
+            id: Id(7),
+            ..Default::default()
+        };
+        assert_eq!(profile.icon_url(), None);
+        assert_eq!(profile.banner_url(), None);
+        profile.icon_hash = Some("a_icon".into());
+        profile.custom_banner_hash = Some("a_banner".into());
+        assert_eq!(
+            profile.icon_url().as_deref(),
+            Some("https://cdn.discordapp.com/icons/7/a_icon.gif?size=128")
+        );
+        assert_eq!(
+            profile.banner_url().as_deref(),
+            Some("https://cdn.discordapp.com/discovery-splashes/7/a_banner.gif?size=600")
+        );
+    }
+
+    #[test]
+    fn image_extension_follows_the_animated_prefix() {
+        assert_eq!(image_extension("a_123"), "gif");
+        assert_eq!(image_extension("123"), "png");
+    }
+}
+
+#[cfg(test)]
+mod unfurled_media_tests {
+    use super::*;
+
+    #[test]
+    fn unfurled_media_distinguishes_videos_from_images() {
+        // Explicit video MIME type, even with an extensionless proxy URL (e.g. Instagram Reels).
+        let reel: UnfurledMedia = serde_json::from_value(serde_json::json!({
+            "url": "https://scontent.cdninstagram.com/o1/v/t16/f2/m86/reel",
+            "proxy_url": "https://images-ext-1.discordapp.net/external/abc/https/scontent.cdninstagram.com/o1/v/t16/f2/m86/reel",
+            "content_type": "video/mp4",
+            "width": 720,
+            "height": 1280
+        }))
+        .unwrap();
+        assert!(reel.is_video());
+
+        // MIME type with parameters and uppercase.
+        let webm = UnfurledMedia { content_type: Some("VIDEO/WEBM; codecs=vp9".into()), ..Default::default() };
+        assert!(webm.is_video());
+
+        // Missing content_type falls back to URL path extension (ignoring query/fragment).
+        let signed_mp4 = UnfurledMedia {
+            url: "https://cdn.discordapp.com/attachments/1/2/clip.mp4?ex=1&is=2&hm=3".into(),
+            ..Default::default()
+        };
+        assert!(signed_mp4.is_video());
+
+        let mov_frag = UnfurledMedia {
+            proxy_url: Some("https://media.discordapp.net/attachments/1/2/clip.MOV#t=1".into()),
+            ..Default::default()
+        };
+        assert!(mov_frag.is_video());
+
+        // Explicit image MIME type is never treated as a video, even with .mp4 in the URL.
+        let poster = UnfurledMedia {
+            url: "https://media.discordapp.net/attachments/1/2/clip.mp4?format=webp".into(),
+            content_type: Some("image/webp".into()),
+            ..Default::default()
+        };
+        assert!(!poster.is_video());
+
+        let photo = UnfurledMedia {
+            url: "https://cdn.discordapp.com/attachments/1/2/photo.jpg?ex=1".into(),
+            ..Default::default()
+        };
+        assert!(!photo.is_video());
+    }
+
+    #[test]
+    fn unfurled_media_playback_url_uses_cdn_for_attachments_and_proxy_for_external() {
+        let attachment = UnfurledMedia {
+            url: "https://cdn.discordapp.com/attachments/1/2/reel.mp4?ex=1".into(),
+            proxy_url: Some("https://media.discordapp.net/attachments/1/2/reel.mp4?ex=1".into()),
+            ..Default::default()
+        };
+        assert_eq!(attachment.playback_url(), "https://cdn.discordapp.com/attachments/1/2/reel.mp4?ex=1");
+
+        let external = UnfurledMedia {
+            url: "https://scontent.cdninstagram.com/reel.mp4".into(),
+            proxy_url: Some("https://images-ext-1.discordapp.net/external/h/https/scontent.cdninstagram.com/reel.mp4".into()),
+            ..Default::default()
+        };
+        assert_eq!(external.playback_url(), "https://images-ext-1.discordapp.net/external/h/https/scontent.cdninstagram.com/reel.mp4");
+
+        let unproxied = UnfurledMedia {
+            url: "https://cdn.example.com/reel.mp4".into(),
+            proxy_url: Some(String::new()),
+            ..Default::default()
+        };
+        assert_eq!(unproxied.playback_url(), "https://cdn.example.com/reel.mp4");
+    }
+
+    #[test]
+    fn unfurled_media_deserializes_placeholder_and_flags() {
+        let m: UnfurledMedia = serde_json::from_value(serde_json::json!({
+            "url": "https://cdn.discordapp.com/attachments/1/2/anim.webp",
+            "placeholder": "dGVzdA==",
+            "flags": 32
+        }))
+        .unwrap();
+        assert_eq!(m.placeholder.as_deref(), Some("dGVzdA=="));
+        assert_eq!(m.flags, 32);
+
+        let null_flags: UnfurledMedia = serde_json::from_value(serde_json::json!({
+            "url": "https://example.com/a.png",
+            "flags": null
+        }))
+        .unwrap();
+        assert_eq!(null_flags.flags, 0);
     }
 }

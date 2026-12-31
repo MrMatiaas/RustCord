@@ -1,5 +1,5 @@
-// rustcord.app: picks the visitor's download, keeps the star count and release numbers
-// live, and runs the hero motion and the download page's Stable/Beta switch. Everything
+// rustcord.app: picks the visitor's download, keeps the star count, donations and release
+// numbers live, and runs the hero motion and the download page's Stable/Beta switch. Everything
 // works without it.
 (() => {
   const root = document.documentElement;
@@ -27,11 +27,23 @@
   for (const button of document.querySelectorAll("[data-download]")) {
     const label = button.querySelector("[data-download-label]");
     if (label && button.dataset[OS_KEY[os]]) label.textContent = button.dataset[OS_KEY[os]];
-    // Windows and macOS get the file straight away. Linux has two ways to install, so it
-    // goes to the download page, like phones and anything unknown.
-    if (os === "windows" || os === "macos") button.href = `/download/${os}`;
+    // Windows and macOS get the file straight away, from GitHub. Linux has two ways to
+    // install, so it goes to the download page, like phones and anything unknown.
+    if (os === "windows") button.href = button.dataset.urlWindows;
+    else if (os === "macos") button.href = button.dataset.urlMacos;
     else button.href = os === "linux" ? `${button.dataset.page}#linux` : button.dataset.page;
   }
+  // A download shows nothing on the page itself, and a browser can hold one back without a
+  // word, so a line under the button says what to do then.
+  document.addEventListener("click", (event) => {
+    const link = event.target.closest("[data-download], [data-asset]");
+    if (!link || !/\/(releases\/)?download\/./.test(new URL(link.href).pathname)) return;
+    const area = link.closest(".hero-actions, .cta-actions, .dl-body");
+    const note = area && area.querySelector(".dl-started");
+    if (!note) return;
+    if (link.dataset.asset) link.after(note);
+    note.hidden = false;
+  });
   // "Also for …" lists the two other systems.
   for (const link of document.querySelectorAll(`[data-also="${os}"]`)) link.remove();
 
@@ -101,6 +113,81 @@
   if (starCount) {
     refreshStars();
     setInterval(() => document.visibilityState === "visible" && refreshStars(), 5 * 60 * 1000);
+  }
+
+  // ---------------------------------------------------------- live donations
+  // The donate page's numbers and lists come from the build; ask for the newest ones, also when
+  // the visitor comes back from donating.
+  const goal = document.querySelector(".goal[data-count]");
+  if (goal) {
+    let shown = Number(goal.dataset.count);
+    let asked = 0;
+
+    const listed = (name, amount) => {
+      const item = document.createElement("li");
+      const label = document.createElement("bdi");
+      label.textContent = name;
+      if (!amount) return item.append(label), item;
+      const strong = document.createElement("b");
+      const sum = document.createElement("span");
+      strong.append(label);
+      sum.textContent = amount;
+      item.append(strong, " ", sum);
+      return item;
+    };
+
+    // What the total covers by now, on the bar and in the list of costs.
+    const showCosts = (total, money) => {
+      for (const part of document.querySelectorAll(".goal-month, .goal-mark, .cost")) {
+        const from = Number(part.dataset.from);
+        const to = Number(part.dataset.to);
+        part.classList.toggle("is-covered", total >= to);
+        part.classList.toggle("is-next", total >= from && total < to);
+        const state = part.querySelector(".cost-state");
+        if (!state) continue;
+        const { open, month } = part.dataset;
+        if (total >= to) state.textContent = part.parentElement.dataset.covered;
+        else if (month) state.textContent = open.replace("{done}", Math.max(0, Math.floor((total - from) / month)));
+        else state.textContent = total < from ? "" : open.replace("{amount}", money(to - total));
+      }
+    };
+
+    const showDonations = (given) => {
+      const money = (amount) =>
+        new Intl.NumberFormat(lang, {
+          style: "currency",
+          currency: given.currency,
+          currencyDisplay: "narrowSymbol",
+          minimumFractionDigits: Number.isInteger(amount) ? 0 : 2,
+        }).format(amount);
+      shown = given.count;
+      goal.querySelector("strong").textContent = money(given.total);
+      const bar = goal.querySelector("progress");
+      bar.value = Math.min(given.total, bar.max);
+      showCosts(given.total, money);
+      // (Without any name the page was built without these lists.)
+      const donors = document.querySelector(".donate-names");
+      if (!donors) return;
+      donors.querySelector(".donors-top").replaceChildren(...given.top.map((one) => listed(one.name, money(one.amount))));
+      donors.querySelector(".donors").replaceChildren(...given.names.map((name) => listed(name)));
+      const unnamed = donors.querySelector(".donate-unnamed");
+      unnamed.textContent = unnamed.dataset.text.replace("{count}", given.unnamed);
+      unnamed.hidden = !given.unnamed;
+    };
+
+    const refreshDonations = () => {
+      if (document.visibilityState !== "visible" || Date.now() - asked < 20 * 1000) return;
+      asked = Date.now();
+      fetch("/api/donations", { cache: "no-cache" })
+        .then((response) => (response.ok ? response.json() : null))
+        // An older copy never takes a donation off the page again.
+        .then((given) => given && given.count > shown && showDonations(given))
+        .catch(() => {});
+    };
+    refreshDonations();
+    setInterval(refreshDonations, 60 * 1000);
+    document.addEventListener("visibilitychange", refreshDonations);
+    window.addEventListener("pageshow", refreshDonations);
   }
 
   // ---------------------------------------------------------- reveal on scroll
@@ -173,6 +260,12 @@
         if (fresh) addNewReleases(fresh);
         const release = fresh && fresh.stable;
         if (!release || !/^v\d+\.\d+\.\d+$/.test(release.tag) || !release.files) return;
+        for (const button of document.querySelectorAll("[data-download]")) {
+          const name = release.files[os];
+          if ((os === "windows" || os === "macos") && typeof name === "string") {
+            button.href = `https://github.com/VRonGitHub/RustCord/releases/download/${release.tag}/${name}`;
+          }
+        }
         const tags = [...document.querySelectorAll("[data-tag]")];
         const versions = [...document.querySelectorAll("[data-version]")];
         if (tags.every((e) => e.textContent === release.tag) && versions.every((e) => e.textContent === release.version)) return;
@@ -375,12 +468,14 @@
       navigator.clipboard.writeText(code.textContent.trim()).then(() => {
         button.classList.add("done");
         button.setAttribute("aria-label", page.dataset.textCopied);
-        button.querySelector("use").setAttribute("href", "/icons.svg#check");
+        const icon = button.querySelector("use");
+        const show = (name) => icon.setAttribute("href", icon.getAttribute("href").replace(/#.*/, `#${name}`));
+        show("check");
         clearTimeout(button.reset);
         button.reset = setTimeout(() => {
           button.classList.remove("done");
           button.setAttribute("aria-label", page.dataset.textCopy);
-          button.querySelector("use").setAttribute("href", "/icons.svg#copy");
+          show("copy");
         }, 1600);
       });
     });

@@ -6,6 +6,27 @@ Rencord uses [wasmi](https://github.com/wasmi-labs/wasmi) (MIT or Apache-2.0)
 and [wasmparser](https://github.com/bytecodealliance/wasm-tools) (Apache-2.0
 with LLVM exceptions) to validate and interpret external plugins.
 
+## USRBG (the USRBG plugin)
+
+The USRBG plugin (`crates/rencord/src/plugins/usrbg.rs`) is an independent
+Rust implementation, ported for RustCord by MattiaPARRINELLO from the behaviour
+of Vencord's
+[USRBG plugin](https://github.com/Vendicated/Vencord/tree/main/src/plugins/usrbg)
+(GPL-3.0, Copyright (c) 2023 Vendicated and contributors; authors AutumnVN,
+katlyn, pylix and TheKodeToad) and the
+[USRBG project](https://github.com/AutumnVN/usrbg) by AutumnVN. No Vencord code
+is copied. The banner list and images are served by usrbg.is-hardly.online and
+belong to their respective users and the USRBG project.
+
+## FakeMessage (Rencord plugin)
+
+Rencord's `FakeMessage` plugin recreates the behaviour of
+[elioflex/fakeMessage](https://github.com/elioflex/fakeMessage), which is
+licensed under GPL-3.0-or-later. That licence is incompatible with
+RustCord's PolyForm Noncommercial licence, so no code was copied: the plugin
+is an independent Rust implementation written from the original's documented
+behaviour and its author is credited in the plugin's `authors`.
+
 ## Serein
 
 Parts of RustCord are adapted from [Serein](https://github.com/ViceVerse-cz/Serein)
@@ -213,8 +234,11 @@ licence. Screen capture uses [windows-capture](https://github.com/NiiightmareXD/
 RustCord's connection to Discord (`crates/discord`: the API and the gateway) is made with
 [BoringSSL](https://boringssl.googlesource.com/boringssl), Google's TLS library, the one Chrome
 uses, so that the connection looks like the browser RustCord names. It is compiled from source by
-the [btls-sys](https://github.com/0x676e67/btls) 0.5.6 crate and used through
-[wreq](https://github.com/0x676e67/wreq) 0.16.5 and wreq-util 0.2.1 (all Apache-2.0).
+the [btls-sys](https://github.com/0x676e67/btls) crate, taken from its own repository (commit
+129887582a53), and used through [wreq](https://github.com/0x676e67/wreq) 0.16.5 and wreq-util 0.2.1
+(all Apache-2.0). `crates/vendor/wreq` is wreq 0.16.5 (its licence text is in the folder) without its
+examples and tests and with two changes: it can put a random value in front of the signature
+algorithms (`src/tls.rs`), and it spells the WebSocket's `Connection: Upgrade` as Chrome does.
 BoringSSL is under the [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0); its
 `third_party/fiat` code (fiat-crypto) is MIT OR Apache-2.0 OR BSD-1-Clause.
 
@@ -264,35 +288,57 @@ beside profile connections and in "Member Since") are from [Simple Icons](https:
 The logos themselves remain trademarks of their owners; RustCord only uses them
 to say which service an account is on, as Discord does.
 
-## eframe, egui_glow, egui-winit and epaint
+## egui, eframe, egui_glow, egui-winit and epaint
 
-`crates/vendor/eframe`, `crates/vendor/egui_glow`, `crates/vendor/egui-winit` and
-`crates/vendor/epaint` are [eframe, egui_glow, egui-winit and epaint](https://github.com/emilk/egui)
-0.29.1 (MIT OR Apache-2.0, Copyright (c) 2018-2021 Emil Ernerfeldt; their licence texts are in
+`crates/vendor/egui`, `crates/vendor/eframe`, `crates/vendor/egui_glow`,
+`crates/vendor/egui-winit` and `crates/vendor/epaint` are
+[egui, eframe, egui_glow, egui-winit and epaint](https://github.com/emilk/egui) 0.29.1
+(MIT OR Apache-2.0, Copyright (c) 2018-2021 Emil Ernerfeldt; their licence texts are in
 each folder), changed so text looks as it does in Chrome and so the window costs less CPU:
 
-- eframe (`src/native/glow_integration.rs`): a frame that would look the same as the one on
-  screen is not tessellated, drawn or presented again (and the next frame waits for the
-  display's refresh), and raw mouse motion no longer wakes a frame.
+- egui (`src/text_selection/text_cursor_state.rs`): the keyboard's steps by word and a
+  double-click find the words of every script, by the rule of Discord's message box. The hint
+  of an empty text field is weak too where the style has one colour for all text
+  (`src/widgets/text_edit/builder.rs`, `src/widget_text.rs`).
+
+- eframe (`src/native`): a frame that would look the same as the one on screen is not
+  tessellated, drawn or presented again (and the next frame waits for the display's refresh),
+  the parts of a frame that stay as they were keep their triangles (`meshes.rs`), raw mouse
+  motion and most of the pointer's moves no longer wake a frame (`pointer.rs`), new pictures of
+  what plays are drawn without the UI's code (`App::show_pictures`), and windows are drawn with
+  Direct3D 11 on Windows (`graphics.rs`, through RustCord's own `crates/egui-d3d11`).
 - egui_glow (`src/painter.rs`, `src/shader/fragment.glsl`): the font atlas's coverage gamma
   (0.45 in the atlas, 0.40 applied in the shader), LCD subpixel text through dual-source
-  blending (GLSL 3.30), a mipmap bias for downscaled images, and a frame's meshes uploaded
-  in one buffer, without repeating texture, clip and uniform calls that change nothing.
+  blending (GLSL 3.30), a mipmap bias for downscaled images, a frame's meshes uploaded in one
+  buffer, without repeating texture, clip and uniform calls that change nothing, and textures
+  that take a video's frames as they are.
 - egui-winit (`src/lib.rs`): text typed with AltGr stays Ctrl + Alt on Windows, a paste with
-  no text on the clipboard is an empty paste off Windows, and raw mouse motion between
-  frames is added up.
+  no text on the clipboard is an empty paste off Windows, the pointer's moves between frames
+  are added up, and the system is told where the text input is only when it moved.
 - epaint (`src/text`, `src/emoji.rs`, `src/text/hinted.rs`): font sizes and glyph advances are
   not rounded to whole pixels, GPOS kerning, TrueType hinting (through skrifa), colour
   emoji glyphs, shaping for Arabic and other joining scripts (through rustybuzz) and
-  right-to-left text (through unicode-bidi); it gained the skrifa, ttf-parser, rustybuzz and
+  right-to-left text (through unicode-bidi), and images can be a video's frames
+  (`src/image.rs`); it gained the skrifa, ttf-parser, rustybuzz and
   unicode-bidi dependencies for this. rustybuzz (a Rust port of HarfBuzz) and unicode-bidi are
   MIT licensed (unicode-bidi: MIT OR Apache-2.0) and come from crates.io.
 
 ## cpal
 
 `crates/vendor/cpal` is [cpal](https://github.com/RustAudio/cpal) 0.18.2 (Apache-2.0, its licence
-text is in the folder), changed so that microphone sound Windows flags as silent is silence
-(`src/host/wasapi/stream.rs`), without its examples.
+text is in the folder), changed for Windows (`src/host/wasapi`) and without its examples: microphone sound Windows
+flags as silent is silence, a microphone also opens in formats it has to be converted to, a
+microphone Windows blocks is told apart from one that is missing, and the default speaker and
+microphone still open after a sound device was unplugged. For Linux (`src/host/pulseaudio`), PulseAudio
+is reached over one shared connection under RustCord's name, its default devices are the server's
+to place and a silent microphone doesn't hold up the call.
+
+## arboard
+
+`crates/vendor/arboard` is [arboard](https://github.com/1Password/arboard) 3.7.0 (MIT OR Apache-2.0,
+its licence texts are in the folder) without its examples, changed for X11
+(`src/platform/linux/x11.rs`): copied text is handed over under every name it is offered by, so
+programs on Wayland can paste it.
 
 ## Discord's artwork and fonts
 

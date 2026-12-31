@@ -61,8 +61,8 @@ impl Filter {
     fn keeps(self, e: &Entry) -> bool {
         match self {
             Filter::All => true,
-            Filter::Enabled => e.enabled,
-            Filter::Disabled => !e.enabled,
+            Filter::Enabled => e.on(),
+            Filter::Disabled => !e.on(),
             Filter::VencordPorts => e.meta.vencord_equivalent.is_some(),
         }
     }
@@ -113,14 +113,26 @@ impl<'a> Fields<'a> {
     }
 }
 
-/// The words of a query, lowercased.
+/// A character lowercased as one character, as `folded` and `words` both do
+/// ("İ" becomes "i", not "i" followed by a combining dot).
+fn lower(c: char) -> char {
+    c.to_lowercase().next().unwrap_or(c)
+}
+
+/// The words of a query, lowercased as `folded` lowercases text.
 pub fn words(query: &str) -> Vec<String> {
-    query.split_whitespace().map(str::to_lowercase).collect()
+    query.split_whitespace().map(|w| w.chars().map(lower).collect()).collect()
 }
 
 /// `s`'s characters lowercased, each with the byte range it takes in `s`.
 fn folded(s: &str) -> Vec<(Range<usize>, char)> {
-    s.char_indices().map(|(i, c)| (i..i + c.len_utf8(), c.to_lowercase().next().unwrap_or(c))).collect()
+    s.char_indices().map(|(i, c)| (i..i + c.len_utf8(), lower(c))).collect()
+}
+
+/// Whether `s`, lowercased as `folded` does, is `word`.
+fn is_folded(s: &str, word: &str) -> bool {
+    let mut chars = word.chars();
+    s.chars().map(lower).all(|c| chars.next() == Some(c)) && chars.next().is_none()
 }
 
 /// Whether a word starts at each character: after a space or punctuation, at
@@ -173,7 +185,7 @@ fn in_order(hay: &str, word: &str) -> Option<Vec<Range<usize>>> {
 /// its start, a word's start, anywhere, its letters in order.
 fn name_rank(name: &str, word: &str) -> Option<u32> {
     let found = occurrences(name, word);
-    if name.to_lowercase() == word {
+    if is_folded(name, word) {
         Some(0)
     } else if found.first().is_some_and(|(r, _)| r.start == 0) {
         Some(1)
@@ -228,7 +240,7 @@ pub fn rank(index: usize, f: &Fields, words: &[String]) -> Option<Hit> {
     }
     // The whole name typed with spaces ("better gif picker") is the name.
     let joined: String = words.concat();
-    if !words.is_empty() && (f.name.to_lowercase() == joined || f.vencord.is_some_and(|v| v.to_lowercase() == joined)) {
+    if !words.is_empty() && (is_folded(f.name, &joined) || f.vencord.is_some_and(|v| is_folded(v, &joined))) {
         score = 0;
         best.1 = Place::Name;
     }
@@ -291,6 +303,9 @@ fn snippet(text: &str, words: &[String]) -> String {
 /// The plugin page: what's typed, the filter, the suggestions, and what's open.
 #[derive(Default)]
 pub struct PluginSearch {
+    pub(super) profiles: super::plugin_profiles::Editor,
+    /// "Resource Use…" is open (see `plugin_use.rs`).
+    pub(super) used: bool,
     pub query: String,
     pub filter: Filter,
     /// The category open (none: the front, a box for each).
@@ -533,7 +548,7 @@ fn suggestion(ui: &Ui, t: &Theme, r: Rect, e: &Entry, hit: &Hit, words: &[String
     let p = ui.painter_at(r);
     let mid = r.center().y;
     p.text(pos2(r.left() + 18.0, mid), Align2::CENTER_CENTER, icon::PLUGIN, icon_font(15.0), t.interactive_normal);
-    let state = if e.enabled { crate::i18n::tr("Enabled") } else { crate::i18n::tr("Disabled") };
+    let state = if e.on() { crate::i18n::tr("Enabled") } else { crate::i18n::tr("Disabled") };
     let state = p.layout_no_wrap(state.to_string(), FontId::proportional(12.0), t.text_muted);
     let state_x = r.right() - 10.0 - state.size().x;
     p.galley(pos2(state_x, mid - state.size().y / 2.0), state, t.text_muted);
@@ -635,6 +650,14 @@ mod tests {
     fn marks_handle_text_beyond_ascii() {
         assert_eq!(marks("Über Plugin", &words("über"), false), vec![0..5]);
         assert_eq!(marks("Größe ändern", &words("änd"), false), vec![8..12]);
+    }
+
+    #[test]
+    fn a_dotted_capital_i_folds_to_the_same_letter_as_a_plain_one() {
+        assert_eq!(score("İstanbul", "İst"), Some(1));
+        assert_eq!(score("İstanbul", "istanbul"), Some(0));
+        assert_eq!(score("İstanbul", "İs tanbul"), Some(0));
+        assert_eq!(marks("İstanbul", &words("İst"), false), vec![0..4]);
     }
 
     #[test]

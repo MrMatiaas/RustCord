@@ -8,14 +8,19 @@
 //! crate's `start_stream` / `watch_stream`). STREAM_UPDATE lists viewers;
 //! STREAM_DELETE ends it. Who is live comes from `self_stream` in voice states.
 
+mod overlay;
+pub mod presets;
+
 use crate::app::RustCord;
 use crate::backend::Command;
+use crate::live_picture::LivePicture;
 use crate::ui::button::{Button, Look, Size};
 use crate::style::{bold_font, icon_font, overlay, POPOUT_SHADOW, Theme};
 use discord::model::Id;
 use eframe::egui::{self, pos2, vec2, Align2, Color32, CursorIcon, FontId, Frame, Margin, Order, Rect, RichText, Rounding, Sense, Stroke, Ui};
 use serde_json::Value;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -26,13 +31,14 @@ pub const EXIT_FULLSCREEN: &str = "\u{E73F}";
 /// Discord's LIVE red.
 pub const LIVE_RED: Color32 = Color32::from_rgb(0xed, 0x42, 0x45);
 /// How long Discord gets to set a stream up.
+/// Where your Discord settings keep "Show Stream Previews" (stored as off).
+const HIDE_PREVIEWS: &[u64] = &[5, 10];
+
 const SETUP_TIMEOUT: Duration = Duration::from_secs(25);
 /// How many streams you can watch at once (each is its own video connection
 /// and decoder, so RustCord keeps it to a few).
 pub const MAX_WATCHING: usize = 4;
-/// The Go Live window lists windows (Applications) itself. On Linux the desktop's own picker
-/// chooses the window, so the window shows screens and that picker only.
-const LISTS_WINDOWS: bool = !cfg!(target_os = "linux");
+
 /// The stream's sound can be limited to chosen applications (Linux, where it is captured one
 /// application at a time); elsewhere it is the shared window's own, or with a screen every
 /// application's but RustCord's.
@@ -67,6 +73,7 @@ fn delete_reason(reason: Option<&str>) -> Option<&'static str> {
 /// The second voice connection's credentials, as they arrive.
 #[derive(Default)]
 struct Setup {
+    ping: Option<u32>,
     /// (rtc_server_id, rtc_channel_id) from STREAM_CREATE.
     rtc: Option<(u64, u64)>,
     /// (token, endpoint) from STREAM_SERVER_UPDATE.
@@ -125,6 +132,15 @@ fn connection_lost(reason: &str) -> bool {
     LOST.iter().any(|r| reason.contains(r))
 }
 
+/// Why a stream ended, said the way a person reads it.
+fn explain_stream(reason: &str) -> String {
+    if reason.contains("did not negotiate encrypted") || reason.contains("encryption downgrade") {
+        crate::i18n::tr("this stream isn't end-to-end encrypted, and RustCord only joins encrypted ones.").into()
+    } else {
+        reason.to_string()
+    }
+}
+
 /// Your own Go Live.
 pub struct GoLive {
     pub key: String,
@@ -143,8 +159,10 @@ pub struct GoLive {
     pub viewers: Vec<Id>,
     requested_at: Instant,
     /// Your own picture on your tile.
-    pub preview: Option<egui::TextureHandle>,
-    preview_seq: u64,
+    preview: LivePicture,
+    /// The stills others see before they join (see `stream_still`): the
+    /// connection they are sent for, and whether they may be.
+    stills: Option<(u64, Arc<AtomicBool>)>,
 }
 
 impl GoLive {
@@ -187,8 +205,7 @@ pub struct Watching {
     pub connected: bool,
     pub handle: Option<Arc<voice::WatchHandle>>,
     requested_at: Instant,
-    pub frame: Option<egui::TextureHandle>,
-    seq: u64,
+    pub frame: LivePicture,
     pub size: (u32, u32),
     pub volume: f32,
     /// Muted for you (the stream's "Mute"); `volume` stays for unmuting.
@@ -202,9 +219,24 @@ pub struct Watching {
     pub cover: bool,
     /// Where a zoomed picture was dragged to (from its centre, in points).
     pub pan: egui::Vec2,
+    /// The app's last frame that drew it, and its largest picture there in pixels.
+    shown: (u64, u32),
 }
 
 impl Watching {
+    /// It is on screen in a tile of `size` points. The one who streams hears how large
+    /// that is, as from Discord's own client.
+    fn shown_at(&mut self, ctx: &egui::Context, size: egui::Vec2) {
+        let frame = ctx.cumulative_pass_nr_for(egui::ViewportId::ROOT);
+        let size = size * ctx.pixels_per_point() * self.zoom;
+        let pixels = (size.x * size.y) as u32;
+        let largest = if self.shown.0 == frame { self.shown.1.max(pixels) } else { pixels };
+        self.shown = (frame, largest);
+        if let Some(handle) = &self.handle {
+            handle.shown_at(largest);
+        }
+    }
+
     /// What its audio plays at: its volume, or nothing while muted.
     fn playback_volume(&self) -> f32 {
         if self.muted {
@@ -245,6 +277,8 @@ const CARD_GRACE: f64 = 0.3;
 /// Go Live bits of the UI that aren't a stream themselves.
 #[derive(Default)]
 pub struct GoLiveUi {
+    /// Channel and streamer in the independent, always-on-top viewport.
+    pub stream_window: Option<(Id, Id)>,
     /// The channel list's "Streaming Now" card.
     pub card: Option<StreamCard>,
     /// Stream preview pictures by stream key: (asked at, picture URL).
@@ -264,8 +298,15 @@ pub struct GoLiveUi {
     /// Your own stream on the stage (its tile clicked, as in Discord). It
     /// shares the stage, and its full screen, with a focused camera.
     pub own_stage: bool,
+    /// A click on the stage that goes back to the grid at this time (egui's
+    /// clock), unless a second one makes it a double-click first.
+    pub stage_click: Option<(Staged, f64)>,
+    /// The pointer went down to close an open menu: the click it ends in does no more.
+    pub press_closed_menu: bool,
     /// Go Live waits for the desktop's own screen picker.
     pub picking: Option<Picking>,
+    /// The demo shows the question of [`App::sound_question_ui`].
+    pub sound_question: bool,
     /// Toggle Screen Share looks for the window of the game you're playing:
     /// the call it was pressed in (its `VoiceSession::gen`), and the answer.
     pub game_window: Option<(u64, std::sync::mpsc::Receiver<Option<voice::ScreenSource>>)>,
@@ -277,6 +318,37 @@ pub struct GoLiveUi {
     /// The picture-in-picture window's corner, and how far a drag has moved it.
     pub pip_corner: PipCorner,
     pub pip_drag: Option<egui::Vec2>,
+}
+
+/// The picture on the stage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Staged {
+    Stream(Id),
+    Camera(Id),
+    OwnStream,
+}
+
+/// What clicking the picture on the stage does.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StageClick {
+    #[default]
+    Nothing,
+    Grid,
+    FullScreen,
+}
+
+/// `clicks`: 1 for a click this frame, 2 for the second of a double-click, 0 for
+/// none. A click waits `delay` seconds only while a double-click means something
+/// else; returns what to do now, and when a waiting click is due.
+fn stage_click(clicks: u8, waiting: Option<f64>, now: f64, delay: f64, grid: bool, full_screen: bool) -> (StageClick, Option<f64>) {
+    match clicks {
+        0 if waiting.is_some_and(|due| now >= due) => (StageClick::Grid, None),
+        0 => (StageClick::Nothing, waiting),
+        1 if grid && full_screen => (StageClick::Nothing, Some(now + delay)),
+        1 if grid => (StageClick::Grid, None),
+        2 if full_screen => (StageClick::FullScreen, None),
+        _ => (StageClick::Nothing, None),
+    }
 }
 
 /// Where the picture-in-picture window sits: a corner of the app, as in Discord
@@ -352,7 +424,7 @@ impl MessagePreviews {
 /// What happened to one stream on the stage this frame.
 #[derive(Default)]
 struct StreamCell {
-    double_clicked: bool,
+    click: StageClick,
     close: bool,
     menu_at: Option<egui::Pos2>,
     toggle_mute: bool,
@@ -362,11 +434,19 @@ struct StreamCell {
 /// still of each. Stream Mode, quality and "Mute stream audio" live in the
 /// Voice & Video preferences (voice.json), so the next stream starts with them.
 pub struct SharePicker {
+    preset_name: String,
     sources: Option<Result<Vec<voice::ScreenSource>, String>>,
+    /// Capture cards and cameras, asked for the first time their tab shows (`asked`).
+    devices: Option<Vec<voice::ScreenSource>>,
+    devices_asked: bool,
+    tx: std::sync::mpsc::Sender<PickerMsg>,
     rx: std::sync::mpsc::Receiver<PickerMsg>,
     thumbs: HashMap<String, egui::TextureHandle>,
-    /// The Applications tab (Discord's first) rather than Entire Screen.
-    windows_tab: bool,
+    /// It lists windows (Applications). Otherwise the desktop's own picker chooses the window
+    /// (Linux, and a Mac where RustCord may not record the screen), so it shows screens and
+    /// that picker only.
+    lists_windows: bool,
+    tab: ShareTab,
     /// The ⚙ Options menu while open: the frame it opened, and the submenu
     /// shown with the top of the row that opened it.
     options: Option<(u64, Option<(OptionsSub, f32)>)>,
@@ -378,9 +458,20 @@ pub struct SharePicker {
     opened: u64,
 }
 
+/// The Go Live window's tabs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum ShareTab {
+    Applications,
+    /// Without a list of windows: whatever the desktop's own picker offers.
+    Screens,
+    /// Capture cards and cameras.
+    Devices,
+}
+
 /// Custom's submenus in the Options menu, and Stream Audio's (Linux).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OptionsSub {
+    Presets,
     Resolution,
     FrameRate,
     Apps,
@@ -395,55 +486,8 @@ enum Playing {
 
 enum PickerMsg {
     Sources(Result<Vec<voice::ScreenSource>, String>),
+    Devices(Vec<voice::ScreenSource>),
     Thumb(String, voice::VideoFrame),
-}
-
-/// Copy a frame into a texture (a video frame is opaque, so straight RGBA is
-/// already "premultiplied").
-pub(crate) fn upload(ctx: &egui::Context, slot: &mut Option<egui::TextureHandle>, name: &str, f: &voice::VideoFrame) {
-    let (w, h) = (f.width as usize, f.height as usize);
-    if w == 0 || h == 0 || f.rgba.len() < w * h * 4 {
-        return;
-    }
-    // Opaque RGBA bytes are already Color32's layout: one memcpy, not a
-    // per-pixel conversion (a 1440p frame is 14.7 MB, many times a second).
-    let pixels: Vec<Color32> = bytemuck::cast_slice::<u8, Color32>(&f.rgba[..w * h * 4]).to_vec();
-    show(ctx, slot, name, egui::ColorImage { size: [w, h], pixels });
-}
-
-/// [`upload`], flipped left to right: your own camera as a mirror shows you.
-pub(crate) fn upload_mirrored(ctx: &egui::Context, slot: &mut Option<egui::TextureHandle>, name: &str, f: &voice::VideoFrame) {
-    if let Some(img) = mirrored(f) {
-        show(ctx, slot, name, img);
-    }
-}
-
-fn mirrored(f: &voice::VideoFrame) -> Option<egui::ColorImage> {
-    let (w, h) = (f.width as usize, f.height as usize);
-    if w == 0 || h == 0 || f.rgba.len() < w * h * 4 {
-        return None;
-    }
-    let pixels = bytemuck::cast_slice::<u8, Color32>(&f.rgba[..w * h * 4]);
-    let pixels = pixels.chunks_exact(w).flat_map(|row| row.iter().rev().copied()).collect();
-    Some(egui::ColorImage { size: [w, h], pixels })
-}
-
-fn show(ctx: &egui::Context, slot: &mut Option<egui::TextureHandle>, name: &str, img: egui::ColorImage) {
-    match slot {
-        Some(t) => t.set(img, egui::TextureOptions::LINEAR),
-        None => *slot = Some(ctx.load_texture(name, img, egui::TextureOptions::LINEAR)),
-    }
-}
-
-#[test]
-fn a_mirrored_picture_flips_each_row_only() {
-    let rgba: Vec<u8> = (1..=6u8).flat_map(|p| [p, 0, 0, 255]).collect();
-    let frame = voice::VideoFrame { width: 3, height: 2, rgba: rgba.into(), seq: 1 };
-    let img = mirrored(&frame).unwrap();
-    assert_eq!(img.size, [3, 2]);
-    assert_eq!(img.pixels.iter().map(|p| p.r()).collect::<Vec<_>>(), [3, 2, 1, 6, 5, 4]);
-    // A picture that stops short is left alone.
-    assert!(mirrored(&voice::VideoFrame { height: 3, ..frame }).is_none());
 }
 
 /// A watched stream's picture in `rect`: fitted (or filling it, `cover`),
@@ -481,6 +525,42 @@ fn a_stream_zooms_fills_and_pans_inside_its_tile() {
     assert_eq!(pan, vec2(100.0, 0.0));
     let (_, uv) = stream_view(tile, 200.0, 100.0, false, 2.0, pan);
     assert_eq!((uv.min.x, uv.max.x), (0.0, 0.5));
+}
+
+/// The mouse wheel over a stream zooms it, as Stream Zoom in its menu does.
+/// What is under the pointer stays there.
+fn wheel_zoom(ui: &Ui, rect: Rect, zoom: f32, pan: egui::Vec2) -> (f32, egui::Vec2) {
+    let Some(at) = ui.ctx().pointer_hover_pos().filter(|_| eframe::pointer_over(ui, rect)) else { return (zoom, pan) };
+    let turned = ui.input_mut(|i| std::mem::take(&mut i.smooth_scroll_delta)).y;
+    if turned == 0.0 {
+        return (zoom, pan);
+    }
+    let new = (zoom * (turned / 240.0).exp()).clamp(1.0, 3.0);
+    (new, zoomed_pan(rect, at, zoom, new, pan))
+}
+
+/// Where a picture moved by `pan` goes as `zoom` becomes `new`, for the point
+/// of it that is `at` to stay there.
+fn zoomed_pan(rect: Rect, at: egui::Pos2, zoom: f32, new: f32, pan: egui::Vec2) -> egui::Vec2 {
+    let from_middle = at - rect.center();
+    from_middle - (from_middle - pan) * (new / zoom)
+}
+
+#[test]
+fn the_wheel_zooms_at_the_pointer() {
+    let tile = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 200.0));
+    let at = pos2(300.0, 60.0);
+    let under = |zoom: f32, pan: egui::Vec2| {
+        let (shown, uv) = stream_view(tile, 400.0, 200.0, false, zoom, pan);
+        let f = (at - shown.min) / shown.size();
+        uv.min + f * uv.size()
+    };
+    let (mut zoom, mut pan, before) = (1.0, egui::Vec2::ZERO, under(1.0, egui::Vec2::ZERO));
+    for new in [1.3, 2.0, 3.0, 1.7] {
+        pan = clamp_pan(tile, 400.0, 200.0, false, new, zoomed_pan(tile, at, zoom, new, pan));
+        zoom = new;
+        assert!((under(zoom, pan) - before).length() < 0.001, "at {zoom}: {:?} instead of {before:?}", under(zoom, pan));
+    }
 }
 
 /// `inner` fitted into `outer` keeping its aspect ratio, centred.
@@ -534,6 +614,69 @@ pub(crate) fn stream_buttons(ui: &mut Ui, rect: Rect, streamer: Id, muted: bool,
     (toggle, options)
 }
 
+/// A dark button over a stream or camera, its top right corner at `corner`:
+/// `glyph` and, when `named`, its name (a tooltip otherwise). Red under the
+/// pointer when it `ends` something. Returns its left side and whether it was
+/// clicked.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn over_picture(ui: &Ui, corner: egui::Pos2, height: f32, id: egui::Id, glyph: &str, name: &str, named: bool, ends: bool) -> (f32, bool) {
+    let name = crate::i18n::tr(name);
+    let label = named.then(|| ui.painter().layout_no_wrap(name.into(), crate::style::medium(14.0), Color32::WHITE));
+    let width = label.as_ref().map_or(height, |g| height + g.size().x + 10.0);
+    let b = Rect::from_min_size(corner - vec2(width, 0.0), vec2(width, height));
+    let r = ui.interact(b, id, Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+    crate::ui::a11y(&r, egui::WidgetType::Button, name);
+    let fill = match (r.hovered(), ends) {
+        (true, true) => LIVE_RED,
+        (true, false) => Color32::from_black_alpha(220),
+        _ => Color32::from_black_alpha(170),
+    };
+    let p = ui.painter();
+    p.rect_filled(b, 8.0, fill);
+    p.text(b.left_center() + vec2(height / 2.0, 0.0), Align2::CENTER_CENTER, glyph, icon_font(height * 0.4), Color32::WHITE);
+    let r = match label {
+        Some(g) => {
+            p.galley(pos2(b.left() + height - 2.0, b.center().y - g.size().y / 2.0), g, Color32::WHITE);
+            r
+        }
+        None => r.on_hover_text(name),
+    };
+    (b.left(), r.clicked())
+}
+
+/// "Stop Watching" on a stream you watch, top right (it leaves Discord's still
+/// of the stream, with Watch Stream). Named where the picture is wide enough.
+pub(crate) fn stop_watching_button(ui: &Ui, rect: Rect, streamer: Id) -> bool {
+    let (height, inset) = if rect.height() < 130.0 { (24.0, 6.0) } else { (32.0, 12.0) };
+    let id = egui::Id::new(("stop_watching", streamer.0));
+    over_picture(ui, rect.right_top() + vec2(-inset, inset), height, id, crate::style::icon::CLOSE, "Stop Watching", rect.width() >= 400.0, true).1
+}
+
+/// The way out of full screen, in its top right corner (Esc does it too).
+pub(crate) fn exit_full_screen_button(ui: &Ui, screen: Rect) -> (f32, bool) {
+    over_picture(ui, screen.right_top() + vec2(-20.0, 20.0), 36.0, egui::Id::new("exit_full_screen"), EXIT_FULLSCREEN, "Exit Full Screen", true, false)
+}
+
+/// Whether what lies over a full-screen picture shows: as the pointer moves
+/// and for a moment after, then the pointer goes too.
+pub(crate) fn full_screen_controls(ctx: &egui::Context) -> bool {
+    const REST: f64 = 3.0;
+    let id = egui::Id::new(("full_screen_controls", ctx.viewport_id()));
+    let pass = ctx.cumulative_pass_nr();
+    let (now, moved) = ctx.input(|i| (i.time, i.pointer.delta() != egui::Vec2::ZERO || i.pointer.any_down()));
+    let (last, seen) = ctx.data(|d| d.get_temp::<(f64, u64)>(id)).unwrap_or_default();
+    // (Just entered, they show too.)
+    let last = if moved || seen + 1 < pass { now } else { last };
+    ctx.data_mut(|d| d.insert_temp(id, (last, pass)));
+    let left = last + REST - now;
+    if left > 0.0 {
+        ctx.request_repaint_after(Duration::from_secs_f64(left));
+    } else {
+        ctx.set_cursor_icon(CursorIcon::None);
+    }
+    left > 0.0
+}
+
 /// Discord's red "LIVE" pill; returns its width.
 pub fn paint_live(p: &egui::Painter, left_center: egui::Pos2, size: f32) -> f32 {
     let font = bold_font(size);
@@ -585,19 +728,25 @@ impl RustCord {
         if !self.can_go_live() && !self.can_change_stream() {
             return;
         }
-        let windows_tab = LISTS_WINDOWS && self.go_live.as_ref().is_none_or(|g| g.source.is_window);
+        let lists_windows = voice::lists_windows();
+        let tab = match self.go_live.as_ref().map(|g| &g.source) {
+            Some(source) if source.is_device() => ShareTab::Devices,
+            source if lists_windows && source.is_none_or(|s| s.is_window) => ShareTab::Applications,
+            _ => ShareTab::Screens,
+        };
         let (tx, rx) = std::sync::mpsc::channel();
+        let sources_tx = tx.clone();
         let ctx = self.ctx.clone();
         // Listing windows and grabbing a still of each takes a moment: off the UI thread.
         let _ = std::thread::Builder::new().name("rustcord-share-sources".into()).spawn(move || {
             let sources = voice::screen_sources();
             let list = sources.clone().unwrap_or_default();
-            let _ = tx.send(PickerMsg::Sources(sources));
+            let _ = sources_tx.send(PickerMsg::Sources(sources));
             ctx.request_repaint();
             for s in list {
                 // Discord asks for 447x251 stills.
                 if let Some(f) = voice::screen_thumbnail(&s, 448) {
-                    if tx.send(PickerMsg::Thumb(s.id.clone(), f)).is_err() {
+                    if sources_tx.send(PickerMsg::Thumb(s.id.clone(), f)).is_err() {
                         return;
                     }
                     ctx.request_repaint();
@@ -617,10 +766,15 @@ impl RustCord {
             (prefs.stream_resolution, prefs.stream_fps) = (720, 30);
         }
         self.share_picker = Some(SharePicker {
+            preset_name: String::new(),
             sources: None,
+            devices: None,
+            devices_asked: false,
+            tx,
             rx,
             thumbs: HashMap::new(),
-            windows_tab,
+            lists_windows,
+            tab,
             options: None,
             playing: Playing::Unlisted,
             audio_apps: voice::stream_audio_choice(),
@@ -742,7 +896,7 @@ impl RustCord {
                 self.share_picked(source, p.quality, p.audio, p.live);
             }
             Ok(_) => log::info!("go live: nothing was picked"),
-            Err(e) => self.toast(crate::i18n::trf("Screen sharing isn't available: {e}", &[("e", &e)]), true),
+            Err(e) => self.toast(crate::i18n::trf("Screen sharing isn't available: {e}", &[("e", &crate::i18n::tr(&e))]), true),
         }
     }
 
@@ -778,9 +932,28 @@ impl RustCord {
             changing: None,
             viewers: Vec::new(),
             requested_at: Instant::now(),
-            preview: None,
-            preview_seq: 0,
+            preview: LivePicture::default(),
+            stills: None,
         });
+    }
+
+    /// Rencord's StreamerModeOnStream: Streamer Mode comes on as you start
+    /// sharing your screen and goes with it. (Only then: switched off in the
+    /// middle of a stream, it stays off.)
+    pub fn streamer_mode_on_stream_tick(&mut self) {
+        let on = self.go_live.is_some() && self.rencord.enabled(rencord::plugins::streamer_mode_on_stream::ID).is_some();
+        if on != self.streamer_mode_streaming {
+            self.streamer_mode_streaming = on;
+            self.prefs.streamer_mode_for_stream = on;
+            crate::features::apply_prefs(&self.prefs);
+        }
+    }
+
+    /// Streamer Mode switched by hand, for the stream that's running too.
+    pub fn set_streamer_mode(&mut self, on: bool) {
+        self.prefs.streamer_mode = on;
+        self.prefs.streamer_mode_for_stream &= on;
+        self.save_prefs();
     }
 
     /// Another source, quality or system audio for the stream that's running. The stream
@@ -894,7 +1067,8 @@ impl RustCord {
         let live = self.store.voice.get(&channel).map_or(0, |users| {
             users.iter().filter(|u| Some(**u) != me && self.store.voice_flags_in(channel, **u).streaming).count()
         });
-        let multiple = force_multiple || live >= 2;
+        let popped = self.golive_ui.stream_window.filter(|(ch, _)| *ch == channel).map(|(_, id)| id);
+        let multiple = force_multiple || live >= 2 || popped.is_some_and(|id| Some(id) != me);
         // Streams of a call you've left go first; one stream replaces another.
         let stop: Vec<Id> = self.watching.iter().filter(|w| !multiple || w.channel != channel).map(|w| w.streamer).collect();
         for s in stop {
@@ -916,8 +1090,7 @@ impl RustCord {
             connected: false,
             handle: None,
             requested_at: Instant::now(),
-            frame: None,
-            seq: 0,
+            frame: LivePicture::default(),
             size: (16, 9),
             volume: self.voice_ui.prefs.stream_volumes.get(&streamer.0).map_or(1.0, |v| v / 100.0),
             muted: self.voice_ui.prefs.stream_mutes.contains(&streamer.0),
@@ -926,12 +1099,29 @@ impl RustCord {
             zoom: 1.0,
             cover: false,
             pan: egui::Vec2::ZERO,
+            shown: (0, 0),
         });
-        if !multiple {
+        if !multiple || popped.is_some_and(|id| self.focused_watch().is_some_and(|w| w.streamer == id)) {
             self.focus_stream(Some(streamer));
         } else if self.watching.len() == 1 {
             // The first of several: it plays in its tile, in the grid.
             self.focus_stream(None);
+        }
+    }
+
+    /// Developer aid for the demo, with RUSTCORD_DEV_CALL=connected:
+    /// RUSTCORD_DEV_STREAM=1920x1080@60 watches a stream that nobody sends.
+    pub fn watch_pretend_stream(&mut self) {
+        let Ok(kind) = crate::diagnostics::dev_var("RUSTCORD_DEV_STREAM") else { return };
+        let numbers: Vec<usize> = kind.split(['x', '@']).filter_map(|n| n.parse().ok()).collect();
+        let (&[width, height, fps], true) = (&numbers[..], self.watching.is_empty()) else { return };
+        let Some(channel) = self.voice.as_ref().map(|v| v.channel) else { return };
+        let people = self.store.voice.get(&channel).into_iter().flatten().copied();
+        let Some(streamer) = people.into_iter().find(|u| self.store.voice_flags_in(channel, *u).streaming) else { return };
+        self.watch_stream(streamer);
+        if let Some(w) = self.watching.last_mut() {
+            w.connected = true;
+            w.handle = Some(Arc::new(voice::WatchHandle::pretend(width, height, fps as u32, eframe::new_picture)));
         }
     }
 
@@ -1132,9 +1322,16 @@ impl RustCord {
         let watched = self.watching.iter().find(|w| w.gen == gen).map(|w| w.streamer);
         match e {
             voice::StreamEvent::Connected => {
+                let previews = self.stream_previews();
                 if let Some(g) = self.go_live.as_mut().filter(|_| mine) {
                     g.connected = true;
                     g.setup.up_since = Some(Instant::now());
+                    let sent_for = g.stills.as_ref().map(|(of, _)| *of);
+                    if let Some(stream) = g.handle.as_ref().filter(|_| sent_for != Some(gen)) {
+                        let wanted = Arc::new(AtomicBool::new(previews));
+                        self.backend.send(Command::StreamStills { key: g.key.clone(), stream: Arc::downgrade(stream), wanted: wanted.clone() });
+                        g.stills = Some((gen, wanted));
+                    }
                 }
                 if let Some(w) = self.watching.iter_mut().find(|w| w.gen == gen) {
                     w.connected = true;
@@ -1159,7 +1356,13 @@ impl RustCord {
                     log::info!("watch: connected (stream {gen})");
                 }
             }
-            voice::StreamEvent::Ping(_) => {}
+            voice::StreamEvent::Ping(ms) => {
+                if let Some(g) = self.go_live.as_mut().filter(|_| mine) {
+                    g.setup.ping = Some(ms);
+                } else if let Some(w) = self.watching.iter_mut().find(|w| w.gen == gen) {
+                    w.setup.ping = Some(ms);
+                }
+            }
             voice::StreamEvent::Changed { error } => {
                 let Some(g) = self.go_live.as_mut().filter(|_| mine) else { return };
                 let change = g.changing.take();
@@ -1168,7 +1371,7 @@ impl RustCord {
                         log::info!("go live: changed to {}p {}fps (stream {gen})", quality.max_height, quality.fps);
                         (g.source, g.quality, g.audio) = (source, quality, audio);
                     }
-                    (Some(e), _) => self.toast(crate::i18n::trf("Screen sharing isn't available: {e}", &[("e", &e)]), true),
+                    (Some(e), _) => self.toast(crate::i18n::trf("Screen sharing isn't available: {e}", &[("e", &crate::i18n::tr(&e))]), true),
                     (None, None) => {}
                 }
             }
@@ -1187,10 +1390,10 @@ impl RustCord {
                 }
                 if mine {
                     self.stop_go_live();
-                    self.toast(crate::i18n::trf("Your stream stopped: {reason}", &[("reason", &r)]), true);
+                    self.toast(crate::i18n::trf("Your stream stopped: {reason}", &[("reason", &explain_stream(&r))]), true);
                 } else if let Some(streamer) = watched {
                     self.stop_watch(streamer);
-                    self.toast(crate::i18n::trf("Stopped watching: {reason}", &[("reason", &r)]), true);
+                    self.toast(crate::i18n::trf("Stopped watching: {reason}", &[("reason", &explain_stream(&r))]), true);
                 }
             }
         }
@@ -1242,8 +1445,12 @@ impl RustCord {
                     self.watch_stream(streamer);
                 }
                 Some(v) if v.channel == channel => self.ctx.request_repaint_after(Duration::from_millis(250)),
+                _ if self.switching_to(channel) => {}
                 _ => self.golive_ui.pending_watch = None,
             }
+        }
+        if self.go_live.as_ref().and_then(|g| g.handle.as_ref()).is_some_and(|h| h.without_sound()) {
+            self.toast(crate::i18n::tr("Your stream has no sound: RustCord couldn't record what this PC plays. Restarting the PC may help."), true);
         }
         if self.go_live.is_some() || !self.watching.is_empty() {
             self.ctx.request_repaint_after(Duration::from_millis(500));
@@ -1275,29 +1482,90 @@ impl RustCord {
         }
     }
 
+    /// Windows doesn't let RustCord record the program you stream: whether your
+    /// viewers are to hear everything this PC plays instead. RustCord doesn't
+    /// decide that by itself: you shared one window, not the rest. (The question
+    /// is about this one: it goes away when something else is shared.)
+    pub fn sound_question_ui(&mut self, ctx: &egui::Context) {
+        let handle = self.go_live.as_ref().and_then(|g| g.handle.as_ref());
+        let asked = handle.and_then(|h| h.unheard_program());
+        let Some(program) = asked.or(self.golive_ui.sound_question.then_some(0)) else { return };
+        let text = crate::i18n::tr("Windows doesn't let RustCord record this program. If it runs as administrator, start RustCord as administrator too. Or let your viewers hear everything this PC plays, except the call.");
+        let answer = crate::ui::button::Alert::new("stream_sound", crate::i18n::tr("Your stream has no sound"), Button::primary("Share All Sound")).subtitle(text).show(ctx, &self.theme, |_| {});
+        if answer.confirm || answer.cancel {
+            if let Some(handle) = handle {
+                handle.share_all_sound(program, answer.confirm);
+            }
+            self.golive_ui.sound_question = false;
+        }
+    }
+
+    /// "Show Stream Previews" (Voice & Video): others see a still of your
+    /// stream before they join it. (Not before it's known that you want that.)
+    fn stream_previews(&self) -> bool {
+        self.proto_ready() && !self.account_proto.bool(HIDE_PREVIEWS).unwrap_or(false)
+    }
+
+    /// That setting for the stream that's running, after a change.
+    pub(crate) fn apply_stream_previews(&self) {
+        if let Some((_, wanted)) = self.go_live.as_ref().and_then(|g| g.stills.as_ref()) {
+            wanted.store(self.stream_previews(), Ordering::Relaxed);
+        }
+    }
+
     /// Fresh pixels for the textures that are on screen.
-    fn refresh_frames(&mut self, ctx: &egui::Context) {
-        for w in self.watching.iter_mut() {
-            if let Some(f) = w.handle.as_ref().and_then(|h| h.latest_frame()).filter(|f| f.seq != w.seq) {
-                w.seq = f.seq;
+    pub(crate) fn refresh_frames(&mut self, ctx: &egui::Context) {
+        if self.refresh_streams(ctx, |_| true) {
+            // (One of them may be laid out already.)
+            ctx.request_repaint();
+        }
+    }
+
+    /// The newest frames into the `wanted` pictures. Says whether one has to
+    /// be laid out again.
+    fn refresh_streams(&mut self, ctx: &egui::Context, wanted: impl Fn(&LivePicture) -> bool) -> bool {
+        let mut more = false;
+        for w in self.watching.iter_mut().filter(|w| wanted(&w.frame)) {
+            if let Some(f) = w.handle.as_ref().and_then(|h| h.latest_frame()) {
                 w.size = (f.width, f.height);
-                upload(ctx, &mut w.frame, &format!("go-live-watch-{}", w.streamer), &f);
+                more |= w.frame.show(ctx, "go-live-watch", &f, false);
             }
         }
-        if let Some(g) = self.go_live.as_mut() {
-            if let Some(f) = g.handle.as_ref().and_then(|h| h.preview()).filter(|f| f.seq != g.preview_seq) {
-                g.preview_seq = f.seq;
-                upload(ctx, &mut g.preview, "go-live-preview", &f);
+        if let Some(g) = self.go_live.as_mut().filter(|g| wanted(&g.preview)) {
+            if let Some(f) = g.handle.as_ref().and_then(|h| h.preview()) {
+                more |= g.preview.show(ctx, "go-live-preview", &f, false);
             }
+        }
+        more
+    }
+
+    /// There are new pictures of what plays on screen, and nothing else to do
+    /// (see `eframe::new_picture`): they go into the textures the last frame
+    /// drew. Where that isn't enough, a whole frame follows.
+    pub fn show_live_pictures(&mut self, ctx: &egui::Context) {
+        let mut more = self.refresh_streams(ctx, |picture| picture.on_screen(ctx));
+        more |= self.refresh_cameras(ctx);
+        if let Some(player) = &mut self.video_player {
+            more |= player.pump(ctx, &mut self.audio);
+        }
+        if more {
+            ctx.request_repaint();
         }
     }
 
     // ---- UI ---------------------------------------------------------------------------
 
+    /// `streamer`'s stream, if you watch it, is on screen in a tile of `size` points.
+    pub fn stream_shown_at(&mut self, ctx: &egui::Context, streamer: Id, size: egui::Vec2) {
+        if let Some(w) = self.watching.iter_mut().find(|w| w.streamer == streamer) {
+            w.shown_at(ctx, size);
+        }
+    }
+
     /// Your picture on your own tile while you're live (else None).
     pub fn own_stream_texture(&mut self, ctx: &egui::Context) -> Option<egui::TextureHandle> {
         self.refresh_frames(ctx);
-        self.go_live.as_ref().and_then(|g| g.preview.clone())
+        self.go_live.as_ref().and_then(|g| g.preview.drawn(ctx))
     }
 
     /// "1440p 60FPS" for a stream's stats (what Discord's badge says).
@@ -1332,6 +1600,31 @@ impl RustCord {
         }
     }
 
+    /// What a click on the stage's picture does now ("Click for Grid View" and
+    /// "Double-Click for Full Screen").
+    pub fn stage_clicked(&mut self, ctx: &egui::Context, resp: &egui::Response, staged: Staged) -> StageClick {
+        if ctx.input(|i| i.pointer.any_pressed()) {
+            self.golive_ui.press_closed_menu = self.call_menu_open();
+        }
+        let clicks = match resp.clicked() {
+            true if self.golive_ui.press_closed_menu => 0,
+            true if resp.triple_clicked() => 3,
+            true if resp.double_clicked() => 2,
+            clicked => u8::from(clicked),
+        };
+        // Moving the picture or opening its menu takes the click back.
+        let kept = !resp.dragged() && !resp.secondary_clicked();
+        let waiting = self.golive_ui.stage_click.take().filter(|(on, _)| *on == staged && kept).map(|(_, due)| due);
+        let (now, delay) = (ctx.input(|i| i.time), ctx.options(|o| o.input_options.max_double_click_delay));
+        let prefs = &self.voice_ui.prefs;
+        let (click, due) = stage_click(clicks, waiting, now, delay, prefs.click_for_grid, prefs.double_click_full_screen);
+        if let Some(due) = due {
+            self.golive_ui.stage_click = Some((staged, due));
+            ctx.request_repaint_after(Duration::from_secs_f64((due - now).max(0.0)));
+        }
+        click
+    }
+
     /// Your own stream onto the stage, big (clicking its tile, as in Discord),
     /// or back off it. Double-click it there for full screen.
     pub fn focus_own_stream(&mut self) {
@@ -1346,7 +1639,7 @@ impl RustCord {
     /// The stream on the stage, above a strip of the call's tiles, where the
     /// other streams you watch play in their tiles (see `call_tiles`). In the
     /// grid view there is no stage. Hovering the stream shows Discord's
-    /// "Stream Info" (codec, resolution, FPS); double-click for full screen.
+    /// "Stream Info" (codec, resolution, FPS); clicks do what `stage_clicked` says.
     /// Returns the rect left for the tiles.
     pub fn watching_stage(&mut self, ui: &mut Ui, t: &Theme, area: Rect) -> Rect {
         let ctx = ui.ctx().clone();
@@ -1362,8 +1655,10 @@ impl RustCord {
         }
         let cell = self.paint_stream(ui, t, stage, focused, self.watching.len() > 1);
         self.golive_ui.stream_shown_pass = ctx.cumulative_pass_nr();
-        if cell.double_clicked {
-            self.toggle_watch_fullscreen(focused);
+        match cell.click {
+            StageClick::Grid => self.focus_stream(None),
+            StageClick::FullScreen => self.toggle_watch_fullscreen(focused),
+            StageClick::Nothing => {}
         }
         if cell.close {
             self.stop_watch(focused);
@@ -1378,16 +1673,15 @@ impl RustCord {
         strip_rect
     }
 
-    /// One watched stream in `rect`: its picture (or how far it got), Stream Info
-    /// on hover when there's room, and with several streams its name and a
-    /// close button.
+    /// One watched stream in `rect`: its picture (or how far it got) and, while
+    /// the pointer is on it, Stream Info when there's room and Stop Watching;
+    /// with several streams its name too. The mouse wheel zooms it.
     fn paint_stream(&mut self, ui: &mut Ui, t: &Theme, rect: Rect, streamer: Id, several: bool) -> StreamCell {
         let ctx = ui.ctx().clone();
         let mut out = StreamCell::default();
         let Some(w) = self.watching.iter().find(|w| w.streamer == streamer) else { return out };
-        let (connected, size, tex, channel, muted) = (w.connected, w.size, w.frame.clone(), w.channel, w.muted);
-        let (zoom, cover, mut pan) = (w.zoom, w.cover, w.pan);
-        let stats = w.handle.as_ref().map(|h| h.stats()).unwrap_or_default();
+        let (connected, size, tex, channel, muted) = (w.connected, w.size, w.frame.drawn(&ctx), w.channel, w.muted);
+        let (mut zoom, cover, mut pan) = (w.zoom, w.cover, w.pan);
         // Zoomed in, the picture can be dragged about (Discord's repositioning).
         let sense = if zoom > 1.0 { Sense::click_and_drag() } else { Sense::click() };
         let resp = ui.interact(rect, egui::Id::new(("watch_video", streamer.0)), sense);
@@ -1400,11 +1694,13 @@ impl RustCord {
         if resp.dragged() {
             pan += resp.drag_delta();
         }
+        (zoom, pan) = wheel_zoom(ui, rect, zoom, pan);
         pan = clamp_pan(rect, size.0 as f32, size.1 as f32, cover, zoom, pan);
         if let Some(w) = self.watching.iter_mut().find(|w| w.streamer == streamer) {
-            w.pan = pan;
+            (w.zoom, w.pan) = (zoom, pan);
+            w.shown_at(&ctx, rect.size());
         }
-        let hovered = ui.rect_contains_pointer(rect);
+        let hovered = eframe::pointer_over(ui, rect);
         let p = ui.painter_at(rect.expand(3.0));
         p.rect_filled(rect, 12.0, Color32::BLACK);
         let (video, uv) = stream_view(rect, size.0 as f32, size.1 as f32, cover, zoom, pan);
@@ -1423,7 +1719,10 @@ impl RustCord {
             }
         }
         // Stream Info, top-left, while the pointer is on it (unless Stream Info Overlay is off).
-        if hovered && tex.is_some() && !small && !self.voice_ui.prefs.hide_stream_info {
+        if self.voice_ui.prefs.stream_statistics {
+            self.stream_overlay(ui, rect, Some(streamer));
+        } else if hovered && tex.is_some() && !small && !self.voice_ui.prefs.hide_stream_info {
+            let stats = self.watching.iter().find(|w| w.streamer == streamer).and_then(|w| w.handle.as_ref()).map(|h| h.stats()).unwrap_or_default();
             let rows = [
                 ("Video Codec:", if stats.codec.is_empty() { "H264".to_string() } else { stats.codec.to_string() }),
                 ("Resolution:", if stats.width > 0 { format!("{} x {}", stats.width, stats.height) } else { format!("{} x {}", size.0, size.1) }),
@@ -1456,22 +1755,15 @@ impl RustCord {
             let label = Rect::from_min_size(pos2(rect.left() + 8.0, rect.bottom() - 8.0 - 22.0), vec2(g.size().x + 16.0, 22.0));
             p.rect_filled(label, 6.0, Color32::from_black_alpha(170));
             p.galley(pos2(label.left() + 8.0, label.center().y - g.size().y / 2.0), g, Color32::WHITE);
-            // Stop watching this one, top-right, while the pointer is on it.
-            if hovered {
-                let b = Rect::from_min_size(pos2(rect.right() - 8.0 - 28.0, rect.top() + 8.0), vec2(28.0, 28.0));
-                let r = ui.interact(b, egui::Id::new(("watch_close", streamer.0)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
-                p.rect_filled(b, 8.0, if r.hovered() { LIVE_RED } else { Color32::from_black_alpha(170) });
-                p.text(b.center(), Align2::CENTER_CENTER, crate::style::icon::CLOSE, icon_font(12.0), Color32::WHITE);
-                out.close = r.on_hover_text(crate::i18n::tr("Stop Watching")).clicked();
-            }
         }
+        out.close = hovered && stop_watching_button(ui, rect, streamer);
         if tex.is_some() {
             let (toggle, options) = stream_buttons(ui, rect, streamer, muted, hovered);
             out.toggle_mute = toggle;
             out.menu_at = options;
         }
         // Double-click the picture: full screen, like Discord. Right-click: the stream's menu.
-        out.double_clicked = resp.double_clicked();
+        out.click = self.stage_clicked(&ctx, &resp, Staged::Stream(streamer));
         if resp.secondary_clicked() {
             out.menu_at = Some(resp.interact_pointer_pos().unwrap_or(rect.center()));
         }
@@ -1480,6 +1772,7 @@ impl RustCord {
 
     /// Full screen for `streamer`'s stream (or back); only one stream at a time.
     pub fn toggle_watch_fullscreen(&mut self, streamer: Id) {
+        self.golive_ui.stage_click = None;
         let mut on = false;
         for w in self.watching.iter_mut() {
             w.fullscreen = w.streamer == streamer && !w.fullscreen;
@@ -1491,11 +1784,11 @@ impl RustCord {
         self.set_call_fullscreen(on);
     }
 
-    /// `streamer`'s stream volume (0–2), applied at once; remembered for that
+    /// `streamer`'s stream volume (0–5), applied at once; remembered for that
     /// streamer and saved when `save` (the slider let go).
     pub fn set_watch_volume(&mut self, streamer: Id, v: f32, save: bool) {
         let Some(w) = self.watching.iter_mut().find(|w| w.streamer == streamer) else { return };
-        w.volume = v.clamp(0.0, 2.0);
+        w.volume = v.clamp(0.0, f32::from(voice::volume_limit()) / 100.0);
         if let Some(h) = &w.handle {
             h.set_volume(w.playback_volume());
         }
@@ -1528,18 +1821,16 @@ impl RustCord {
         self.voice_ui.changed();
     }
 
-    /// Whether Share Your Screen lists the streams you watch (Discord's "Stop
-    /// Watching — name"): whenever there are any. (The call's red button stays
+    /// Whether Share Your Screen opens a menu, as in Discord: while you are live (Change
+    /// Windows, Stream Quality, Share Stream Audio, Stop Streaming) and while you watch
+    /// streams (a "Stop Watching — name" for each). (The call's red button stays
     /// Disconnect while you watch, as in Discord.)
-    pub fn offers_stop_watching(&self) -> bool {
-        !self.watching.is_empty()
+    pub fn offers_stream_menu(&self) -> bool {
+        self.go_live.is_some() || !self.watching.is_empty()
     }
 
-    /// Those rows: each stream you watch, with whose it is.
+    /// That menu's rows for the streams you watch, each with whose it is.
     pub fn stop_watching_rows(&self) -> Vec<(Id, String)> {
-        if !self.offers_stop_watching() {
-            return Vec::new();
-        }
         self.watching
             .iter()
             .map(|w| {
@@ -1557,7 +1848,7 @@ impl RustCord {
 
     /// The volume of `streamer`'s stream in percent, while you watch it.
     pub fn watched_stream_volume(&self, streamer: Id) -> Option<f32> {
-        self.watching.iter().find(|w| w.streamer == streamer).map(|w| w.volume * 100.0)
+        self.watching.iter().find(|w| w.streamer == streamer).map(|w| (w.volume * 100.0).clamp(0.0, f32::from(voice::volume_limit())))
     }
 
     /// Whether `streamer`'s stream is the one shown full screen.
@@ -1582,15 +1873,18 @@ impl RustCord {
     /// Discord's picture-in-picture: while the call isn't on screen (another
     /// channel, a server's page…), the focused stream keeps playing in a small
     /// window in a corner of the app. Click it to go back to the call, drag it to
-    /// another corner, right-click for the stream's menu (Stop Watching is there).
+    /// another corner, close it to stop watching, right-click for the stream's menu.
     pub fn watching_pip_ui(&mut self, ctx: &egui::Context) {
         if self.golive_ui.stream_shown_pass == ctx.cumulative_pass_nr() || self.watching.iter().any(|w| w.fullscreen) {
             return;
         }
         let Some(streamer) = self.focused_watch().map(|w| w.streamer) else { return };
+        if self.golive_ui.stream_window.is_some_and(|(_, id)| id == streamer) {
+            return;
+        }
         self.refresh_frames(ctx);
         let Some(w) = self.watching.iter().find(|w| w.streamer == streamer) else { return };
-        let (tex, size, channel) = (w.frame.clone(), w.size, w.channel);
+        let (tex, size, channel) = (w.frame.drawn(ctx), w.size, w.channel);
         let screen = ctx.screen_rect();
         let pip = vec2(PIP_WIDTH.min(screen.width() * 0.4), PIP_WIDTH.min(screen.width() * 0.4) * 9.0 / 16.0);
         // Clear of the title bar above and the message box below.
@@ -1602,10 +1896,11 @@ impl RustCord {
             PipCorner::BottomLeft => pos2(left, bottom),
             PipCorner::BottomRight => pos2(right, bottom),
         };
+        self.stream_shown_at(ctx, streamer, pip);
         let at = corner + self.golive_ui.pip_drag.unwrap_or(egui::Vec2::ZERO);
         let gid = self.store.channels.get(&channel).and_then(|c| c.guild_id);
         let name = self.store.nick_in(gid, Some(channel), streamer).or_else(|| self.store.users.get(&streamer).map(|u| u.display_name().to_string())).unwrap_or_default();
-        let (mut open, mut menu_at, mut drag, mut dropped) = (false, None, None, false);
+        let (mut open, mut menu_at, mut drag, mut dropped, mut stop) = (false, None, None, false, false);
         egui::Area::new(egui::Id::new("watch_pip")).order(Order::Middle).movable(false).fixed_pos(at).show(ctx, |ui| {
             let (rect, resp) = ui.allocate_exact_size(pip, Sense::click_and_drag());
             let cursor = if resp.dragged() { CursorIcon::Grabbing } else { CursorIcon::PointingHand };
@@ -1624,12 +1919,13 @@ impl RustCord {
                 }
             }
             paint_live(p, pos2(rect.left() + 8.0, rect.top() + 16.0), 10.0);
-            if resp.hovered() || resp.dragged() {
+            if eframe::pointer_over(ui, rect) || resp.dragged() {
                 p.rect_stroke(rect, 8.0, Stroke::new(1.0_f32, crate::style::rgba(255, 255, 255, 60)));
                 let g = p.layout_no_wrap(name, bold_font(12.0), Color32::WHITE);
                 let label = Rect::from_min_size(pos2(rect.left() + 8.0, rect.bottom() - 8.0 - 20.0), vec2(g.size().x + 14.0, 20.0));
                 p.rect_filled(label, 6.0, Color32::from_black_alpha(170));
                 p.galley(pos2(label.left() + 7.0, label.center().y - g.size().y / 2.0), g, Color32::WHITE);
+                stop = !resp.dragged() && stop_watching_button(ui, rect, streamer);
             }
             if resp.dragged() {
                 drag = Some(resp.drag_delta());
@@ -1657,33 +1953,46 @@ impl RustCord {
         if let Some(at) = menu_at {
             self.toggle_voice_menu(crate::ui::voice_menu::VoiceMenuKind::Stream(streamer), Rect::from_min_size(at, vec2(1.0, 1.0)));
         }
-        if open {
+        if stop {
+            self.stop_watch(streamer);
+        } else if open {
             self.open_call_view_for(channel);
         }
     }
 
-    /// Full screen: the picture over everything, Esc (or double-click) to leave.
+    /// Full screen: the picture over everything. Its button, Esc or a
+    /// double-click leaves; the mouse wheel zooms, dragging moves it about.
     pub fn watching_fullscreen_ui(&mut self, ctx: &egui::Context) {
         let Some(w) = self.watching.iter().find(|w| w.fullscreen) else { return };
         let streamer = w.streamer;
         self.refresh_frames(ctx);
         let Some(w) = self.watching.iter().find(|w| w.streamer == streamer) else { return };
-        let (tex, size, zoom, cover, pan) = (w.frame.clone(), w.size, w.zoom, w.cover, w.pan);
+        let (tex, size, mut zoom, cover, mut pan) = (w.frame.drawn(ctx), w.size, w.zoom, w.cover, w.pan);
         let screen = ctx.screen_rect();
+        self.stream_shown_at(ctx, streamer, screen.size());
         // Esc closes an open menu first.
         let menu_open = self.voice_menu_open(crate::ui::voice_menu::VoiceMenuKind::Stream(streamer));
         let mut leave = !menu_open && ctx.input(|i| i.key_pressed(egui::Key::Escape));
-        let mut menu_at = None;
+        let (mut menu_at, mut stop) = (None, false);
+        let controls = menu_open || full_screen_controls(ctx);
         egui::Area::new(egui::Id::new("watch_fullscreen")).order(Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
-            let (r, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+            let (r, resp) = ui.allocate_exact_size(screen.size(), if zoom > 1.0 { Sense::click_and_drag() } else { Sense::click() });
             ui.painter().rect_filled(r, 0.0, Color32::BLACK);
+            if resp.dragged() {
+                pan += resp.drag_delta();
+                ctx.set_cursor_icon(CursorIcon::Grabbing);
+            }
+            (zoom, pan) = wheel_zoom(ui, r, zoom, pan);
+            pan = clamp_pan(r, size.0 as f32, size.1 as f32, cover, zoom, pan);
             if let Some(tex) = &tex {
-                let pan = clamp_pan(r, size.0 as f32, size.1 as f32, cover, zoom, pan);
                 let (video, uv) = stream_view(r, size.0 as f32, size.1 as f32, cover, zoom, pan);
                 egui::Image::new((tex.id(), video.size())).uv(uv).paint_at(ui, video);
             }
-            if ui.rect_contains_pointer(r) {
-                ui.painter().text(pos2(r.right() - 20.0, r.top() + 20.0), Align2::RIGHT_TOP, crate::i18n::tr("Esc to exit full screen"), FontId::proportional(13.0), crate::style::rgba(255, 255, 255, 140));
+            if controls {
+                let (left, out) = exit_full_screen_button(ui, r);
+                leave |= out;
+                let id = egui::Id::new(("stop_watching", streamer.0));
+                stop = over_picture(ui, pos2(left - 8.0, r.top() + 20.0), 36.0, id, crate::style::icon::CLOSE, "Stop Watching", true, true).1;
             }
             leave |= resp.double_clicked();
             if resp.secondary_clicked() {
@@ -1693,7 +2002,13 @@ impl RustCord {
         if let Some(at) = menu_at {
             self.toggle_voice_menu(crate::ui::voice_menu::VoiceMenuKind::Stream(streamer), Rect::from_min_size(at, vec2(1.0, 1.0)));
         }
-        if leave {
+        if let Some(w) = self.watching.iter_mut().find(|w| w.streamer == streamer) {
+            (w.zoom, w.pan) = (zoom, pan);
+        }
+        if stop {
+            self.stop_watch(streamer);
+        }
+        if leave || stop {
             for w in self.watching.iter_mut() {
                 w.fullscreen = false;
             }
@@ -1886,8 +2201,8 @@ impl RustCord {
         }
     }
 
-    /// Discord's Go Live window, the one its desktop app opens: Applications
-    /// and Entire Screen tabs over a still of each (clicking one goes live),
+    /// Discord's Go Live window, the one its desktop app opens: Applications,
+    /// Entire Screen and Devices tabs over a still of each (clicking one goes live),
     /// and along the bottom what the stream will be ("Gaming", "Smoother video
     /// • 720p • 30fps") beside ⚙ Options: Stream Mode, Custom's Screen
     /// Resolution and Frame Rate, and Mute stream audio. Without Nitro,
@@ -1901,6 +2216,9 @@ impl RustCord {
         let mut preset = saved.stream_preset;
         let mut custom = voice::StreamQuality { max_height: saved.stream_resolution, fps: saved.stream_fps };
         let mut mute = saved.mute_stream_audio;
+        let hidden = self.proto_ready().then(|| !self.stream_previews());
+        let mut hide_preview = hidden;
+        let mut presets_changed = false;
         let Some(pk) = self.share_picker.as_mut() else { return };
         if let Playing::Listing(rx) = &pk.playing {
             match rx.try_recv() {
@@ -1913,13 +2231,26 @@ impl RustCord {
         while let Ok(msg) = pk.rx.try_recv() {
             match msg {
                 PickerMsg::Sources(s) => pk.sources = Some(s),
+                PickerMsg::Devices(d) => pk.devices = Some(d),
                 PickerMsg::Thumb(id, f) => {
-                    let mut slot = None;
-                    upload(ctx, &mut slot, &format!("share-thumb-{id}"), &f);
-                    if let Some(tex) = slot {
+                    let mut still = LivePicture::default();
+                    still.show(ctx, "share-thumb", &f, false);
+                    if let Some(tex) = still.drawn(ctx) {
                         pk.thumbs.insert(id, tex);
                     }
                 }
+            }
+        }
+        if pk.tab == ShareTab::Devices && !std::mem::replace(&mut pk.devices_asked, true) {
+            // Asking the system takes a moment: off the UI thread. (Nothing is opened for it:
+            // a webcam's light stays off until it is picked.)
+            let (tx, wake) = (pk.tx.clone(), ctx.clone());
+            let listing = std::thread::Builder::new().name("rustcord-share-devices".into()).spawn(move || {
+                let _ = tx.send(PickerMsg::Devices(voice::share_devices()));
+                wake.request_repaint();
+            });
+            if listing.is_err() {
+                pk.devices = Some(Vec::new());
             }
         }
         let screen = ctx.screen_rect();
@@ -1950,45 +2281,41 @@ impl RustCord {
                     ui.set_width(width);
                     ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
                     // The tabs: Discord's pill bar across the top. Where the desktop picks the
-                    // window (Linux) there are no windows to list, so it says so instead.
+                    // window there are none to list, so its picker has one tab.
                     let (header, _) = ui.allocate_exact_size(vec2(width, 70.0), Sense::hover());
                     let p = ui.painter().clone();
                     let bar = Rect::from_min_size(header.min + vec2(24.0, 16.0), vec2(width - 48.0, 38.0));
-                    if LISTS_WINDOWS {
-                        p.rect_filled(bar, 12.0, t.bg_tertiary);
-                        let tab_width = (bar.width() - 12.0) / 2.0;
-                        for (i, (windows, label)) in [(true, "Applications"), (false, "Entire Screen")].into_iter().enumerate() {
-                            let r = Rect::from_min_size(bar.min + vec2(4.0 + i as f32 * (tab_width + 4.0), 4.0), vec2(tab_width, 30.0));
-                            let resp = ui.interact(r, egui::Id::new(("share_tab", windows)), Sense::click());
-                            let on = pk.windows_tab == windows;
-                            if on {
-                                p.rect_filled(r, 8.0, t.surface_high);
-                            } else if resp.hovered() {
-                                p.rect_filled(r, 8.0, overlay(0.12));
-                            }
-                            let fg = if on { t.header_primary } else { t.interactive_normal };
-                            let g = p.layout_no_wrap(crate::i18n::tr(label).into(), medium(14.0), fg);
-                            let left = r.center().x - (24.0 + g.size().x) / 2.0;
-                            let glyph = Rect::from_center_size(pos2(left + 8.0, r.center().y), vec2(16.0, 16.0));
-                            if windows {
-                                paint_window_icon(&p, glyph, fg, if on { t.surface_high } else { t.bg_tertiary });
-                            } else {
-                                p.text(glyph.center(), Align2::CENTER_CENTER, SCREEN, icon_font(16.0), fg);
-                            }
-                            p.galley(pos2(left + 24.0, r.center().y - g.size().y / 2.0), g, fg);
-                            if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                                pk.windows_tab = windows;
-                            }
-                        }
+                    let tabs: &[(ShareTab, &str)] = if pk.lists_windows {
+                        &[(ShareTab::Applications, "Applications"), (ShareTab::Screens, "Entire Screen"), (ShareTab::Devices, "Devices")]
                     } else {
-                        let mut job = egui::text::LayoutJob::simple_singleline(
-                            crate::i18n::tr("Your desktop asks which screen or window to share.").into(),
-                            medium(14.0),
-                            t.text_muted,
-                        );
-                        job.wrap = egui::text::TextWrapping::truncate_at_width(bar.width());
-                        let g = p.layout_job(job);
-                        p.galley(bar.center() - g.size() / 2.0, g, t.text_muted);
+                        &[(ShareTab::Screens, "Screen or window"), (ShareTab::Devices, "Devices")]
+                    };
+                    p.rect_filled(bar, 12.0, t.bg_tertiary);
+                    let tab_width = (bar.width() - 4.0 - 4.0 * tabs.len() as f32) / tabs.len() as f32;
+                    for (i, (tab, label)) in tabs.iter().enumerate() {
+                        let r = Rect::from_min_size(bar.min + vec2(4.0 + i as f32 * (tab_width + 4.0), 4.0), vec2(tab_width, 30.0));
+                        let resp = ui.interact(r, egui::Id::new(("share_tab", tab)), Sense::click());
+                        crate::ui::a11y(&resp, egui::WidgetType::Button, crate::i18n::tr(label));
+                        let on = pk.tab == *tab;
+                        if on {
+                            p.rect_filled(r, 8.0, t.surface_high);
+                        } else if resp.hovered() {
+                            p.rect_filled(r, 8.0, overlay(0.12));
+                        }
+                        let fg = if on { t.header_primary } else { t.interactive_normal };
+                        let text = p.with_clip_rect(r.intersect(p.clip_rect()));
+                        let g = text.layout_no_wrap(crate::i18n::tr(label).into(), medium(14.0), fg);
+                        let left = (r.center().x - (24.0 + g.size().x) / 2.0).max(r.left() + 4.0);
+                        let glyph = Rect::from_center_size(pos2(left + 8.0, r.center().y), vec2(16.0, 16.0));
+                        match tab {
+                            ShareTab::Applications => paint_window_icon(&text, glyph, fg, if on { t.surface_high } else { t.bg_tertiary }),
+                            ShareTab::Screens => _ = text.text(glyph.center(), Align2::CENTER_CENTER, SCREEN, icon_font(16.0), fg),
+                            ShareTab::Devices => _ = text.text(glyph.center(), Align2::CENTER_CENTER, crate::camera::CAMERA, icon_font(16.0), fg),
+                        }
+                        text.galley(pos2(left + 24.0, r.center().y - g.size().y / 2.0), g, fg);
+                        if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                            pk.tab = *tab;
+                        }
                     }
                     // The sources: two to a row, 16 apart and at most 447 wide
                     // (Discord's grid), 24 between rows.
@@ -2001,17 +2328,38 @@ impl RustCord {
                                 ui.add_space(48.0);
                                 ui.vertical_centered(|ui| ui.label(RichText::new(text).size(14.0).color(t.text_muted)));
                             };
-                            match &pk.sources {
-                                None => {
+                            if pk.tab == ShareTab::Screens && !pk.lists_windows {
+                                let text = RichText::new(crate::i18n::tr("Your desktop asks which screen or window to share.")).size(14.0).color(t.text_muted);
+                                ui.vertical_centered(|ui| ui.label(text));
+                                ui.add_space(16.0);
+                            }
+                            let shown = match (pk.tab, &pk.devices, &pk.sources) {
+                                (ShareTab::Devices, None, _) | (ShareTab::Applications | ShareTab::Screens, _, None) => {
                                     ui.add_space(64.0);
                                     ui.vertical_centered(|ui| ui.spinner());
+                                    None
                                 }
-                                Some(Err(e)) => note(ui, &crate::i18n::trf("Screen sharing isn't available: {e}", &[("e", &e)])),
-                                Some(Ok(list)) => {
-                                    let shown: Vec<&voice::ScreenSource> = list.iter().filter(|s| s.is_window == pk.windows_tab).collect();
+                                (ShareTab::Devices, Some(list), _) => {
+                                    if list.is_empty() {
+                                        note(ui, crate::i18n::tr("No capture cards or cameras found."));
+                                    }
+                                    Some(list.iter().collect())
+                                }
+                                (_, _, Some(Err(e))) => {
+                                    note(ui, &crate::i18n::trf("Screen sharing isn't available: {e}", &[("e", &crate::i18n::tr(&e))]));
+                                    None
+                                }
+                                (tab, _, Some(Ok(list))) => {
+                                    let shown: Vec<&voice::ScreenSource> = list.iter().filter(|s| s.is_window == (tab == ShareTab::Applications)).collect();
                                     if shown.is_empty() {
                                         note(ui, crate::i18n::tr("Nothing to share here."));
                                     }
+                                    Some(shown)
+                                }
+                            };
+                            match shown {
+                                None => {}
+                                Some(shown) => {
                                     let tile = ((width - 64.0) / 2.0).min(447.0).floor();
                                     let thumb_height = (tile * 9.0 / 16.0).round();
                                     for pair in shown.chunks(2) {
@@ -2131,7 +2479,7 @@ impl RustCord {
                         // As wide as its longest line needs (Discord's menus grow
                         // to fit, up to 320), the room for the radio or box included.
                         let label = |text: &str, size: f32| ui.painter().layout_no_wrap(text.to_owned(), crate::style::medium(size), Color32::WHITE).size().x;
-                        let longest = ["Screen Resolution", "Frame Rate", "Mute stream audio"]
+                        let longest = ["Screen Resolution", "Frame Rate", "Mute stream audio", "Hide stream preview"]
                             .into_iter()
                             .chain(PICKS_APPS.then_some("Stream Audio"))
                             .chain(modes.iter().map(|(value, _)| preset_name(*value)))
@@ -2140,6 +2488,10 @@ impl RustCord {
                             .fold(0.0, f32::max);
                         ui.set_width((longest + 50.0).clamp(OPTIONS_MENU_WIDTH, 320.0));
                         ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+                        let resp = menu_submenu_row(ui, &t, crate::i18n::tr("Saved presets"), sub.is_some_and(|(s, _)| s == OptionsSub::Presets));
+                        if resp.hovered() || resp.clicked() {
+                            sub = Some((OptionsSub::Presets, resp.rect.top()));
+                        }
                         menu_heading(ui, &t, crate::i18n::tr("Stream Mode"));
                         for (value, detail) in modes {
                             let resp = menu_radio(ui, &t, crate::i18n::tr(preset_name(value)), detail.as_deref(), preset == value, false, None);
@@ -2173,13 +2525,22 @@ impl RustCord {
                                 sub = Some((OptionsSub::Apps, resp.rect.top()));
                             }
                         }
+                        if let Some(hide) = &mut hide_preview {
+                            let resp = menu_check(ui, &t, crate::i18n::tr("Hide stream preview"), *hide);
+                            if resp.hovered() {
+                                sub = None;
+                            }
+                            if resp.clicked() {
+                                *hide = !*hide;
+                            }
+                        }
                     });
                 });
             let menu = menu.response.rect;
             let mut submenu = Rect::NOTHING;
-            let shown = |which: OptionsSub| if which == OptionsSub::Apps { PICKS_APPS && !mute } else { preset == PRESET_CUSTOM };
+            let shown = |which: OptionsSub| if which == OptionsSub::Apps { PICKS_APPS && !mute } else { which == OptionsSub::Presets || preset == PRESET_CUSTOM };
             if let Some((which, top)) = sub.filter(|(which, _)| shown(*which)) {
-                let sub_width = if which == OptionsSub::Apps { OPTIONS_APPS_WIDTH } else { OPTIONS_SUB_WIDTH };
+                let sub_width = if which == OptionsSub::Apps { OPTIONS_APPS_WIDTH } else if which == OptionsSub::Presets { 280.0 } else { OPTIONS_SUB_WIDTH };
                 if which == OptionsSub::Apps && matches!(pk.playing, Playing::Unlisted) {
                     // Asking the sound server takes a moment: off the UI thread.
                     let (tx, rx) = std::sync::mpsc::channel();
@@ -2202,6 +2563,9 @@ impl RustCord {
                         ui.set_width(sub_width);
                         ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
                         match which {
+                            OptionsSub::Presets => {
+                                presets_changed = presets::menu(ui, &t, &mut self.voice_ui.prefs.saved_streams, &mut pk.preset_name, &mut preset, &mut custom, premium, tier);
+                            }
                             OptionsSub::Resolution => {
                                 for height in [720u32, 1080, 1440, 0] {
                                     let lock = needs(height, custom.fps);
@@ -2237,9 +2601,12 @@ impl RustCord {
         }
         let chosen = (preset, custom.max_height, custom.fps, mute);
         let prefs = &mut self.voice_ui.prefs;
-        if (prefs.stream_preset, prefs.stream_resolution, prefs.stream_fps, prefs.mute_stream_audio) != chosen {
+        if presets_changed || (prefs.stream_preset, prefs.stream_resolution, prefs.stream_fps, prefs.mute_stream_audio) != chosen {
             (prefs.stream_preset, prefs.stream_resolution, prefs.stream_fps, prefs.mute_stream_audio) = chosen;
             self.voice_ui.changed();
+        }
+        if let Some(hide) = hide_preview.filter(|_| hide_preview != hidden) {
+            self.set_proto(HIDE_PREVIEWS, discord::settings_proto::Leaf::BoolValue(hide));
         }
         if get_nitro {
             self.share_picker = None;
@@ -2275,7 +2642,7 @@ fn source_tile(ui: &mut Ui, t: &Theme, cell: Rect, thumb_height: f32, source: &v
             egui::Image::new((tex.id(), r.size())).rounding(Rounding::same(if fills { 8.0 } else { 0.0 })).paint_at(ui, r);
         }
         None => {
-            p.text(thumb.center(), Align2::CENTER_CENTER, SCREEN, icon_font(32.0), t.text_muted);
+            p.text(thumb.center(), Align2::CENTER_CENTER, if source.is_device() { crate::camera::CAMERA } else { SCREEN }, icon_font(32.0), t.text_muted);
         }
     }
     if hovered {
@@ -2290,12 +2657,12 @@ fn source_tile(ui: &mut Ui, t: &Theme, cell: Rect, thumb_height: f32, source: &v
     if source.is_window {
         paint_window_icon(&p, glyph, t.interactive_normal, t.surface_high);
     } else {
-        p.text(glyph.center(), Align2::CENTER_CENTER, SCREEN, icon_font(16.0), t.interactive_normal);
+        p.text(glyph.center(), Align2::CENTER_CENTER, if source.is_device() { crate::camera::CAMERA } else { SCREEN }, icon_font(16.0), t.interactive_normal);
     }
     let room = cell.width() - 24.0;
     let name = source_name(source);
-    let cut = p.layout_no_wrap(name.to_owned(), crate::style::medium(14.0), t.text_normal).size().x > room;
-    let mut job = egui::text::LayoutJob::simple_singleline(name.to_owned(), crate::style::medium(14.0), t.text_normal);
+    let cut = p.layout_no_wrap(name.to_string(), crate::style::medium(14.0), t.text_normal).size().x > room;
+    let mut job = egui::text::LayoutJob::simple_singleline(name.to_string(), crate::style::medium(14.0), t.text_normal);
     job.wrap = egui::text::TextWrapping::truncate_at_width(room);
     let g = p.layout_job(job);
     p.galley(pos2(cell.left() + 24.0, y - g.size().y / 2.0), g, t.text_normal);
@@ -2305,15 +2672,18 @@ fn source_tile(ui: &mut Ui, t: &Theme, cell: Rect, thumb_height: f32, source: &v
     resp.clicked()
 }
 
-/// A source's name as shown. The desktop's picker (Linux) and a whole X11 desktop have
-/// names of RustCord's own, which are translated; screens and windows keep theirs.
-fn source_name(source: &voice::ScreenSource) -> &str {
+/// A source's name as shown. The desktop's picker, a whole desktop and screens that are only
+/// numbered have names of RustCord's own, which are translated; others keep theirs.
+fn source_name(source: &voice::ScreenSource) -> std::borrow::Cow<'_, str> {
     if source.system_picker {
-        crate::i18n::tr("Screen or window")
-    } else if source.id == "x11-desktop" {
-        crate::i18n::tr("Entire Screen")
-    } else {
-        &source.name
+        return crate::i18n::tr("Screen or window").into();
+    }
+    let number = source.name.strip_prefix("Screen ").filter(|n| n.parse::<u8>().is_ok());
+    match number {
+        _ if source.is_window || source.is_device() => source.name.as_str().into(),
+        Some(n) => crate::i18n::trf("Screen {n}", &[("n", &n)]).into(),
+        None if source.name == "Entire Screen" => crate::i18n::tr("Entire Screen").into(),
+        None => source.name.as_str().into(),
     }
 }
 
@@ -2594,6 +2964,27 @@ fn ids(v: &Value) -> Vec<Id> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_click_on_the_stage_waits_only_for_a_double_click_that_means_something() {
+        use StageClick::{FullScreen, Grid, Nothing};
+        let click = |clicks, waiting, now, grid, full| stage_click(clicks, waiting, now, 0.3, grid, full);
+        // As it comes: only a double-click does something.
+        assert_eq!(click(1, None, 10.0, false, true), (Nothing, None));
+        assert_eq!(click(2, None, 10.1, false, true), (FullScreen, None));
+        // Both on: the grid once no second click came, full screen when it did.
+        let (now, due) = click(1, None, 10.0, true, true);
+        assert_eq!(now, Nothing);
+        assert_eq!(click(0, due, 10.2, true, true), (Nothing, due));
+        assert_eq!(click(0, due, 10.31, true, true), (Grid, None));
+        assert_eq!(click(2, due, 10.2, true, true), (FullScreen, None));
+        // No double-click to wait for: at once, and the second click of a habit is nothing.
+        assert_eq!(click(1, None, 10.0, true, false), (Grid, None));
+        assert_eq!(click(2, None, 10.1, true, false), (Nothing, None));
+        // Both off.
+        assert_eq!(click(1, None, 10.0, false, false), (Nothing, None));
+        assert_eq!(click(2, None, 10.1, false, false), (Nothing, None));
+    }
 
     #[test]
     fn a_dropped_stream_connection_is_opened_again() {

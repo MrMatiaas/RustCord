@@ -3,6 +3,9 @@
 // Copyright (c) 2026 Serein contributors. Licensed under MIT OR Apache-2.0; RustCord's
 // modifications are under the same terms. See crates/voice/NOTICE.md.
 //! Display activity, microphone levels and the send gate.
+/// The level (dBFS) [`hold`] shows someone as speaking above.
+pub(crate) const SPEAKING_DB: i16 = -45;
+
 // (A -45 dBFS level threshold detects sound, not speech: steady noise above it shows as talking.)
 pub(crate) fn hold(energy: f32, previous: u8) -> u8 {
     if energy.is_finite() && energy > 960.0 * 0.000_031_623 {
@@ -34,6 +37,7 @@ const KEPT: usize = 3;
 /// each burst of speech is sent 20 ms later for it. With Voice Isolation the last three
 /// frames go out first (60 ms later), because there only a voice opens the gate.
 pub(crate) struct InputGate {
+    effects: crate::effects::Processor,
     remaining: u8,
     gain: f32,
     /// The last frames the gate dropped, oldest first; the newest `kept` of them count.
@@ -45,7 +49,7 @@ pub(crate) struct InputGate {
 }
 impl Default for InputGate {
     fn default() -> Self {
-        Self { remaining: 0, gain: 0.0, previous: [[0.0; 960]; KEPT], kept: 0, lead: 0 }
+        Self { effects: Default::default(), remaining: 0, gain: 0.0, previous: [[0.0; 960]; KEPT], kept: 0, lead: 0 }
     }
 }
 impl InputGate {
@@ -64,18 +68,32 @@ impl InputGate {
         };
         let closing = self.remaining > 0;
         let held = threshold == i16::MIN;
-        let threshold = f32::from(threshold.clamp(-80, 0)) - if closing { 3.0 } else { 0.0 };
-        if speech != Some(false) && level_db(frame) > threshold {
+        // Push to Talk let go: closed at once, without the 200 ms release (its release
+        // delay has run out by now).
+        let shut = threshold == i16::MAX;
+        // (Never under the quietest level there is, or digital silence would hold it open.)
+        let threshold = (f32::from(threshold.clamp(-100, 0)) - if closing { 3.0 } else { 0.0 }).max(-100.0);
+        if shut {
+            self.remaining = 0;
+        } else if speech != Some(false) && level_db(frame) > threshold {
             self.remaining = 10;
         } else {
             self.remaining = self.remaining.saturating_sub(1);
         }
         let open = self.remaining > 0;
+        if shut && self.gain == 0.0 {
+            // (Nor is any of it kept: it must not go out as a lead-in once the key is held.)
+            self.forget();
+            frame.fill(0.0);
+            self.effects.reset();
+            return false;
+        }
         if !open && self.gain == 0.0 {
             self.previous.copy_within(1.., 0);
             self.previous[KEPT - 1] = *frame;
             self.kept = (self.kept + 1).min(KEPT);
             frame.fill(0.0);
+            self.effects.reset();
             return false;
         }
         // Opening from silence: the ramp goes on the lead-in. Push to Talk sends nothing
@@ -89,6 +107,9 @@ impl InputGate {
         }
         self.kept = 0;
         ramp(&mut self.gain, frame, if open { 1.0 / 240.0 } else { -1.0 / 240.0 });
+        // Never put closed-gate speech into an echo or pitch delay. Apply
+        // the same effects to the lead-in, before adding soundboard audio.
+        self.effects.apply(&mut self.previous[KEPT - self.lead..], frame);
         true
     }
     /// The lead-in frames, oldest first, to send before the one [`InputGate::apply`] just
@@ -113,7 +134,7 @@ fn ramp(gain: &mut f32, frame: &mut [f32; 960], step: f32) {
 
 pub(crate) fn hold_at(energy: f32, previous: u8, threshold: i16) -> u8 {
     if energy.is_finite()
-        && energy > 960.0 * 10.0_f32.powf(f32::from(threshold.clamp(-80, 0)) / 10.0)
+        && energy > 960.0 * 10.0_f32.powf(f32::from(threshold.clamp(-100, 0)) / 10.0)
     {
         10
     } else {
@@ -143,6 +164,22 @@ mod tests {
         assert!(level_db(&[0.0; 960]) <= -100.0);
         assert!((level_db(&[1.0; 960])).abs() < 0.001);
         assert!(level_db(&[f32::NAN; 960]).is_finite());
+    }
+
+    #[test]
+    fn a_key_let_go_closes_the_gate_at_once_and_leaves_nothing_behind() {
+        for before in [i16::MIN, -55] {
+            let mut gate = InputGate::default();
+            assert!(gate.apply(&mut [0.1; 960], Some(before), None));
+            // The frame the key changes on fades out in 5 ms, and that was it.
+            let mut last = [0.1; 960];
+            assert!(gate.apply(&mut last, Some(i16::MAX), None));
+            assert!(last[0] > 0.09 && last[240..] == [0.0; 720]);
+            let mut cough = [0.5; 960];
+            assert!(!gate.apply(&mut cough, Some(i16::MAX), Some(true)) && cough == [0.0; 960]);
+            // Back to voice activity: the cough isn't sent as the next word's start.
+            assert!(gate.apply(&mut [0.1; 960], Some(-55), None) && gate.take_lead().is_empty());
+        }
     }
 
     #[test]
@@ -201,6 +238,19 @@ mod tests {
         assert!(!gate.apply(&mut [0.0005; 960], Some(-55), None));
         gate.forget();
         assert!(gate.apply(&mut [0.1; 960], Some(-55), None) && gate.take_lead().is_empty());
+    }
+
+    #[test]
+    fn the_lowest_sensitivity_lets_a_whisper_through_but_not_silence() {
+        let mut gate = InputGate::default();
+        // -90 dBFS: under the old -80 floor.
+        let whisper = [10f32.powf(-90.0 / 20.0); 960];
+        assert!(!gate.apply(&mut { whisper }, Some(-80), None));
+        assert!(gate.apply(&mut { whisper }, Some(-100), None));
+        let sent = (0..20).filter(|_| gate.apply(&mut [0.0; 960], Some(-100), None)).count();
+        assert_eq!(sent, 10, "digital silence closes it after 200 ms");
+        assert_eq!(hold_at(whisper.iter().map(|s| s * s).sum(), 0, -100), 10);
+        assert_eq!(hold_at(whisper.iter().map(|s| s * s).sum(), 0, -80), 0);
     }
 
     #[test]

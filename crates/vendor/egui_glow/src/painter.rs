@@ -26,11 +26,13 @@ const FRAG_SRC: &str = include_str!("shader/fragment.glsl");
 /// LCD needs OpenGL 3.3 (dual-source blending); without it text is grayscale.
 pub static TEXT_LCD: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
-/// RustCord: while set, glyphs are drawn with grayscale antialiasing whatever
-/// [`TEXT_LCD`] says. Paint callbacks switch it on and off around the parts of
-/// the window where Discord's own app draws text that way; every frame starts
-/// with it off.
-pub static TEXT_GRAY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// RustCord: a paint callback after which glyphs are drawn with grayscale
+/// antialiasing whatever [`TEXT_LCD`] says (or no longer). They go around the
+/// parts of the window where Discord's own app draws text that way; every
+/// frame starts without. Nothing is run or drawn for it, so it costs next to
+/// nothing, and it is for any painter (see `egui_d3d11`).
+#[derive(Clone, Copy, Debug)]
+pub struct TextGray(pub bool);
 
 /// RustCord: while set when the painter is made, every shape's edges are built
 /// on the CPU, as egui does, instead of in the fragment shader (see
@@ -44,6 +46,8 @@ pub static PAINTED: PaintCounts = PaintCounts::new();
 pub struct PaintCounts {
     /// Frames painted.
     pub frames: std::sync::atomic::AtomicU64,
+    /// Frames painted again with other pictures in their textures.
+    pub again: std::sync::atomic::AtomicU64,
     /// Draw calls made.
     pub draws: std::sync::atomic::AtomicU64,
     /// Vertices sent to the GPU.
@@ -61,6 +65,7 @@ impl PaintCounts {
         use std::sync::atomic::AtomicU64;
         Self {
             frames: AtomicU64::new(0),
+            again: AtomicU64::new(0),
             draws: AtomicU64::new(0),
             vertices: AtomicU64::new(0),
             check_us: AtomicU64::new(0),
@@ -151,6 +156,10 @@ pub struct Painter {
     dual_source: bool,
     /// RustCord: the font texture's size in texels.
     font_tex_size: [usize; 2],
+    /// RustCord: the font texture has one byte a texel, its opacity (it holds
+    /// nothing else), not four. It is the biggest texture on most screens, and
+    /// on a Mac the graphics card's memory counts as RustCord's.
+    opacity_font: bool,
     is_webgl_1: bool,
     vao: crate::vao::VertexArrayObject,
     srgb_textures: bool,
@@ -241,6 +250,12 @@ impl Painter {
                 && !v.is_embedded
                 && (v.major, v.minor) >= (3, 3)
         };
+        // RustCord: textures of one channel, in OpenGL 3.0 and OpenGL ES 3.0.
+        let opacity_font = match shader_version {
+            ShaderVersion::Gl140 => gl.version().major >= 3,
+            ShaderVersion::Es300 => true,
+            ShaderVersion::Gl120 | ShaderVersion::Es100 => false,
+        };
         let shader_version_declaration = if dual_source {
             "#version 330\n"
         } else {
@@ -280,12 +295,13 @@ impl Painter {
                 &gl,
                 glow::FRAGMENT_SHADER,
                 &format!(
-                    "{}\n#define NEW_SHADER_INTERFACE {}\n#define DUAL_SOURCE {}\n#define DITHERING {}\n#define SRGB_TEXTURES {}\n{}\n{}",
+                    "{}\n#define NEW_SHADER_INTERFACE {}\n#define DUAL_SOURCE {}\n#define DITHERING {}\n#define SRGB_TEXTURES {}\n#define OPACITY_FONT {}\n{}\n{}",
                     shader_version_declaration,
                     shader_version.is_new_shader_interface() as i32,
                     dual_source as i32,
                     dithering as i32,
                     srgb_textures as i32,
+                    opacity_font as i32,
                     shader_prefix,
                     FRAG_SRC
                 ),
@@ -377,6 +393,7 @@ impl Painter {
                 u_pixels_per_point,
                 dual_source,
                 font_tex_size: [1, 1],
+                opacity_font,
                 is_webgl_1,
                 vao,
                 srgb_textures,
@@ -531,7 +548,8 @@ impl Painter {
         self.assert_not_destroyed();
 
         unsafe { self.prepare_painting(screen_size_px, pixels_per_point) };
-        TEXT_GRAY.store(false, std::sync::atomic::Ordering::Relaxed);
+        // RustCord: see [`TextGray`].
+        let mut gray = false;
         {
             use std::sync::atomic::Ordering::Relaxed;
             PAINTED.frames.fetch_add(1, Relaxed);
@@ -556,10 +574,14 @@ impl Painter {
                         set_clip_rect(&self.gl, screen_size_px, pixels_per_point, *clip_rect);
                         state.clip_rect = Some(*clip_rect);
                     }
-                    self.paint_mesh(mesh, first_index, &mut state);
+                    self.paint_mesh(mesh, first_index, gray, &mut state);
                     first_index += mesh.indices.len();
                 }
                 Primitive::Callback(callback) => {
+                    if let Some(TextGray(on)) = callback.callback.downcast_ref::<TextGray>() {
+                        gray = *on;
+                        continue;
+                    }
                     set_clip_rect(&self.gl, screen_size_px, pixels_per_point, *clip_rect);
                     state = DrawState::default();
                     if callback.rect.is_positive() {
@@ -645,7 +667,7 @@ impl Painter {
     }
 
     #[inline(never)] // Easier profiling
-    fn paint_mesh(&mut self, mesh: &Mesh, first_index: usize, state: &mut DrawState) {
+    fn paint_mesh(&mut self, mesh: &Mesh, first_index: usize, gray: bool, state: &mut DrawState) {
         debug_assert!(mesh.is_valid());
         if mesh.indices.is_empty() {
             return;
@@ -660,7 +682,6 @@ impl Painter {
                 // RustCord: glyphs are drawn from the font texture.
                 let font = if mesh.texture_id == egui::TextureId::default() {
                     let lcd = TEXT_LCD.load(std::sync::atomic::Ordering::Relaxed).min(2);
-                    let gray = TEXT_GRAY.load(std::sync::atomic::Ordering::Relaxed);
                     1.0 + if self.dual_source && !gray { lcd as f32 } else { 0.0 }
                 } else {
                     0.0
@@ -717,7 +738,7 @@ impl Painter {
 
                 let data: &[u8] = bytemuck::cast_slice(image.pixels.as_ref());
 
-                self.upload_texture_srgb(delta.pos, image.size, delta.options, data);
+                self.upload_texture_srgb(delta.pos, image.size, delta.options, data, 4);
             }
             egui::ImageData::Font(image) => {
                 assert_eq!(
@@ -726,31 +747,47 @@ impl Painter {
                     "Mismatch between texture size and texel count"
                 );
 
-                let data: Vec<u8> = {
-                    crate::profile_scope!("font -> sRGBA");
-                    // RustCord: the atlas already holds each texel's opacity
-                    // (coverage gamma 0.45, see `FontImage::GAMMA`).
-                    image.pixels.iter().flat_map(|&a| [a, a, a, a]).collect()
-                };
-
                 if tex_id == egui::TextureId::default() && delta.pos.is_none() {
                     self.font_tex_size = image.size;
+                    log::debug!("font texture: {}x{}", image.size[0], image.size[1]);
                 }
 
-                self.upload_texture_srgb(delta.pos, image.size, delta.options, &data);
+                // RustCord: the atlas already holds each texel's opacity
+                // (coverage gamma 0.45, see `FontImage::GAMMA`).
+                if self.opacity_font {
+                    self.upload_texture_srgb(delta.pos, image.size, delta.options, &image.pixels, 1);
+                } else {
+                    let data: Vec<u8> = image.pixels.iter().flat_map(|&a| [a, a, a, a]).collect();
+                    self.upload_texture_srgb(delta.pos, image.size, delta.options, &data, 4);
+                }
             }
+            // RustCord: a frame of a video. (Nobody should bring one that has
+            // yet to be turned into colors, see `VideoFormat::Nv12`.)
+            egui::ImageData::Video(image) => match image.format {
+                egui::epaint::VideoFormat::Rgba => {
+                    self.upload_texture_srgb(delta.pos, image.size, delta.options, &image.bytes, 4);
+                }
+                egui::epaint::VideoFormat::Nv12(_) => {
+                    let image = image.to_color_image();
+                    let data: &[u8] = bytemuck::cast_slice(image.pixels.as_ref());
+                    self.upload_texture_srgb(delta.pos, image.size, delta.options, data, 4);
+                }
+            },
         };
     }
 
+    /// RustCord: `texel` is how many bytes a pixel has: four, or one for
+    /// [`Self::opacity_font`].
     fn upload_texture_srgb(
         &mut self,
         pos: Option<[usize; 2]>,
         [w, h]: [usize; 2],
         options: egui::TextureOptions,
         data: &[u8],
+        texel: usize,
     ) {
         crate::profile_function!();
-        assert_eq!(data.len(), w * h * 4);
+        assert_eq!(data.len(), w * h * texel);
         assert!(
             w <= self.max_texture_side && h <= self.max_texture_side,
             "Got a texture image of size {}x{}, but the maximum supported texture side is only {}",
@@ -783,7 +820,9 @@ impl Painter {
             );
             check_for_gl_error!(&self.gl, "tex_parameter");
 
-            let (internal_format, src_format) = if self.is_webgl_1 {
+            let (internal_format, src_format) = if texel == 1 {
+                (glow::R8, glow::RED)
+            } else if self.is_webgl_1 {
                 let format = if self.srgb_textures {
                     glow::SRGB_ALPHA
                 } else {

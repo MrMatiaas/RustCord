@@ -82,7 +82,19 @@ fn secret(me: Id) -> Option<String> {
 }
 
 fn account_secret(install: &[u8; 32], me: Id) -> String {
-    hex(&Sha256::new().chain_update(b"rustcord-registry-secret:").chain_update(install).chain_update(me.to_string()).finalize())
+    derived(b"rustcord-registry-secret:", install, me)
+}
+
+fn derived(what: &[u8], install: &[u8; 32], me: Id) -> String {
+    hex(&Sha256::new().chain_update(what).chain_update(install).chain_update(me.to_string()).finalize())
+}
+
+/// This account's secret for something else of RustCord's (`what` names it):
+/// from the same one per install, but nobody can tell that they belong
+/// together.
+pub(crate) fn secret_for(what: &str, me: Id) -> Option<String> {
+    let install = install_secret(&crate::paths::config_dir()?.join("registry-secret"))?;
+    Some(derived(what.as_bytes(), &install, me))
 }
 
 /// The install's secret, made the first time it's needed.
@@ -207,10 +219,11 @@ pub struct Membership {
 /// near this isn't the registry's.
 const MAX_ANSWER: usize = 64 * 1024;
 
-fn client() -> Result<reqwest::Client, String> {
-    // The registry never redirects; following one could send the request to
-    // another host, or over plain http.
-    reqwest::Client::builder()
+/// For RustCord's own servers (the RAM leaderboard's too).
+pub(crate) fn client() -> Result<reqwest::Client, String> {
+    // They never redirect; following one could send the request to another
+    // host, or over plain http.
+    discord::trust::client()
         .timeout(Duration::from_secs(20))
         .user_agent("RustCord")
         .redirect(reqwest::redirect::Policy::none())

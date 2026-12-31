@@ -7,12 +7,14 @@
 // software decoder) on Windows with OpenH264 as the fallback, straight to bounded RGBA
 // pictures published for the UI (no I420 sink, no diagnostics); a decoder is replaced only
 // when it fails, never because of queueing; a backlog is decoded without being shown;
-// keyframe requests are at least a second apart per source; statistics for the app.
-// RTP reassembly, reordering/repair, keyframe gating and decoder lifetimes follow Serein.
+// keyframe requests are at least a second apart per source; statistics for the app. What
+// comes through the retransmission stream is told apart from the video itself. RTP
+// reassembly, keyframe gating and decoder lifetimes follow Serein.
 //! Incoming Go Live video: bounded RTP reassembly per remote SSRC and decoding on a
 //! dedicated thread. Frames stay bounded (4K) and no video is ever written to disk.
 //! Discord's video signaling is unofficial; live interoperability is unverified.
 use crate::{
+    PixelLayout,
     stats::{Counters, Engine},
     video_rgba::{Chroma, Planes},
 };
@@ -20,7 +22,7 @@ use std::{
     collections::HashMap,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
         mpsc::{Receiver, SyncSender, TrySendError, sync_channel},
     },
     time::{Duration, Instant},
@@ -36,6 +38,9 @@ pub(crate) const MAX_SOURCES: usize = 16;
 /// Decoders kept alive at once; each holds reference pictures for one remote user.
 const MAX_DECODERS: usize = 4;
 const QUEUE_BYTES: usize = 16 * 1024 * 1024;
+const QUEUE_PICTURES: usize = 64;
+/// Pictures handed to the decoder at once, when there is somewhere else to wait.
+const EASY_QUEUE: usize = 8;
 const START_CODE: [u8; 4] = [0, 0, 0, 1];
 /// A prediction that waited this long for the decoder is skipped, and the rest until a
 /// keyframe: the decoder cannot keep up. Shorter backlogs are decoded but not shown.
@@ -45,6 +50,13 @@ const MAX_UNSHOWN: Duration = Duration::from_millis(100);
 /// Keyframe requests (PLI) per source are at least this far apart. Each one costs the
 /// sender a large IDR and every viewer a quality dip, so recovery must not spam them.
 const PLI_INTERVAL: Duration = Duration::from_secs(1);
+/// After this many unanswered ones they get rarer: nobody may be sending at all.
+const PLI_EAGER: u32 = 5;
+/// A missing packet that froze the video this long is unlikely to come any more: a
+/// keyframe is asked for as well, and whichever comes first is used.
+const FROZEN: Duration = Duration::from_millis(500);
+/// The time until a repair can arrive, before it was ever measured (WebRTC's guess).
+const ROUND_TRIP: Duration = Duration::from_millis(100);
 /// Widest picture handed to the application: 1440p is shown 1:1, 4K is downscaled.
 pub(crate) const MAX_OUTPUT_WIDTH: usize = 2560;
 /// Live reception accepts UHD or portrait/ultrawide pictures within the same pixel budget.
@@ -64,6 +76,8 @@ pub(crate) struct Output {
     /// The stream's statistics (watching: decoder and receiver; streaming: encoder and
     /// sender), read through `WatchHandle::stats` / `StreamHandle::stats`.
     pub stats: Arc<Counters>,
+    /// How large the application shows the picture, in pixels (0: not known).
+    pub shown: AtomicU32,
 }
 impl Output {
     pub fn new(wake: impl Fn() + Send + Sync + 'static) -> Arc<Self> {
@@ -71,6 +85,7 @@ impl Output {
             latest: Mutex::new(None),
             wake: Box::new(wake),
             stats: Arc::default(),
+            shown: AtomicU32::new(0),
         })
     }
     pub fn latest(&self) -> Option<crate::VideoFrame> {
@@ -95,6 +110,13 @@ pub(crate) struct DecoderQueue {
     active: Mutex<HashMap<u64, Arc<AtomicBool>>>,
     /// Decoded pictures and decode timing, read by the transport.
     pub counters: Arc<DecoderCounters>,
+}
+
+impl DecoderQueue {
+    /// Whether the next picture would be decoded soon.
+    pub fn has_room(&self) -> bool {
+        self.pending.load(Ordering::Acquire) < EASY_QUEUE && self.bytes.available_permits() >= MAX_FRAME_BYTES
+    }
 }
 
 #[cfg(test)]
@@ -298,14 +320,16 @@ impl Assembler {
 struct Source {
     assembler: Assembler,
     window: reorder::Window,
-    /// Forward original-sequence progress; duplicates/old RTX must not steal recovery.
-    activity: Option<(u16, Instant)>,
+    /// When video last came for it. Duplicates and repairs don't count: they must not
+    /// steal another layer's recovery.
+    active: Option<Instant>,
     last_pli: Option<Instant>,
-    /// The camera's latest orientation and the sequence number that carried it.
-    rotation: Option<(u16, u8)>,
+    /// Keyframe requests since then.
+    asked: u32,
+    /// Quarter turns clockwise to show the picture upright, as last announced.
+    rotation: u8,
 }
 
-#[derive(Default)]
 pub(crate) struct Receivers {
     sources: Vec<(u32, u64, Source)>,
     rtx: Vec<(u32, u32)>,
@@ -314,8 +338,23 @@ pub(crate) struct Receivers {
     /// Users asked for a fresh keyframe while their reference chain is still intact (video
     /// went quiet with nothing lost): their pictures keep being decoded meanwhile.
     refresh: Vec<u64>,
+    /// How long a request takes to be answered; missing packets are asked for that often.
+    round_trip: Duration,
     /// Depacketizer outcomes since the last `take_stats`.
     stats: ReceiveStats,
+}
+
+impl Default for Receivers {
+    fn default() -> Self {
+        Self {
+            sources: Vec::new(),
+            rtx: Vec::new(),
+            awaiting_keyframe: Vec::new(),
+            refresh: Vec::new(),
+            round_trip: ROUND_TRIP,
+            stats: ReceiveStats::default(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -325,9 +364,12 @@ pub(crate) struct ReceiveStats {
     pub complete: u64,
     pub repaired: u64,
     pub padding_packets: u64,
-    /// Packets given up on (their picture was incomplete), and repairs that came after.
+    /// Packets given up on (their picture was incomplete).
     pub lost_packets: u64,
-    pub late_repairs: u64,
+    /// Packets that had no place in the video: duplicates, probes, stray numbers.
+    pub ignored: u64,
+    /// How often the video went on somewhere else in its numbering.
+    pub restarts: u64,
     /// Complete predicted pictures refused while a keyframe was owed.
     pub refused: u64,
 }
@@ -396,6 +438,12 @@ impl Receivers {
         self.rtx.push((rtx, media));
         Ok(())
     }
+    /// No retransmission SSRC was announced: Discord's is then the one after the video's.
+    pub fn assume_rtx(&mut self, media: u32) {
+        if !self.rtx.iter().any(|(_, known)| *known == media) {
+            let _ = self.announce_rtx(media, media.wrapping_add(1));
+        }
+    }
     /// RFC 4588: RTX payload starts with the original sequence number.
     pub fn restore_rtx(&self, ssrc: u32, payload: &mut Vec<u8>) -> Option<(u32, u16)> {
         let (_, media) = self.rtx.iter().find(|(rtx, _)| *rtx == ssrc)?;
@@ -434,12 +482,13 @@ impl Receivers {
             self.sources
                 .iter()
                 .filter(|(_, u, _)| u == user)
-                .min_by_key(|(_, _, source)| std::cmp::Reverse(source.activity.map(|(_, at)| at)))
+                .min_by_key(|(_, _, source)| std::cmp::Reverse(source.active))
                 .map(|(ssrc, _, _)| *ssrc)
         })
     }
     /// Cooldowns start only when a request is issued, independently per source. Idle
-    /// ticks cannot postpone a fresh loss; retries remain capped at one per second.
+    /// ticks cannot postpone a fresh loss; retries remain capped at one per second, and
+    /// at one in eight seconds once nothing seems to be sent at all.
     pub fn take_keyframe_requests(&mut self, now: Instant) -> Vec<u32> {
         let pending: Vec<_> = self.keyframe_requests().collect();
         // A refresh is asked for once; the stall watch asks again while video stays quiet.
@@ -452,13 +501,15 @@ impl Receivers {
                 else {
                     return false;
                 };
+                let interval = PLI_INTERVAL * (1 << source.asked.saturating_sub(PLI_EAGER).min(3));
                 if source
                     .last_pli
-                    .is_some_and(|at| now.saturating_duration_since(at) < PLI_INTERVAL)
+                    .is_some_and(|at| now.saturating_duration_since(at) < interval)
                 {
                     return false;
                 }
                 source.last_pli = Some(now);
+                source.asked += 1;
                 true
             })
             .collect()
@@ -478,6 +529,12 @@ impl Receivers {
     /// The video SSRCs announced for `user`.
     pub fn sources_of(&self, user: u64) -> impl Iterator<Item = u32> + '_ {
         self.sources.iter().filter(move |(_, u, _)| *u == user).map(|(ssrc, _, _)| *ssrc)
+    }
+    /// Everyone with an announced video source.
+    pub fn users(&self) -> Vec<u64> {
+        let mut users: Vec<u64> = self.sources.iter().map(|(_, user, _)| *user).collect();
+        users.dedup();
+        users
     }
     pub fn has_source(&self, ssrc: u32) -> bool {
         self.sources.iter().any(|(known, _, _)| *known == ssrc)
@@ -524,17 +581,6 @@ impl Receivers {
         self.stats.refused += u64::from(refused);
         !refused
     }
-    /// Remember a packet's orientation extension; call before queuing that packet.
-    /// Senders only repeat it on keyframes and changes, so it holds until the next one.
-    pub fn orient(&mut self, ssrc: u32, sequence: u16, rotation: Option<u8>) {
-        let Some(rotation) = rotation else { return };
-        let Some((_, _, source)) = self.sources.iter_mut().find(|(s, _, _)| *s == ssrc) else { return };
-        let newer = |last: u16| sequence.wrapping_sub(last) < 32768;
-        // A repaired packet older than the last change must not undo it.
-        if source.rotation.is_none_or(|(at, _)| newer(at)) || source.activity.is_none_or(|(last, _)| newer(last)) {
-            source.rotation = Some((sequence, rotation));
-        }
-    }
     /// Queue RTP and return the first ready access unit. Call `pop` afterwards: filling
     /// one hole can release several pictures, including later RTP timestamps.
     #[cfg(test)]
@@ -549,6 +595,7 @@ impl Receivers {
         self.push_timed(ssrc, sequence, timestamp, marker, payload)
             .map(|frame| (frame.user, frame.data))
     }
+    #[cfg(test)]
     pub fn push_timed(
         &mut self,
         ssrc: u32,
@@ -557,34 +604,40 @@ impl Receivers {
         marker: bool,
         payload: &[u8],
     ) -> Option<Received> {
-        let Some((_, _, source)) = self.sources.iter_mut().find(|(s, _, _)| *s == ssrc) else {
+        self.receive(crate::crypto::Rtp::video(ssrc, sequence, timestamp, marker, payload))
+    }
+    pub fn receive(&mut self, rtp: crate::crypto::Rtp) -> Option<Received> {
+        let Some((_, _, source)) = self.sources.iter_mut().find(|(s, _, _)| *s == rtp.ssrc) else {
             self.stats.unknown_ssrc += 1;
             return None;
         };
         let now = Instant::now();
-        self.stats.padding_packets += u64::from(payload.is_empty());
-        if source.activity.is_none_or(|(last, _)| {
-            let distance = sequence.wrapping_sub(last);
-            distance != 0 && distance < 32768
-        }) {
-            if payload.is_empty() {
-                // Advance the sequence watermark through long padding runs without
-                // making an otherwise idle media source the recovery target.
-                if let Some((last, _)) = &mut source.activity {
-                    *last = sequence;
-                }
-            } else {
-                source.activity = Some((sequence, now));
+        let picture = !rtp.payload.is_empty();
+        self.stats.padding_packets += u64::from(!picture);
+        let recovered = rtp.recovered;
+        let packet = reorder::Packet {
+            sequence: rtp.sequence,
+            timestamp: rtp.timestamp,
+            marker: rtp.marker,
+            rotation: rtp.rotation,
+            payload: rtp.payload,
+        };
+        let taken = source.window.push(packet, recovered, now);
+        match taken {
+            reorder::Taken::Queued => {}
+            reorder::Taken::Ignored => self.stats.ignored += 1,
+            reorder::Taken::Restarted => {
+                self.stats.restarts += 1;
+                source.assembler = Assembler {
+                    lost: true,
+                    ..Assembler::default()
+                };
             }
         }
-        if source
-            .window
-            .push(sequence, timestamp, marker, payload, now)
-        {
-            source.assembler = Assembler {
-                lost: true,
-                ..Assembler::default()
-            };
+        // Padding keeps no source active: it says nothing about its pictures.
+        if taken != reorder::Taken::Ignored && !recovered && picture {
+            source.active = Some(now);
+            source.asked = 0;
         }
         self.pop_timed_at(now)
     }
@@ -617,6 +670,8 @@ impl Receivers {
                 let Some(packet) = packet else {
                     break;
                 };
+                // Senders repeat it on keyframes and changes only: it holds until the next.
+                source.rotation = packet.rotation.unwrap_or(source.rotation);
                 frame = source.assembler.push(
                     packet.sequence,
                     packet.timestamp,
@@ -629,14 +684,17 @@ impl Receivers {
             }
             let lost = std::mem::take(&mut source.assembler.lost);
             let timestamp = source.assembler.timestamp;
-            let rotation = source.rotation.map_or(0, |(_, rotation)| rotation);
+            let rotation = source.rotation;
+            let frozen = source.window.held_back(now) >= FROZEN;
             self.stats.repaired += std::mem::take(&mut source.window.repaired);
             self.stats.lost_packets += std::mem::take(&mut source.window.expired_packets);
-            self.stats.late_repairs += std::mem::take(&mut source.window.late_packets);
             self.stats.incomplete += u64::from(lost);
             self.stats.complete += u64::from(frame.is_some());
             if lost {
                 self.require_keyframe(user);
+            }
+            if frozen && !self.refresh.contains(&user) {
+                self.refresh.push(user);
             }
             if let Some(frame) = frame {
                 return Some(Received {
@@ -650,27 +708,52 @@ impl Receivers {
         }
         None
     }
-    /// Only request repair for announced RTX pairs. Source removal drops all pending
-    /// packets and feedback; source ownership changes cannot inherit another user's holes.
+    /// How long the media server takes to answer, as last measured.
+    pub fn set_round_trip(&mut self, round_trip: Duration) {
+        self.round_trip = round_trip.clamp(Duration::from_millis(20), Duration::from_millis(500));
+    }
+    /// Requests for missing packets. Source removal drops all pending packets and feedback;
+    /// source ownership changes cannot inherit another user's holes.
     pub fn nacks(&mut self, sender: u32, now: Instant) -> Vec<([u8; 8], Vec<u8>)> {
+        // The media server's timers and RustCord's own add to the round trip.
+        let retry = self.round_trip + Duration::from_millis(20);
         self.sources
             .iter_mut()
-            .filter_map(|(ssrc, _, source)| {
-                self.rtx
-                    .iter()
-                    .any(|(_, media)| media == ssrc)
-                    .then(|| source.window.nack(sender, *ssrc, now))
-                    .flatten()
-            })
+            .filter_map(|(ssrc, _, source)| source.window.nack(sender, *ssrc, retry, now))
             .collect()
+    }
+    /// Whether part of a picture is waiting for the rest of it.
+    pub fn unfinished(&self) -> bool {
+        self.sources
+            .iter()
+            .any(|(_, _, source)| !source.assembler.frame.is_empty() || !source.window.held_back(Instant::now()).is_zero())
+    }
+    /// Whether a picture is coming in with nothing missing from it so far.
+    pub fn arriving(&self) -> bool {
+        self.sources.iter().any(|(_, _, source)| {
+            let picture = &source.assembler;
+            !picture.frame.is_empty() && !picture.broken && source.window.held_back(Instant::now()).is_zero()
+        })
+    }
+    /// Start over with every source, as closing and opening the stream again would. Nothing
+    /// known needs this; it ends a freeze whose cause isn't known.
+    pub fn start_over(&mut self) {
+        for (_, _, source) in &mut self.sources {
+            *source = Source {
+                rotation: source.rotation,
+                ..Source::default()
+            };
+        }
+        self.require_all_keyframes();
     }
 }
 
 /// Decoder thread: cleartext access units in, bounded RGBA frames out through `sink`.
 /// Dropping the returned queue ends the thread and releases every decoder.
 pub(crate) fn spawn_decoder(sink: VideoSink) -> Result<(DecoderQueue, Lost), &'static str> {
-    // Keep short bursts, but recover from a fresh keyframe instead of replaying stale video.
-    let (send, receive) = sync_channel(16);
+    // Room for the pictures that waited for a late packet. (A decoder that can't keep up
+    // skips to a fresh keyframe instead, see `FAR_BEHIND`.)
+    let (send, receive) = sync_channel(QUEUE_PICTURES);
     let lost: Lost = Arc::new(Mutex::new(Vec::new()));
     let report = lost.clone();
     let counters = Arc::new(DecoderCounters::default());
@@ -843,9 +926,21 @@ impl Publisher {
         height: usize,
         fill: impl FnOnce(&mut [u8]),
     ) -> Result<(), &'static str> {
+        self.publish_as(PixelLayout::Rgba, width, height, fill)
+    }
+    fn publish_as(
+        &mut self,
+        layout: PixelLayout,
+        width: usize,
+        height: usize,
+        fill: impl FnOnce(&mut [u8]),
+    ) -> Result<(), &'static str> {
         let length = width
             .checked_mul(height)
-            .and_then(|pixels| pixels.checked_mul(4))
+            .and_then(|pixels| match layout {
+                PixelLayout::Rgba => pixels.checked_mul(4),
+                PixelLayout::Nv12 => pixels.checked_add(pixels / 2),
+            })
             .ok_or("Invalid video picture size")?;
         // Keep the allocation unless a much smaller picture would pin a 4K buffer.
         let reusable = self
@@ -864,7 +959,8 @@ impl Publisher {
         let frame = crate::VideoFrame {
             width: u32::try_from(width).map_err(|_| "Invalid video picture size")?,
             height: u32::try_from(height).map_err(|_| "Invalid video picture size")?,
-            rgba: pixels,
+            layout,
+            bytes: pixels,
             seq: self.seq,
         };
         let previous = self
@@ -873,9 +969,58 @@ impl Publisher {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .replace(frame);
-        self.spare = previous.map(|frame| frame.rgba);
+        self.spare = previous.map(|frame| frame.bytes);
         (self.sink.wake)();
         Ok(())
+    }
+}
+
+/// Makes the pictures of a decoder the latest ones: upright and at most
+/// [`MAX_OUTPUT_WIDTH`] wide.
+pub(crate) struct Presenter {
+    publisher: Publisher,
+    columns: Vec<usize>,
+    /// The picture before it is turned; unused while cameras are upright.
+    upright: Vec<u8>,
+}
+impl Presenter {
+    pub fn new(sink: VideoSink) -> Self {
+        Self {
+            publisher: Publisher::new(sink),
+            columns: Vec::new(),
+            upright: Vec::new(),
+        }
+    }
+    /// `rotation` in quarter turns. With `nv12`, a picture that needs neither turning nor
+    /// scaling stays the way it was decoded.
+    pub fn show(&mut self, planes: &Planes<'_>, rotation: u8, nv12: bool) -> Result<(), &'static str> {
+        // Sideways pictures are bounded by their width as shown.
+        let sideways = rotation % 2 == 1;
+        let (width, height) = if sideways {
+            let (shown_width, shown_height) = output_size(planes.height, planes.width);
+            (shown_height, shown_width)
+        } else {
+            output_size(planes.width, planes.height)
+        };
+        let mut converted = Ok(());
+        if nv12 && rotation == 0 && (width, height) == (planes.width, planes.height) && width % 2 == 0 && height % 2 == 0 {
+            self.publisher.publish_as(PixelLayout::Nv12, width, height, |out| {
+                converted = crate::video_rgba::to_nv12(planes, out);
+            })?;
+            return converted;
+        }
+        let (columns, upright) = (&mut self.columns, &mut self.upright);
+        let (shown_width, shown_height) = if sideways { (height, width) } else { (width, height) };
+        self.publisher.publish(shown_width, shown_height, |out| {
+            if rotation == 0 {
+                converted = crate::video_rgba::to_rgba(planes, width, height, columns, out);
+                return;
+            }
+            upright.resize(out.len(), 0);
+            converted = crate::video_rgba::to_rgba(planes, width, height, columns, upright);
+            crate::video_rgba::rotate(upright, width, height, rotation, out);
+        })?;
+        converted
     }
 }
 
@@ -954,7 +1099,7 @@ impl Backend {
             Self::OpenH264(decoder) => {
                 use openh264::formats::YUVSource;
                 let _ = keyframe;
-                match decoder.decode(data) {
+                match decoder.decode(&crate::video_sps::in_order(data)) {
                     Ok(Some(picture)) => {
                         let (width, height) = picture.dimensions();
                         let (y_stride, u_stride, v_stride) = picture.strides();
@@ -1095,10 +1240,7 @@ fn decode_loop(
     let mut active: HashMap<u64, Arc<AtomicBool>> = HashMap::new();
     // After a decode error, predictions are skipped until a keyframe rebuilds the references.
     let mut broken: Vec<u64> = Vec::new();
-    let mut publisher = Publisher::new(sink.clone());
-    let mut columns = Vec::new();
-    // The picture before it is turned; unused while cameras are upright.
-    let mut upright = Vec::new();
+    let mut presenter = Presenter::new(sink.clone());
     let mut shown_at: Option<Instant> = None;
     while let Ok(message) = receive.recv() {
         active.retain(|user, lifetime| {
@@ -1156,27 +1298,9 @@ fn decode_loop(
             if !show || !lifetime.load(Ordering::Acquire) {
                 return Ok(());
             }
-            // Sideways pictures are bounded by their width as shown.
-            let sideways = frame.rotation % 2 == 1;
-            let (width, height) = if sideways {
-                let (shown_width, shown_height) = output_size(planes.height, planes.width);
-                (shown_height, shown_width)
-            } else {
-                output_size(planes.width, planes.height)
-            };
-            let (shown_width, shown_height) = if sideways { (height, width) } else { (width, height) };
-            let mut converted = Ok(());
-            publisher.publish(shown_width, shown_height, |out| {
-                if frame.rotation == 0 {
-                    converted = crate::video_rgba::to_rgba(planes, width, height, &mut columns, out);
-                    return;
-                }
-                upright.resize(out.len(), 0);
-                converted = crate::video_rgba::to_rgba(planes, width, height, &mut columns, &mut upright);
-                crate::video_rgba::rotate(&upright, width, height, frame.rotation, out);
-            })?;
+            let shown = presenter.show(planes, frame.rotation, crate::settings::takes_nv12());
             shown_at = Some(Instant::now());
-            converted
+            shown
         };
         let decoded = decode_frame(&frame, &mut decoders, &mut tiers, counters, &mut deliver);
         record_decode_time(counters, started.elapsed());
@@ -1195,6 +1319,10 @@ fn decode_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crypto::Rtp;
+
+    /// Longer than a picture waits for its missing packets.
+    const GIVEN_UP: Duration = Duration::from_millis(1501);
 
     #[test]
     #[cfg(target_os = "windows")]
@@ -1221,6 +1349,71 @@ mod tests {
             .write_vec(&mut data);
         data
     }
+    /// Eight pictures as the encoder of an Intel Mac makes them, which OpenH264's decoder only
+    /// shows four of when it is left to itself (see `video_sps::in_order`).
+    #[test]
+    fn openh264_shows_every_picture_of_an_intel_mac() {
+        let mut pictures: Vec<Vec<u8>> = vec![Vec::new()];
+        let mut sliced = false;
+        for nal in crate::video_codec::nals(include_bytes!("../testdata/intel-mac.h264")) {
+            let slice = matches!(nal[0] & 31, 1 | 5);
+            if sliced && !slice {
+                pictures.push(Vec::new());
+            }
+            sliced = slice;
+            let picture = pictures.last_mut().unwrap();
+            picture.extend([0, 0, 0, 1]);
+            picture.extend_from_slice(nal);
+        }
+        assert_eq!(pictures.len(), 8);
+        let mut decoder = Backend::new(Tier::OpenH264).unwrap();
+        for (index, picture) in pictures.iter().enumerate() {
+            let mut shown = 0;
+            decoder
+                .decode(picture, index == 0, &mut |planes| {
+                    assert_eq!((planes.width, planes.height), (640, 360));
+                    shown += 1;
+                    Ok(())
+                })
+                .unwrap_or_else(|error| panic!("picture {index}: {error}"));
+            assert_eq!(shown, 1, "picture {index}");
+        }
+    }
+
+    #[test]
+    fn openh264_shows_every_picture_of_any_profile() {
+        use openh264::{
+            OpenH264API,
+            encoder::{Encoder, EncoderConfig, Profile},
+            formats::YUVBuffer,
+        };
+        for profile in [Profile::Baseline, Profile::Main, Profile::High] {
+            let config = EncoderConfig::new().profile(profile).skip_frames(false);
+            let mut encoder =
+                Encoder::with_api_config(OpenH264API::from_source(), config).unwrap();
+            let mut decoder = Backend::new(Tier::OpenH264).unwrap();
+            for index in 0..30u8 {
+                let luma = 40 + 5 * index;
+                let mut picture = vec![luma; 320 * 240];
+                picture.resize(320 * 240 * 3 / 2, 128);
+                let mut data = Vec::new();
+                encoder
+                    .encode(&YUVBuffer::from_vec(picture, 320, 240))
+                    .unwrap()
+                    .write_vec(&mut data);
+                let mut seen = Vec::new();
+                decoder
+                    .decode(&data, index == 0, &mut |planes| {
+                        seen.push(planes.y[planes.y_stride * 120 + 160]);
+                        Ok(())
+                    })
+                    .unwrap_or_else(|error| panic!("{profile:?}, picture {index}: {error}"));
+                assert_eq!(seen.len(), 1, "{profile:?}, picture {index}");
+                assert!(seen[0].abs_diff(luma) < 4, "{profile:?}, {seen:?} instead of {luma}");
+            }
+        }
+    }
+
     fn sync(queue: &DecoderQueue) {
         let (send, receive) = sync_channel(1);
         assert!(queue.send.send(Decode::Barrier(send)).is_ok());
@@ -1319,7 +1512,7 @@ mod tests {
                 assert!(!receivers.awaiting());
                 assert!(
                     receivers
-                        .pop_at(Instant::now() + Duration::from_millis(121))
+                        .pop_at(Instant::now() + GIVEN_UP)
                         .is_some()
                 );
             }
@@ -1340,7 +1533,7 @@ mod tests {
         assert!(receivers.push(700, 3, 1800, true, &[0x41, 1]).is_none());
         assert!(
             receivers
-                .pop_at(Instant::now() + Duration::from_millis(121))
+                .pop_at(Instant::now() + GIVEN_UP)
                 .is_some()
         );
         let stats = receivers.take_stats();
@@ -1349,6 +1542,34 @@ mod tests {
             (1, 1, 2)
         );
         assert!(receivers.awaiting());
+    }
+
+    /// What froze streams from phones: once in a while one packet carries a number that is
+    /// hundreds ahead. It is no picture, and the ones after it go on as before.
+    #[test]
+    fn a_phones_stray_packet_number_costs_no_picture() {
+        let mut receivers = Receivers::default();
+        receivers.announce(7, 700).unwrap();
+        receivers.assume_rtx(700);
+        assert!(receivers.push(700, 65_000, 900, true, &[0x65, 1]).is_some());
+        assert!(receivers.accept(7, true));
+        let mut sequence = 65_000u16;
+        for picture in 1..2_000u32 {
+            let timestamp = 900 + picture * 3_000;
+            for (marker, payload) in [(false, [0x61, 0x80]), (true, [0x41, 2])] {
+                sequence = sequence.wrapping_add(1);
+                let done = receivers.push(700, sequence, timestamp, marker, &payload);
+                assert_eq!(done.is_some(), marker, "picture {picture}");
+            }
+            assert!(receivers.accept(7, false), "picture {picture}");
+            if picture % 90 == 0 {
+                assert!(receivers.push(700, sequence.wrapping_add(738), timestamp, false, &[0x41, 9]).is_none());
+                assert!(receivers.nacks(1, Instant::now() + Duration::from_millis(100)).is_empty());
+            }
+        }
+        assert!(receivers.keyframe_requests().next().is_none() && !receivers.awaiting());
+        let stats = receivers.take_stats();
+        assert_eq!((stats.complete, stats.incomplete, stats.lost_packets, stats.ignored), (2_000, 0, 0, 22));
     }
 
     #[test]
@@ -1370,10 +1591,9 @@ mod tests {
         assert_eq!(requests[0].1, [0, 0, 2, 188, 0, 3, 0, 0]);
         let mut rtx = vec![0, 3, 0x7c, 0x41, 3];
         let (ssrc, sequence) = receivers.restore_rtx(701, &mut rtx).unwrap();
-        assert_eq!(
-            receivers.push(ssrc, sequence, 1800, true, &rtx),
-            Some((7, vec![0, 0, 0, 1, 0x61, 2, 3]))
-        );
+        let mut rtp = Rtp::video(ssrc, sequence, 1800, true, &rtx);
+        rtp.recovered = true;
+        assert_eq!(receivers.receive(rtp).unwrap().data, [0, 0, 0, 1, 0x61, 2, 3]);
         assert!(receivers.accept(7, false));
         assert_eq!(receivers.pop(), Some((7, vec![0, 0, 0, 1, 0x41, 4])));
         assert!(receivers.accept(7, false));
@@ -1464,7 +1684,7 @@ mod tests {
         assert!(receivers.push(700, 2, 2700, true, &[0x41, 3]).is_none());
         assert!(
             receivers
-                .pop_at(Instant::now() + Duration::from_millis(121))
+                .pop_at(Instant::now() + GIVEN_UP)
                 .is_some()
         );
         assert!(!receivers.accept(7, false));
@@ -1609,9 +1829,9 @@ mod tests {
         }
         let frame = sink.latest().unwrap();
         assert_eq!((frame.width, frame.height), (64, 48));
-        assert_eq!(frame.rgba.len(), 64 * 48 * 4);
+        assert_eq!(frame.bytes.len(), 64 * 48 * 4);
         // An all-zero YUV picture is dark green in BT.601; alpha is opaque.
-        assert_eq!(frame.rgba[3], 255);
+        assert_eq!(frame.bytes[3], 255);
         assert!(frame.seq >= 1);
         let pictures = queue.counters.pictures.load(Ordering::Relaxed);
         assert!(pictures >= 1, "{pictures}");
@@ -1652,33 +1872,44 @@ mod tests {
         receivers.announce(7, 700).unwrap();
         receivers.announce(8, 800).unwrap();
         let mut send = |ssrc, sequence: u16, rotation| {
-            receivers.orient(ssrc, sequence, rotation);
-            receivers.push_timed(ssrc, sequence, u32::from(sequence), true, &[0x65, 1]).unwrap().rotation
+            let mut rtp = Rtp::video(ssrc, sequence, u32::from(sequence), true, &[0x65, 1]);
+            rtp.rotation = rotation;
+            receivers.receive(rtp).map(|picture| picture.rotation)
         };
-        assert_eq!(send(700, 1, None), 0);
-        assert_eq!(send(700, 2, Some(1)), 1);
+        assert_eq!(send(700, 1, None), Some(0));
+        assert_eq!(send(700, 2, Some(1)), Some(1));
         // Packets without the extension keep it, and it is one source's alone.
-        assert_eq!(send(700, 3, None), 1);
-        assert_eq!(send(800, 1, None), 0);
-        assert_eq!(send(700, 4, Some(0)), 0);
-        // A late packet from before the last change does not undo it.
-        receivers.orient(700, 2, Some(1));
-        receivers.orient(700, 5, None);
-        assert_eq!(receivers.push_timed(700, 5, 5, true, &[0x65, 1]).unwrap().rotation, 0);
+        assert_eq!(send(700, 3, None), Some(1));
+        assert_eq!(send(800, 1, None), Some(0));
+        // Pictures are turned in their order, whichever way their packets came.
+        assert_eq!(send(700, 5, Some(0)), None);
+        assert_eq!(send(700, 4, Some(2)), Some(2));
+        assert_eq!(receivers.pop_timed().unwrap().rotation, 0);
+        // A late duplicate from before the last change does not undo it.
+        let mut late = Rtp::video(700, 2, 2, true, &[0x65, 1]);
+        late.rotation = Some(1);
+        assert!(receivers.receive(late).is_none());
+        assert_eq!(receivers.push_timed(700, 6, 6, true, &[0x65, 1]).unwrap().rotation, 0);
     }
 
     #[test]
     fn decoder_turns_pictures_the_way_the_camera_is_held() {
         let sink = Output::new(|| {});
         let (queue, _lost) = spawn_decoder(sink.clone()).unwrap();
-        // (Not 64x48: some GPUs release a picture that small only with the next one.)
         let data = keyframe(96, 64);
         for (rotation, size) in [(1, (64, 96)), (2, (96, 64)), (3, (64, 96)), (0, (96, 64))] {
-            assert!(offer(&queue, Encoded { user: 1, data: data.clone(), keyframe: true, rotation }).unwrap());
-            sync(&queue);
+            // Windows' decoder can hand a picture over late, with the next one: the same one is
+            // sent again until it shows, as often as a decoder may stay silent.
+            for _ in 0..SILENT_LIMIT {
+                assert!(offer(&queue, Encoded { user: 1, data: data.clone(), keyframe: true, rotation }).unwrap());
+                sync(&queue);
+                if sink.latest().is_some_and(|frame| (frame.width, frame.height) == size) {
+                    break;
+                }
+            }
             let frame = sink.latest().unwrap();
             assert_eq!((frame.width, frame.height), size, "{rotation} quarter turns");
-            assert_eq!(frame.rgba.len(), 96 * 64 * 4);
+            assert_eq!(frame.bytes.len(), 96 * 64 * 4);
         }
     }
 
@@ -1741,7 +1972,10 @@ mod tests {
         };
         send(&frames[0], Duration::ZERO);
         send(&frames[1], Duration::ZERO);
-        assert_eq!(queue.counters.pictures.load(Ordering::Relaxed), 2);
+        // (Windows' decoder can hand the last picture over late, with the next one.)
+        let pictures = || queue.counters.pictures.load(Ordering::Relaxed);
+        let before = pictures();
+        assert!((1..=2).contains(&before), "{before}");
         // (A GPU that rejects this tiny stream already moved it to another decoder.)
         let errors = queue.counters.errors.load(Ordering::Relaxed);
         send(&frames[2], FAR_BEHIND + Duration::from_millis(50));
@@ -1749,16 +1983,21 @@ mod tests {
         assert_eq!(*lost.lock().unwrap(), [3]);
         // Predictions stay skipped until the next keyframe, which decodes at once.
         send(&frames[1], Duration::ZERO);
-        assert_eq!(queue.counters.pictures.load(Ordering::Relaxed), 2);
-        send(&frames[0], Duration::ZERO);
-        assert_eq!(queue.counters.pictures.load(Ordering::Relaxed), 3);
+        assert_eq!(pictures(), before);
+        for _ in 0..SILENT_LIMIT {
+            send(&frames[0], Duration::ZERO);
+            if pictures() > before {
+                break;
+            }
+        }
+        assert!(pictures() > before);
         assert_eq!(queue.counters.errors.load(Ordering::Relaxed), errors);
         let stats = sink.stats.snapshot();
         assert_eq!((stats.width, stats.height, stats.dropped), (96, 64, 2));
         assert!(!stats.engine.is_empty(), "{stats:?}");
         assert_eq!(queue.pending.load(Ordering::Relaxed), 0);
         let frame = sink.latest().unwrap();
-        assert_eq!((frame.width, frame.height, frame.seq), (96, 64, 3));
+        assert_eq!((frame.width, frame.height, frame.seq), (96, 64, pictures()));
     }
 
     #[test]
@@ -1770,13 +2009,32 @@ mod tests {
         let first = Arc::as_ptr(publisher.spare.as_ref().unwrap());
         publisher.publish(2, 2, |out| out.fill(3)).unwrap();
         let latest = sink.latest().unwrap();
-        assert_eq!((latest.seq, latest.rgba[0]), (3, 3));
-        assert_eq!(Arc::as_ptr(&latest.rgba), first, "released buffer reused");
+        assert_eq!((latest.seq, latest.bytes[0]), (3, 3));
+        assert_eq!(Arc::as_ptr(&latest.bytes), first, "released buffer reused");
         // A picture the application still holds is never overwritten.
         let held = sink.latest().unwrap();
         publisher.publish(2, 2, |out| out.fill(4)).unwrap();
         publisher.publish(2, 2, |out| out.fill(5)).unwrap();
-        assert_eq!(held.rgba[0], 3);
-        assert_eq!(sink.latest().unwrap().rgba[0], 5);
+        assert_eq!(held.bytes[0], 3);
+        assert_eq!(sink.latest().unwrap().bytes[0], 5);
+    }
+
+    #[test]
+    fn a_decoded_picture_stays_nv12_where_it_can() {
+        let sink = Output::new(|| {});
+        let mut presenter = Presenter::new(sink.clone());
+        let mut shown = |(width, height): (usize, usize), rotation, nv12| {
+            let (y, uv) = (vec![90; width * height], vec![128; width.div_ceil(2) * 2 * height.div_ceil(2)]);
+            let chroma = Chroma::Interleaved { uv: &uv, stride: width.div_ceil(2) * 2 };
+            let planes = Planes { width, height, y: &y, y_stride: width, chroma };
+            presenter.show(&planes, rotation, nv12).unwrap();
+            let frame = sink.latest().unwrap();
+            ((frame.width, frame.height), frame.layout, frame.bytes.len())
+        };
+        assert_eq!(shown((8, 4), 0, true), ((8, 4), PixelLayout::Nv12, 48));
+        assert_eq!(shown((8, 4), 0, false), ((8, 4), PixelLayout::Rgba, 128));
+        assert_eq!(shown((8, 4), 1, true), ((4, 8), PixelLayout::Rgba, 128));
+        assert_eq!(shown((7, 4), 0, true), ((7, 4), PixelLayout::Rgba, 112));
+        assert_eq!(shown((3840, 2160), 0, true), ((2560, 1440), PixelLayout::Rgba, 2560 * 1440 * 4));
     }
 }

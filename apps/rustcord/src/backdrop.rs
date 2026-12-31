@@ -33,6 +33,8 @@ pub enum Material {
     /// Settings → Appearance → Window Transparency: what is behind the
     /// window, blurred or as it is. Not among a theme's choices.
     Blurred,
+    /// Blurred less.
+    Soft,
     Clear,
 }
 
@@ -47,6 +49,7 @@ impl Material {
             Material::Mica => "Mica",
             Material::MicaAlt => "Mica Alt",
             Material::Blurred => "Blurred",
+            Material::Soft => "Soft",
             Material::Clear => "Clear",
         }
     }
@@ -57,8 +60,17 @@ impl Material {
             Material::Mica => "mica",
             Material::MicaAlt => "mica-alt",
             Material::Blurred => "blurred",
+            Material::Soft => "soft",
             Material::Clear => "clear",
         }
+    }
+
+    /// Windows draws it in the window's frame, which then has to be the whole
+    /// window. The others go without: once the window is open, Windows paints
+    /// a frame without a backdrop solid grey, and nothing behind the window
+    /// would show (#619).
+    pub fn in_frame(self) -> bool {
+        matches!(self, Material::Acrylic | Material::Mica | Material::MicaAlt)
     }
 
     /// About what it looks like where nothing colourful is behind it: Windows
@@ -69,8 +81,8 @@ impl Material {
             (Material::Mica, false) => [243, 243, 243],
             (Material::MicaAlt, true) => [10, 10, 10],
             (Material::MicaAlt, false) => [218, 218, 218],
-            (Material::Acrylic | Material::Blurred | Material::Clear, true) => [44, 44, 44],
-            (Material::Acrylic | Material::Blurred | Material::Clear, false) => [249, 249, 249],
+            (Material::Acrylic | Material::Blurred | Material::Soft | Material::Clear, true) => [44, 44, 44],
+            (Material::Acrylic | Material::Blurred | Material::Soft | Material::Clear, false) => [249, 249, 249],
         }
     }
 }
@@ -109,6 +121,13 @@ pub fn set(hwnd: isize, on: bool, dark: bool, unfocused: bool, material: Materia
     }
     let hwnd = hwnd as HWND;
     let attribute = |which: i32, value: i32| unsafe { DwmSetWindowAttribute(hwnd, which as u32, &value as *const i32 as *const core::ffi::c_void, 4) >= 0 };
+    // The whole window as its frame, or none of it.
+    let frame = |whole: bool| {
+        let side = if whole { -1 } else { 0 };
+        let margins = MARGINS { cxLeftWidth: side, cxRightWidth: side, cyTopHeight: side, cyBottomHeight: side };
+        // SAFETY: `margins` outlives the call, which refuses a window that is gone.
+        unsafe { DwmExtendFrameIntoClientArea(hwnd, &margins) };
+    };
     unsafe {
         if on {
             // Windows 11 22H2 and later; earlier versions refuse the attribute.
@@ -116,16 +135,13 @@ pub fn set(hwnd: isize, on: bool, dark: bool, unfocused: bool, material: Materia
                 Material::Acrylic => DWMSBT_TRANSIENTWINDOW,
                 Material::Mica => DWMSBT_MAINWINDOW,
                 Material::MicaAlt => DWMSBT_TABBEDWINDOW,
-                Material::Blurred | Material::Clear => DWMSBT_NONE,
+                Material::Blurred | Material::Soft | Material::Clear => DWMSBT_NONE,
             };
             if !attribute(DWMWA_SYSTEMBACKDROP_TYPE, backdrop) && backdrop != DWMSBT_NONE {
                 return false;
             }
             attribute(DWMWA_USE_IMMERSIVE_DARK_MODE, dark as i32);
-            // The backdrop is drawn in the window's frame; this makes the
-            // whole window frame as far as it is concerned.
-            let all = MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 };
-            DwmExtendFrameIntoClientArea(hwnd, &all);
+            frame(material.in_frame());
             // An empty blur region: no blur of Windows 7's kind, only the
             // picture's alpha honoured.
             let region = CreateRectRgn(0, 0, -1, -1);
@@ -141,8 +157,11 @@ pub fn set(hwnd: isize, on: bool, dark: bool, unfocused: bool, material: Materia
             // fails, the system backdrop stays.
             if material == Material::Blurred {
                 accent(hwnd, Accent::Blur { dark });
+            } else if material == Material::Soft {
+                accent(hwnd, Accent::Soft);
             } else if unfocused && material == Material::Acrylic && accent(hwnd, Accent::Acrylic { dark }) {
                 attribute(DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_NONE);
+                frame(false);
             } else {
                 accent(hwnd, Accent::Off);
             }
@@ -151,8 +170,7 @@ pub fn set(hwnd: isize, on: bool, dark: bool, unfocused: bool, material: Materia
             accent(hwnd, Accent::Off);
             let behind = DWM_BLURBEHIND { dwFlags: DWM_BB_ENABLE, fEnable: 0, hRgnBlur: std::ptr::null_mut(), fTransitionOnMaximized: 0 };
             DwmEnableBlurBehindWindow(hwnd, &behind);
-            let none = MARGINS { cxLeftWidth: 0, cxRightWidth: 0, cyTopHeight: 0, cyBottomHeight: 0 };
-            DwmExtendFrameIntoClientArea(hwnd, &none);
+            frame(false);
             attribute(DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_AUTO);
             false
         }
@@ -193,7 +211,7 @@ pub static MADE_TRANSPARENT: std::sync::atomic::AtomicBool = std::sync::atomic::
 
 #[cfg(not(windows))]
 pub fn set(_hwnd: isize, on: bool, _dark: bool, _unfocused: bool, material: Material) -> bool {
-    on && matches!(material, Material::Blurred | Material::Clear) && MADE_TRANSPARENT.load(std::sync::atomic::Ordering::Relaxed)
+    on && matches!(material, Material::Blurred | Material::Soft | Material::Clear) && MADE_TRANSPARENT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Gives the window its system menu back, or takes it away.
@@ -281,6 +299,9 @@ enum Accent {
     Acrylic { dark: bool },
     /// Blurred, hardly tinted: the theme's own colours lie over it.
     Blur { dark: bool },
+    /// Windows 10's older blur, with a smaller radius and no tint. (Neither
+    /// takes a radius: these two are all the strengths Windows has.)
+    Soft,
 }
 
 /// Sets the window accent through `SetWindowCompositionAttribute`: user32
@@ -310,6 +331,8 @@ fn accent(hwnd: windows_sys::Win32::Foundation::HWND, effect: Accent) -> bool {
     /// `ACCENT_DISABLED`, `ACCENT_ENABLE_ACRYLICBLURBEHIND`.
     const DISABLED: u32 = 0;
     const ACRYLIC: u32 = 4;
+    /// `ACCENT_ENABLE_BLURBEHIND`.
+    const BLUR_BEHIND: u32 = 3;
     /// About as much tint as Windows' own Acrylic puts over what is behind
     /// (its dark or light grey at 60 %); RustCord's panels add their own.
     const DARK_TINT: u32 = 0x9920_2020;
@@ -317,6 +340,7 @@ fn accent(hwnd: windows_sys::Win32::Foundation::HWND, effect: Accent) -> bool {
 
     let (state, tint) = match effect {
         Accent::Off => (DISABLED, 0),
+        Accent::Soft => (BLUR_BEHIND, 0),
         Accent::Acrylic { dark } => (ACRYLIC, if dark { DARK_TINT } else { LIGHT_TINT }),
         // (A tint of nothing at all would switch the blur off.)
         Accent::Blur { dark } => (ACRYLIC, 0x2600_0000 | (if dark { DARK_TINT } else { LIGHT_TINT }) & 0x00FF_FFFF),
@@ -337,5 +361,20 @@ fn accent(hwnd: windows_sys::Win32::Foundation::HWND, effect: Accent) -> bool {
         let mut policy = AccentPolicy { state, flags: 0, tint, animation: 0 };
         let mut data = CompositionData { attribute: ACCENT_POLICY, data: (&raw mut policy).cast(), size: size_of::<AccentPolicy>() };
         set_attribute(hwnd, &mut data) != 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Material;
+
+    #[test]
+    fn only_windows_own_materials_take_the_whole_window_as_frame() {
+        for material in Material::CHOICES {
+            assert!(material.in_frame(), "{}", material.name());
+        }
+        for material in [Material::Clear, Material::Blurred, Material::Soft] {
+            assert!(!material.in_frame(), "{} would show Windows' grey frame", material.name());
+        }
     }
 }

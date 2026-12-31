@@ -12,9 +12,12 @@ data="${XDG_DATA_HOME:-$HOME/.local/share}"
 icon="$data/icons/hicolor/256x256/apps/rustcord.png"
 entry="$data/applications/rustcord.desktop"
 record="$data/rustcord/install-path"
+# Written by RustCord's "Automatically open RustCord when your computer starts up".
+autostart="${XDG_CONFIG_HOME:-$HOME/.config}/autostart/rustcord.desktop"
 
 if [ "${1:-}" = "--uninstall" ]; then
-    rm -f "$bin/rustcord" "$entry" "$icon" "$record"
+    # (The second icon: the usual one, kept while RustCord's settings have another one picked.)
+    rm -f "$bin/rustcord" "$entry" "$icon" "$(dirname "$icon")/.rustcord.png.usual" "$record" "$autostart"
     rmdir "$(dirname "$record")" 2>/dev/null || true
     echo "RustCord is uninstalled. Your settings and login stay in ~/.config/rustcord,"
     echo "~/.cache/rustcord and your keyring until you delete them."
@@ -46,7 +49,7 @@ install -m 755 "$here/rustcord" "$bin/.rustcord.new"
 mv -f "$bin/.rustcord.new" "$bin/rustcord"
 printf '%s\n' "$bin/rustcord" > "$record"
 install -m 644 "$here/rustcord.png" "$icon"
-sed "s|^Exec=.*|Exec=\"$bin/rustcord\"|" "$here/rustcord.desktop" > "$entry"
+sed "s|^Exec=rustcord|Exec=\"$bin/rustcord\"|" "$here/rustcord.desktop" > "$entry"
 chmod 644 "$entry"
 command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database -q "$(dirname "$entry")" || true
 

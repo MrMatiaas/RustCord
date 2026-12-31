@@ -1,11 +1,11 @@
-//! Settings → Registered Games, listed while Detect Running Games is on
-//! (Settings → Experimental), as in Discord's desktop app: the game detected
-//! now, "Add it!" for a running program Discord's list doesn't know, and the
-//! games added or detected here, each with a switch. The detection itself
-//! is `crate::games`.
+//! Settings → Registered Games: the switch for detecting the games running
+//! on this computer, and while it's on, as in Discord's desktop app, the game
+//! detected now, "Add it!" for a running program Discord's list doesn't know,
+//! and the games added or detected here, each with a switch. The detection
+//! itself is `crate::games`.
 
 use super::select::{field_fill, option, Select};
-use super::settings::{action_button, heading, note, primary_button, related, secondary_button, subheading, switch, ButtonKind};
+use super::settings::{action_button, heading, note, primary_button, related, secondary_button, subheading, switch, toggle_row, ButtonKind};
 use crate::app::{RustCord, SettingsTab};
 use crate::backend::Command;
 use crate::games::{Playing, Registered};
@@ -17,14 +17,15 @@ use eframe::egui::{self, Align, Color32, Frame, Layout, Margin, RichText, Sense,
 const GREEN: Color32 = Color32::from_rgb(0x23, 0xa5, 0x5a);
 
 impl RustCord {
-    /// Game detection, each frame: started or stopped with the experiment
-    /// (never in the demo), and what its thread found.
+    /// Game detection, each frame: started or stopped with its switch
+    /// (never in the demo or with Rencord's DoNotTrack), and what its thread found.
     pub fn games_tick(&mut self) {
-        let on = crate::games::Games::enabled(self.prefs.experiments.game_detection, self.demo);
+        let on = crate::games::Games::enabled(self.prefs.experiments.game_detection && !self.do_not_track(), self.demo);
         if on != self.games.on {
             if on {
                 self.games.start(&self.ctx);
             } else {
+                self.stop_play_reports();
                 self.games.stop();
             }
             self.sync_detected_game();
@@ -39,6 +40,7 @@ impl RustCord {
         if polled.playing {
             self.sync_detected_game();
         }
+        self.play_reports_tick();
         // Discord's "Automatically enable Streamer Mode if OBS or XSplit are
         // running": on when one starts, off when the last one quits.
         if let Some(running) = polled.streamer_tools.filter(|_| self.prefs.streamer_auto) {
@@ -47,6 +49,86 @@ impl RustCord {
                 self.save_prefs();
             }
         }
+    }
+
+    /// "Add my games to Recent Activity", each frame: Discord is told of the
+    /// game being played as its desktop app tells it.
+    fn play_reports_tick(&mut self) {
+        if !self.prefs.experiments.game_reports {
+            if self.games.reports.any() {
+                self.stop_play_reports();
+            }
+            return;
+        }
+        // (Not before the first look: a game from RustCord's last run may still be running.)
+        if self.conn != crate::app::ConnState::Online || !self.games.looked {
+            return;
+        }
+        let Some(me) = self.store.me_id() else { return };
+        let mut reports = std::mem::take(&mut self.games.reports);
+        let due = reports.due(me.0, self.games.playing.as_ref(), chrono::Utc::now().timestamp_millis(), || self.around_game());
+        self.games.reports = reports;
+        self.send_play_reports(due);
+    }
+
+    fn stop_play_reports(&mut self) {
+        let Some(me) = self.store.me_id() else { return };
+        let mut reports = std::mem::take(&mut self.games.reports);
+        let closed = reports.stop(me.0, chrono::Utc::now().timestamp_millis(), || self.around_game());
+        self.send_play_reports(closed);
+    }
+
+    fn around_game(&self) -> crate::play_time::Around {
+        crate::play_time::Around {
+            share: self.sharing_activity() && self.store.chosen_status != "invisible",
+            voice_channel: self.voice.as_ref().map(|v| v.channel.to_string()),
+            session: self.gateway_session.clone(),
+        }
+    }
+
+    fn send_play_reports(&mut self, reports: Vec<(String, serde_json::Value)>) {
+        for (id, body) in reports {
+            let tag = format!("{}{id}", crate::play_time::REPORT_TAG);
+            self.api(&tag, reqwest::Method::POST, "/activities", Some(body));
+        }
+    }
+
+    /// Rencord's AutoDNDWhilePlaying, each frame: another status while a
+    /// game runs, and yours back when it ends.
+    pub fn auto_game_status_tick(&mut self) {
+        use rencord::plugins::auto_dnd_while_playing as auto;
+        let to = self.rencord.enabled(auto::ID).map(|p| p.settings.text(auto::STATUS));
+        if to.is_none() && self.prefs.auto_status.is_empty() {
+            return;
+        }
+        // (Nor while a change is on its way: a refused one puts yours back.)
+        if self.demo || self.conn != crate::app::ConnState::Online || self.status_undo.is_some() || self.store.chosen_status.is_empty() {
+            return;
+        }
+        let Some(me) = self.store.me_id() else { return };
+        let playing = match self.games.on && to.is_some() {
+            true => self.games.looked.then_some(self.games.playing.is_some()),
+            false => Some(false),
+        };
+        let kept = self.prefs.auto_status.iter().find(|(account, _)| *account == me).map(|(_, c)| c.clone());
+        let mut changed = kept.clone();
+        let set = auto::step(&mut self.auto_status_seen, &mut changed, &self.store.chosen_status, playing, to.as_deref().unwrap_or_default());
+        if changed != kept {
+            self.prefs.auto_status.retain(|(account, _)| *account != me);
+            self.prefs.auto_status.extend(changed.map(|c| (me, c)));
+            self.save_prefs();
+        }
+        let Some(status) = set else { return };
+        // (Refused when it was put back: again in a while, not every frame.)
+        if playing == Some(false) {
+            if self.auto_status_tried.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(5 * 60)) {
+                return;
+            }
+            self.auto_status_tried = Some(std::time::Instant::now());
+        } else {
+            self.auto_status_tried = None;
+        }
+        self.set_status(&status, self.store.my_custom.clone());
     }
 
     /// Put the game detected running in your presence, unless "Share my
@@ -66,20 +148,36 @@ impl RustCord {
     }
 
     pub(super) fn registered_games_tab(&mut self, ui: &mut Ui, t: &Theme) {
+        heading(ui, t, "Registered Games");
+        let desc = "Shows the game you're playing as your activity, as Discord's desktop app does: the programs running on this computer are matched against Discord's list of games and the ones you add here. Once a day RustCord downloads that list from Discord. Nothing runs and nothing is downloaded while this is off.";
+        if let Some(on) = toggle_row(ui, t, "Detect Running Games", desc, self.prefs.experiments.game_detection) {
+            self.prefs.experiments.game_detection = on;
+            self.save_prefs();
+        }
         if !self.prefs.experiments.game_detection {
-            self.settings_tab = SettingsTab::Experimental;
             return;
         }
-        heading(ui, t, "Registered Games");
+        ui.add_space(12.0);
         self.current_game(ui, t);
         ui.add_space(12.0);
         self.add_game(ui, t);
-        if !self.discord_setting("show_current_game", true) {
+        if self.do_not_track() {
+            ui.add_space(8.0);
+            note(ui, t, "The Rencord plugin DoNotTrack is on, so RustCord doesn't look for games.");
+        } else if !self.discord_setting("show_current_game", true) {
             ui.add_space(8.0);
             note(ui, t, "Share my activity is off in Activity Privacy, so the game you're playing isn't shown to others.");
         }
         ui.add_space(24.0);
+        let desc = "Tells Discord which game RustCord found and for how long you play it, as Discord's desktop app does, so that it appears under Recent Activity on your profile. Discord's website doesn't do this.";
+        if let Some(on) = toggle_row(ui, t, "Add my games to Recent Activity", desc, self.prefs.experiments.game_reports) {
+            self.prefs.experiments.game_reports = on;
+            self.save_prefs();
+        }
+        ui.add_space(8.0);
         subheading(ui, t, "Added Games");
+        note(ui, t, "When and how long you played is kept on this computer only.");
+        ui.add_space(8.0);
         self.added_games(ui, t);
         ui.add_space(16.0);
         if related(ui, t, "activity", "Activity Privacy", "Control how your game and app activity is shared – what's visible and who sees it.") {
@@ -164,7 +262,11 @@ impl RustCord {
             return;
         }
         let (mut toggled, mut removed, mut overlay_toggled) = (None, None, None);
+        let times = crate::games::lock(&self.games.times);
+        let now = chrono::Local::now();
         for (i, g) in self.games.registered.iter().enumerate() {
+            let running = self.games.playing.as_ref().is_some_and(|p| p.application_id == g.application_id && (g.application_id.is_some() || p.exe == g.exe));
+            let played = times.find(g.application_id.as_deref(), &g.exe).map(|p| played_line(p, running, now));
             Frame::none().fill(overlay(0.04)).stroke(Stroke::new(1.0_f32, t.border_subtle)).rounding(8.0).inner_margin(Margin::same(14.0)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
@@ -172,7 +274,8 @@ impl RustCord {
                     ui.vertical(|ui| {
                         ui.set_width(text_w);
                         ui.add(egui::Label::new(RichText::new(&g.name).font(medium(16.0)).color(t.header_primary)).truncate());
-                        ui.add(egui::Label::new(RichText::new(&g.exe).size(13.0).color(t.text_muted)).truncate());
+                        let line = played.as_deref().unwrap_or(&g.exe);
+                        ui.add(egui::Label::new(RichText::new(line).size(13.0).color(t.text_muted)).wrap()).on_hover_text(&g.exe);
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if action_button(ui, t, "Remove", ButtonKind::CriticalSecondary).clicked() {
@@ -195,6 +298,7 @@ impl RustCord {
             });
             ui.add_space(8.0);
         }
+        drop(times);
         if let Some((i, off)) = toggled {
             self.games.registered[i].off = off;
             self.games.changed();
@@ -209,6 +313,25 @@ impl RustCord {
             self.games.changed();
         }
     }
+}
+
+/// When a game was last played and for how long lately: "Last played 3 hours
+/// ago · 5.2h in the last 7 days · 12h in the last 14 days".
+fn played_line(p: &crate::play_time::Played, running: bool, now: chrono::DateTime<chrono::Local>) -> String {
+    use crate::play_time::{day, short};
+    let mut parts = vec![if running {
+        tr("Now playing!").to_string()
+    } else {
+        crate::i18n::trf("Last played {when}", &[("when", &super::relative_time(p.last - now.timestamp()))])
+    }];
+    let today = day(now);
+    for (days, text) in [(7, "{time} in the last 7 days"), (14, "{time} in the last 14 days")] {
+        let secs = p.over(days, today);
+        if secs >= 60 {
+            parts.push(crate::i18n::trf(text, &[("time", &short(secs))]));
+        }
+    }
+    parts.join(" \u{b7} ")
 }
 
 /// A game's overlay button: the overlay icon, green while the overlay shows

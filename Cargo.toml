@@ -1,22 +1,29 @@
 [workspace]
 resolver = "2"
-members = ["crates/discord", "crates/nowplaying", "crates/nowplaying-mac-helper", "crates/rencord", "crates/voice", "apps/rustcord", "apps/setup"]
+members = ["crates/discord", "crates/egui-d3d11", "crates/nowplaying", "crates/nowplaying-mac-helper", "crates/rencord", "crates/voice", "apps/rustcord", "apps/setup"]
 # Everything but the Windows installer: `cargo run` at the root starts RustCord,
 # and `cargo build` builds only RustCord. build-installer.cmd builds the
 # installer by name (-p rustcord-setup), and --workspace still takes it in.
-default-members = ["crates/discord", "crates/nowplaying", "crates/rencord", "crates/voice", "apps/rustcord"]
+default-members = ["crates/discord", "crates/egui-d3d11", "crates/nowplaying", "crates/rencord", "crates/voice", "apps/rustcord"]
 
 [workspace.package]
-version = "0.4.56"
+version = "0.4.66"
 edition = "2021"
 license = "PolyForm-Noncommercial-1.0.0"
 # The oldest Rust that builds RustCord (wreq, the API connection in crates/discord).
 rust-version = "1.98"
 
+# Debug builds keep file names and line numbers for panics and logs, but not what a
+# debugger needs to show variables: that is most of what gets written and linked.
+# `CARGO_PROFILE_DEV_DEBUG=full cargo build` has it back.
+[profile.dev]
+debug = "line-tables-only"
+
 # Dependencies (egui, image and audio decoding, crypto) are optimised even in
 # debug builds, otherwise drawing, decoding and voice crawl.
 [profile.dev.package."*"]
 opt-level = 2
+debug = false
 
 [profile.release]
 lto = "thin"
@@ -28,19 +35,26 @@ strip = true
 davey = { path = "crates/voice/vendor/davey" }
 hpke-rs = { path = "crates/voice/vendor/hpke-rs" }
 # eframe 0.29.1 that doesn't draw a frame again when it would look the same as
-# the one on screen, and wakes no frame for raw mouse motion (see
-# crates/vendor/eframe/src/native/glow_integration.rs).
+# the one on screen, wakes no frame for raw mouse motion (see
+# crates/vendor/eframe/src/native/glow_integration.rs) and few for a pointer
+# that changes nothing (see pointer.rs there), and draws with Direct3D 11 on
+# Windows (see graphics.rs there and crates/egui-d3d11).
 eframe = { path = "crates/vendor/eframe" }
+# egui 0.29.1 that knows the words of every script, not only of English, so
+# Ctrl + Backspace takes one of them (see word_step in
+# crates/vendor/egui/src/text_selection/text_cursor_state.rs).
+egui = { path = "crates/vendor/egui" }
 # egui_glow 0.29.1 with text shaded like Chrome's (see crates/vendor/egui_glow/src/painter.rs).
 egui_glow = { path = "crates/vendor/egui_glow" }
 # egui-winit 0.29.1 that keeps text typed with AltGr as Ctrl + Alt on Windows,
-# off Windows reports a paste with no text on the clipboard (a picture) as an
-# empty paste (see on_keyboard_input in crates/vendor/egui-winit/src/lib.rs),
+# reports with an empty paste that files or a picture may be on the clipboard
+# (see paste_events in crates/vendor/egui-winit/src/lib.rs),
 # processes Linux IME Preedit/Commit events for Wayland dead keys without
 # keeping IME enabled across normal key presses, on Windows and macOS takes
-# out unconfirmed IME text that was deleted (see WindowEvent::Ime there), and
+# out unconfirmed IME text that was deleted (see WindowEvent::Ime there),
 # keeps an AccessKit update's focus on a node the update has (see
-# focus_a_node_in_the_tree there).
+# focus_a_node_in_the_tree there), and tells the system where the text input is
+# only when it moved.
 egui-winit = { path = "crates/vendor/egui-winit" }
 # epaint 0.29.1 with text laid out like a browser: sizes and glyph advances not
 # rounded to whole pixels, GPOS kerning, and shaped, right-to-left Arabic and
@@ -48,5 +62,23 @@ egui-winit = { path = "crates/vendor/egui-winit" }
 epaint = { path = "crates/vendor/epaint" }
 # cpal 0.18.2 that gives silence for the microphone sound Windows flags as
 # silent, not what was left in the buffer (see process_input in
-# crates/vendor/cpal/src/host/wasapi/stream.rs; RustAudio/cpal#1376).
+# crates/vendor/cpal/src/host/wasapi/stream.rs; RustAudio/cpal#1376), and that
+# still opens the default speaker and microphone after a sound device was
+# unplugged (see DeviceNews there; RustAudio/cpal#1402); and with RustCord's
+# changes to its PulseAudio host (marked "RustCord" in
+# crates/vendor/cpal/src/host/pulseaudio).
 cpal = { path = "crates/vendor/cpal" }
+# arboard 3.7.0 that hands copied text over on X11 under every name it offers it
+# by, so programs on Wayland can paste it (see handle_selection_request in
+# crates/vendor/arboard/src/platform/linux/x11.rs).
+arboard = { path = "crates/vendor/arboard" }
+# wreq 0.16.5 that can put a random value in front of the signature algorithms,
+# as Chrome does since 152 (grease_sigalgs_enabled in crates/vendor/wreq/src/tls.rs),
+# and the BoringSSL behind it from its own repository: Chrome's handshake has
+# post-quantum signatures (ML-DSA) since 150, which the BoringSSL of the last
+# btls-sys on crates.io (0.5.6) doesn't know. Once a newer btls-sys and wreq
+# are there, all four lines can go.
+wreq = { path = "crates/vendor/wreq" }
+btls = { git = "https://github.com/0x676e67/btls", rev = "129887582a538b8f4dcf371d15c953335312ca37" }
+btls-sys = { git = "https://github.com/0x676e67/btls", rev = "129887582a538b8f4dcf371d15c953335312ca37" }
+tokio-btls = { git = "https://github.com/0x676e67/btls", rev = "129887582a538b8f4dcf371d15c953335312ca37" }
