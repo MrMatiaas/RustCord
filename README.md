@@ -45,7 +45,7 @@ No Electron, no browser engine: one small program that looks and feels like Disc
 <a id="downloads"></a>
 ## 📦 Downloads
 
-Everything is on the [Releases](https://github.com/MrMatiaas/RustCord/releases) page. This fork's latest Windows installer: [RustCordSetup-0.4.56.8.exe](https://github.com/MrMatiaas/RustCord/releases/download/v0.4.56.8/RustCordSetup-0.4.56.8.exe) (it updates itself from this fork's releases). For Linux on x86_64: [RustCord-0.4.56.8-linux-x86_64.tar.gz](https://github.com/MrMatiaas/RustCord/releases/download/v0.4.56.8/RustCord-0.4.56.8-linux-x86_64.tar.gz) ([how to install](#-linux-experimental)).
+Everything is on the [Releases](https://github.com/MrMatiaas/RustCord/releases) page. This fork's latest Windows installer: [RustCordSetup-0.4.66.9.exe](https://github.com/MrMatiaas/RustCord/releases/download/v0.4.66.9/RustCordSetup-0.4.66.9.exe) (it updates itself from this fork's releases). For Linux on x86_64: [RustCord-0.4.66.9-linux-x86_64.tar.gz](https://github.com/MrMatiaas/RustCord/releases/download/v0.4.66.9/RustCord-0.4.66.9-linux-x86_64.tar.gz) ([how to install](#-linux-experimental)).
 Only download this fork from there. The original RustCord is at
 [rustcord.app](https://rustcord.app/download); other sites that offer it, such as rustcord.net,
 are fakes, and that one spreads malware.

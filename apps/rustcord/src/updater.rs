@@ -13,12 +13,9 @@
 //!   kept as `.RustCord-old.app` until the next start.
 //!
 //! A minute after it starts, and every six hours after that, RustCord asks
-//! GitHub for its latest release. In between, every five minutes, it reads
-//! rustcord.app's `latest.json` (the newest version numbers, a few bytes that
-//! each release puts there) and asks GitHub at once when that names a version
-//! it doesn't know, so an update arrives minutes after its release. That file
-//! only says when to look: what is installed, and that it's genuine, still
-//! comes from GitHub and the signature. A newer version's download (the Windows
+//! GitHub for this fork's latest release. (Upstream's look at rustcord.app in
+//! between is off here: see [`newest_file`].) A newer version's download (the
+//! Windows
 //! installer, the Linux .tar.gz or the macOS .dmg) is checked against the
 //! SHA-256 and the signature published beside it (made with RustCord's
 //! update key, which isn't on GitHub, see [`UPDATE_KEY`]) and installed for
@@ -95,12 +92,8 @@ const UPDATE_KEY: [u8; 32] = [
     0x4e, 0x2b, 0xf4, 0xc6, 0xc3, 0x4b, 0xb4, 0x44, 0x02, 0xa0, 0x70, 0x75, 0x43, 0x9f, 0x2a, 0x4b,
     0x94, 0x98, 0x67, 0x1b, 0x4d, 0x75, 0xf1, 0x40, 0x56, 0x7b, 0xfe, 0xf1, 0x48, 0x89, 0xff, 0xfa,
 ];
-/// The newest version numbers, `{"stable":"0.4.57","beta":"0.4.58-beta.1"}`: a
-/// static file on RustCord's website, written by its build (website/build.mjs)
-/// on every release. A message from the RustCord team may be beside them.
-const NEWEST: &str = "https://rustcord.app/latest.json";
 const FIRST_CHECK: Duration = Duration::from_secs(60);
-/// Between two checks on GitHub, and between two looks at [`NEWEST`].
+/// Between two checks on GitHub, and between two looks at [`newest_file`].
 const EVERY: Duration = Duration::from_secs(6 * 3600);
 const EVERY_LOOK: Duration = Duration::from_secs(5 * 60);
 /// After a check that failed: twice as long each time, up to [`EVERY`].
@@ -767,11 +760,13 @@ fn run(status: &Mutex<Status>, wake: &Receiver<Ask>, ctx: &eframe::egui::Context
     }
 }
 
-/// What [`NEWEST`] says. None without an answer: the next look, or the next
-/// check on GitHub, finds it.
+/// Upstream RustCord reads rustcord.app's `latest.json` here (the newest
+/// version numbers and the RustCord team's messages). This fork doesn't: that
+/// file is about upstream's releases, so updates are found on the fork's
+/// GitHub alone. None without the dev aid's address.
 pub async fn newest_file(client: &reqwest::Client) -> Option<serde_json::Value> {
     // (Dev aid: another address.)
-    let url = crate::diagnostics::dev_var("RUSTCORD_DEV_NEWEST").unwrap_or_else(|_| NEWEST.into());
+    let url = crate::diagnostics::dev_var("RUSTCORD_DEV_NEWEST").ok()?;
     let mut answer = client.get(url).timeout(Duration::from_secs(20)).send().await.and_then(|r| r.error_for_status()).ok()?;
     let mut body = Vec::new();
     while let Some(part) = answer.chunk().await.ok()? {
@@ -784,7 +779,7 @@ pub async fn newest_file(client: &reqwest::Client) -> Option<serde_json::Value> 
     serde_json::from_slice(&body).ok()
 }
 
-/// The newest version `newest` ([`NEWEST`]) names; with `betas`, a beta counts.
+/// The newest version `newest` ([`newest_file`]) names; with `betas`, a beta counts.
 fn named_version(newest: &serde_json::Value, betas: bool) -> Option<String> {
     newest[if betas { "beta" } else { "stable" }].as_str().filter(|v| v.len() <= 40).map(str::to_string)
 }
