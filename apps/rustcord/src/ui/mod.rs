@@ -361,6 +361,21 @@ impl RustCord {
                 let mut left = bar.left() + if traffic_lights { 76.0 } else { 8.0 };
                 let mut nav = None;
                 if main {
+                    // Puts the server list, channel list and user panel away, and back.
+                    let r = Rect::from_min_size(pos2(left, bar.center().y - 12.0), vec2(28.0, 24.0));
+                    left += 34.0;
+                    let b = ui.interact(r, egui::Id::new("title_sidebar"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                    let tip = crate::i18n::tr(if self.prefs.hide_sidebar { "Show Side Panel" } else { "Hide Side Panel" });
+                    a11y(&b, egui::WidgetType::Button, tip);
+                    if b.hovered() {
+                        ui.painter().rect_filled(r, 4.0, t.bg_hover);
+                    }
+                    let c = if b.hovered() || self.prefs.hide_sidebar { t.header_primary } else { t.interactive_normal };
+                    ui.painter().text(r.center(), Align2::CENTER_CENTER, icon::LIST_VIEW, icon_font(15.0), c);
+                    if b.on_hover_text(tip).clicked() {
+                        self.prefs.hide_sidebar = !self.prefs.hide_sidebar;
+                        crate::features::save_prefs(self.config_dir.as_deref(), &self.prefs);
+                    }
                     for (glyph, tip, fwd, enabled) in [
                         (icon::BACK, "Back", false, !self.nav_back.is_empty()),
                         (icon::FORWARD_NAV, "Forward", true, !self.nav_forward.is_empty()),
@@ -480,14 +495,16 @@ impl RustCord {
         // The Horizontal UI theme: the server list runs along the top, over
         // the channel list and the chat.
         let horizontal = ui_theme::current().horizontal();
+        // (Put away with the button in the title bar.)
+        let side_hidden = self.prefs.hide_sidebar;
         let rail_frame = Frame::none().fill(fill(t.bg_tertiary));
         let guild_bar = |ui: &mut Ui| {
             paint_theme_surface(ctx, ui.painter(), ui.max_rect(), 0.0, surface::FRAME, &t);
             self.guild_bar(ui)
         };
-        if horizontal {
+        if horizontal && !side_hidden {
             TopBottomPanel::top("guild_row").exact_height(GUILD_BAR).show_separator_line(false).frame(rail_frame).show(ctx, guild_bar);
-        } else {
+        } else if !side_hidden {
             SidePanel::left("guild_bar")
                 .exact_width(GUILD_BAR)
                 .resizable(false)
@@ -507,7 +524,7 @@ impl RustCord {
             )
         });
         if let Some((column, anim)) = bf {
-            if column && !horizontal {
+            if column && !horizontal && !side_hidden {
                 let open = self.store.folders.iter().any(|f| {
                     f.id.is_some_and(|id| self.expanded_folders.contains(&id))
                         && f.guild_ids.iter().any(|g| self.store.guilds.contains_key(g))
@@ -588,7 +605,7 @@ impl RustCord {
         let application = self.application_guild();
         let onboarding = self.onboarding_shown();
         let full_page = application.is_some() || onboarding.is_some();
-        let sidebar_rect = if full_page {
+        let sidebar_rect = if full_page || side_hidden {
             let left = ctx.available_rect();
             Rect::from_min_size(left.min, vec2(0.0, left.height()))
         } else {
@@ -704,7 +721,7 @@ impl RustCord {
         if let Some(edge) = split_edge {
             edge_grip(ctx, split_grip_id(), Rect::from_x_y_ranges(edge.left() - grab..=edge.left() + grab, edge.y_range()));
         }
-        if !full_page {
+        if !full_page && !side_hidden {
             edge_grip(ctx, sidebar_grip_id(), Rect::from_x_y_ranges(sidebar_rect.right() - 1.0..=sidebar_rect.right() + grab, sidebar_rect.y_range()));
         }
         self.perf.add("chat", start);
@@ -714,7 +731,7 @@ impl RustCord {
         let content = Rect::from_min_max(sidebar_rect.min, ctx.screen_rect().max + vec2(2.0, 2.0));
         // (Stopping above the floating user panel: this layer can end up over that
         // card, and its left edge then ran down between your avatar and your name.)
-        let above_panel = if onboarding.is_some() { ctx.screen_rect() } else { ctx.screen_rect().with_max_y(ctx.screen_rect().bottom() - 8.0 - self.user_panel_height()) };
+        let above_panel = if onboarding.is_some() || side_hidden { ctx.screen_rect() } else { ctx.screen_rect().with_max_y(ctx.screen_rect().bottom() - 8.0 - self.user_panel_height()) };
         let frame = ctx.layer_painter(egui::LayerId::new(Order::Middle, egui::Id::new("content_frame"))).with_clip_rect(above_panel);
         let border = Stroke::new(1.0_f32, t.border_subtle);
         if notice {
@@ -736,7 +753,7 @@ impl RustCord {
 
         // (Over an application's page: as wide as over the channel list.)
         let panel_right = if application.is_some() { sidebar_rect.right() + saved } else { sidebar_rect.right() };
-        if onboarding.is_none() {
+        if onboarding.is_none() && !side_hidden {
             self.floating_user_panel(ctx, panel_right);
         }
     }
