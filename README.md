@@ -174,8 +174,7 @@ A copy from a package manager is updated by the package manager instead of by Ru
   sudo apt install gnome-keyring libpam-gnome-keyring
   ```
 
-- **What works:** chat, voice and video calls, Go Live and nearly everything else. Video
-  quests are as upstream has them.
+- **What works:** chat, voice and video calls, Go Live and nearly everything else.
 - **Keybinds that work in other apps** need your user in the `input` group
   (`sudo usermod -aG input $USER`, then log in again). Any program you run can then read your
   keyboard, not only RustCord.

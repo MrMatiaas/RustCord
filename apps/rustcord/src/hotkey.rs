@@ -736,6 +736,16 @@ mod tests {
     }
 
     #[test]
+    fn a_super_shortcut_needs_super() {
+        const M: u32 = 0x4d;
+        let keys: [(u8, Option<(u32, u32)>); WATCHED] = std::array::from_fn(|i| if i == 0 { (1, Some((M, crate::overlay::MOD_SUPER))) } else { (0, None) });
+        let mut held = Held::default();
+        assert_eq!(toggle_hits(&keys, &mut held, |vk| vk == M, || 0, |_| [0; 4]), 0);
+        let mut held = Held::default();
+        assert_eq!(toggle_hits(&keys, &mut held, |vk| vk == M, || crate::overlay::MOD_SUPER, |_| [0; 4]), 1);
+    }
+
+    #[test]
     fn a_toggle_counts_once_per_press_and_only_with_its_modifiers() {
         // Toggle Mute on Shift+M (0x4d), Toggle Deafen not set.
         let keys = [(Toggle::Mute.bit(), Some((0x4d, 4))), (Toggle::Deafen.bit(), None)];
